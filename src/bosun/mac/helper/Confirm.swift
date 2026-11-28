@@ -10,6 +10,7 @@ private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 let dialogTimeoutSeconds: Double = 60.0
 let allowEnableDelaySeconds: Double = 0.75
 let defaultDialogCooldownSeconds: Double = 5.0
+let maxBeginSessionDeadlineSeconds: Double = 300.0
 let helperBundleIdentifier = "com.bosun.helper"
 
 func otherHelperInstanceRunning() -> Bool {
@@ -64,6 +65,7 @@ struct DialogContent {
     let defaultButton: String
     let appName: String
     let reason: SessionReason
+    let sessionSeconds: Int
 }
 
 enum ConfirmOutcome {
@@ -72,16 +74,40 @@ enum ConfirmOutcome {
     case timedOut
 }
 
-func buildDialogContent(appName: String, reason: SessionReason) -> DialogContent {
+func formatSessionDuration(_ seconds: Int) -> String {
+    let clamped = max(1, min(Int(maxBeginSessionDeadlineSeconds), seconds))
+    if clamped < 60 {
+        return clamped == 1 ? "1 second" : "\(clamped) seconds"
+    }
+    let mins = clamped / 60
+    let rem = clamped % 60
+    let minLabel = mins == 1 ? "1 minute" : "\(mins) minutes"
+    if rem == 0 {
+        return minLabel
+    }
+    let secLabel = rem == 1 ? "1 second" : "\(rem) seconds"
+    return "\(minLabel) \(secLabel)"
+}
+
+func buildDialogContent(appName: String, reason: SessionReason, sessionSeconds: Double) -> DialogContent {
+    let capped = max(1, min(Int(maxBeginSessionDeadlineSeconds), Int(ceil(sessionSeconds))))
+    let duration = formatSessionDuration(capped)
     let message: String
+    let firstLine: String
     switch reason {
     case .inAppUpdate:
-        message = "Bosun wants to click inside \(appName) to install its update."
+        message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
+        firstLine = "Only click Allow if you just asked Bosun to update \(appName)."
+    case .agentInAppUpdate:
+        message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
+        firstLine = "An AI agent asked Bosun to update \(appName). Only click Allow if you want this update to run."
     case .aiInAppUpdate:
-        message = "Bosun wants to click inside \(appName) with an AI assistant to install its update."
+        message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons with an AI assistant for up to \(duration), to install \(appName)'s update?"
+        firstLine = "Only click Allow if you just asked Bosun to update \(appName) with an AI assistant."
     }
     let informative =
-        "Only Allow if you started this update. Bosun Helper will control only \(appName) for this run. " +
+        "\(firstLine)\n\n" +
+        "Bosun Helper can only act on \(appName) during this run. " +
         "If you do nothing, this request cancels in 60 seconds."
     return DialogContent(
         message: message,
@@ -89,7 +115,8 @@ func buildDialogContent(appName: String, reason: SessionReason) -> DialogContent
         buttons: ["Cancel", "Allow"],
         defaultButton: "Cancel",
         appName: appName,
-        reason: reason
+        reason: reason,
+        sessionSeconds: capped
     )
 }
 
@@ -255,6 +282,7 @@ func showConfirmationDialog(content: DialogContent, timeoutSeconds: Double) -> C
             "default_button": content.defaultButton,
             "app_name": content.appName,
             "reason": content.reason.rawValue,
+            "session_seconds": content.sessionSeconds,
             "timeout_seconds": timeoutSeconds,
         ]
         if let encoded = canonicalJSON(payload) {

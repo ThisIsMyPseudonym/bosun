@@ -196,8 +196,7 @@ def test_session_verbs_and_reason_codes():
     assert {"trusted", "begin", "end", "state", "tree", "press", "key", "menu", "quit"} == set(ALLOWED_VERBS)
     assert {"state", "tree", "press", "key", "menu", "quit"} == set(SESSION_VERBS)
     assert "trusted" not in SESSION_VERBS and "begin" not in SESSION_VERBS and "end" not in SESSION_VERBS
-    assert "in_app_update" in ALLOWED_REASONS
-    assert "ai_in_app_update" in ALLOWED_REASONS
+    assert set(ALLOWED_REASONS) == {"in_app_update", "agent_in_app_update", "ai_in_app_update"}
 
     key = new_launch_key()
     begin_req = sign_request(

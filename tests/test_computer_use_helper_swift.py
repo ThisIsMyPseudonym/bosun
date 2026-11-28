@@ -455,8 +455,9 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         assert replies[0]["error"] == "declined"
         assert replies[0]["reason"] == "cancelled"
         dialog_data = json.loads(d1.read_text(encoding="utf-8"))
-        assert "Zoom Workplace" in dialog_data["message"]
-        assert "to install its update" in dialog_data["message"]
+        assert "Allow Bosun Helper to read Zoom Workplace's windows and press its buttons" in dialog_data["message"]
+        assert "to install Zoom Workplace's update?" in dialog_data["message"]
+        assert dialog_data["informative"].startswith("Only click Allow if you just asked Bosun to update Zoom Workplace.")
         assert "Hostile Spoofed App" not in dialog_data["message"]
         assert "Hostile Spoofed App" not in dialog_data["informative"]
         assert "Free text injection" not in dialog_data["message"]
@@ -484,7 +485,56 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         assert replies[0]["ok"] is False
         assert replies[0]["error"] == "declined"
         assert replies[0]["reason"] == "timeout"
-        assert "AI assistant" in json.loads(d2.read_text(encoding="utf-8"))["message"]
+        d2_data = json.loads(d2.read_text(encoding="utf-8"))
+        assert "with an AI assistant" in d2_data["message"]
+        assert d2_data["informative"].startswith(
+            "Only click Allow if you just asked Bosun to update Zoom Workplace with an AI assistant."
+        )
+
+        # 2b. `agent_in_app_update` reason and 300 s session deadline cap (even when launcher asks for 900 s)
+        d_agent = tmp_path / "dialog_agent.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "agent_cap.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "agent_in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_agent", "allow", d_agent),
+            extra_args=("--deadline", "900"),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        assert replies[0]["deadline_seconds"] == 300
+        d_agent_data = json.loads(d_agent.read_text(encoding="utf-8"))
+        assert d_agent_data["session_seconds"] == 300
+        assert "for up to 5 minutes" in d_agent_data["message"]
+        assert d_agent_data["informative"].startswith("An AI agent asked Bosun to update Zoom Workplace.")
+
+        # 2c. Shorter deadline (90 s) is preserved and shown accurately
+        d_short = tmp_path / "dialog_short.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "short_dl.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_short", "allow", d_short),
+            extra_args=("--deadline", "90"),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        assert replies[0]["deadline_seconds"] == 90
+        d_short_data = json.loads(d_short.read_text(encoding="utf-8"))
+        assert d_short_data["session_seconds"] == 90
+        assert "for up to 1 minute 30 seconds" in d_short_data["message"]
 
         # 3. `begin` with Allow -> serves matching target verbs, refuses different targets & second `begin`, ends cleanly
         d3 = tmp_path / "dialog3.json"

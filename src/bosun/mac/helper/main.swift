@@ -7,7 +7,7 @@ import Darwin
 import Foundation
 
 let defaultRequestDeadlineSeconds: Double = 20.0
-let maxRequestDeadlineSeconds: Double = 660.0
+let maxRequestDeadlineSeconds: Double = maxBeginSessionDeadlineSeconds
 let minRequestDeadlineSeconds: Double = 0.1
 let perStepDeadlineSeconds: Double = 20.0
 
@@ -97,7 +97,7 @@ func dispatchSessionVerb(_ req: VerifiedRequest, session: inout ActiveSession, d
     }
 }
 
-func handleBegin(_ req: VerifiedRequest, fd: Int32) -> (ActiveSession?, [String: Any]) {
+func handleBegin(_ req: VerifiedRequest, fd: Int32, sessionDeadlineSeconds: Double) -> (ActiveSession?, [String: Any]) {
     guard let rawReason = req.params["reason"] as? String,
           let reason = SessionReason(rawValue: rawReason) else {
         return (nil, ["ok": false, "error": "invalid_reason", "message": "Unsupported confirmation reason"])
@@ -131,7 +131,8 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32) -> (ActiveSession?, [String:
     }
     let stdPath = URL(fileURLWithPath: req.bundlePath).standardizedFileURL.path
     let appName = resolveAppDisplayName(bundlePath: stdPath)
-    let content = buildDialogContent(appName: appName, reason: reason)
+    let cappedDeadline = min(maxBeginSessionDeadlineSeconds, max(minRequestDeadlineSeconds, sessionDeadlineSeconds))
+    let content = buildDialogContent(appName: appName, reason: reason, sessionSeconds: cappedDeadline)
     let peerMonitor = PeerDisconnectMonitor(fd: fd)
     let outcome = showConfirmationDialog(content: content, timeoutSeconds: dialogTimeoutSeconds)
     peerMonitor.stop()
@@ -157,6 +158,7 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32) -> (ActiveSession?, [String:
             "app_name": appName,
             "bundle_id": session.bundleId,
             "bundle_path": session.bundlePath,
+            "deadline_seconds": content.sessionSeconds,
             "pids": initialPids.map { Int($0) }.sorted(),
         ])
     }
@@ -241,7 +243,7 @@ func run() -> Int32 {
         return sendSignedReply(fd: fd, key: key, nonce: firstReq.nonce, payload: refusal) ? 0 : 6
     }
 
-    let (maybeSession, beginPayload) = handleBegin(firstReq, fd: fd)
+    let (maybeSession, beginPayload) = handleBegin(firstReq, fd: fd, sessionDeadlineSeconds: deadline)
     guard sendSignedReply(fd: fd, key: key, nonce: firstReq.nonce, payload: beginPayload) else { return 6 }
     guard var session = maybeSession else { return 0 }
     return runSessionLoop(fd: fd, key: key, session: &session, seenNonces: &seenNonces, deadlineAt: deadlineAt)

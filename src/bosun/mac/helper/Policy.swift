@@ -8,6 +8,7 @@ let allowedVerbs: Set<String> = ["trusted", "begin", "end", "state", "tree", "pr
 // Fixed reason codes accepted by `begin` (keep identical to `protocol.ALLOWED_REASONS` in Python).
 enum SessionReason: String {
     case inAppUpdate = "in_app_update"
+    case agentInAppUpdate = "agent_in_app_update"
     case aiInAppUpdate = "ai_in_app_update"
 }
 

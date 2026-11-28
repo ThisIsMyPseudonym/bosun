@@ -172,6 +172,7 @@ def test_open_session_runs_many_steps_under_one_confirmation_and_retries_ax_time
         with pytest.raises(ValueError, match="session verb"):
             sess.call("trusted")
 
+    assert helper.MAX_SESSION_DEADLINE_S == 300.0
     assert launches == 1  # single helper launch and single confirmation for all steps + retries
     assert [r["verb"] for r in all_reqs] == ["begin", "state", "tree", "tree", "tree", "press", "end"]
     assert helper.ui_state() is None

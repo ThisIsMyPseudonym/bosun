@@ -38,6 +38,7 @@ ALLOWED_VERBS: frozenset[str] = frozenset({"trusted", "begin", "end"}) | SESSION
 # Fixed reason codes accepted by `begin` (keep identical to BosunHelper's `SessionReason`).
 ALLOWED_REASONS: frozenset[str] = frozenset({
     "in_app_update",
+    "agent_in_app_update",
     "ai_in_app_update",
 })
 
