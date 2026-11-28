@@ -276,3 +276,33 @@ def test_runner_handles_declined_dialog_password_prompt_and_modal_stop(tmp_path,
         pause=lambda _s: None,
     )
     assert out_modal.status == "stopped" and "window" in out_modal.reason.lower()
+
+
+def test_runner_maps_actor_to_helper_confirmation_reason(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap", version="4.40.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+    item = {
+        "key": "mac-app:com.tinyspeck.slackmacgap", "source": "mac-app", "package_id": "com.tinyspeck.slackmacgap",
+        "name": "Slack", "installed": "4.40.0", "available": "4.41.0", "location": str(bundle), "self_updates": True,
+    }
+    cases = (
+        ("user", "in_app_update"),
+        ("agent:claude", "agent_in_app_update"),
+        ("assistant", "assistant_in_app_update"),
+        ("automation:7", "offer_in_app_update"),
+    )
+    for actor, want_reason in cases:
+        seen: list[str] = []
+
+        def fake_open(data_dir, *, bundle_id, bundle_path, reason="in_app_update", _seen=seen, **kw):
+            _seen.append(reason)
+            return _FakeSession(trees=[], decline=True, reason=reason)
+
+        inapp.run_tier1(
+            st, tmp_path, item, actor=actor, open_session_fn=fake_open,
+            run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None,
+        )
+        assert seen == [want_reason], (actor, seen)

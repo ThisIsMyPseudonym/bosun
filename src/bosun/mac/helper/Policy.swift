@@ -9,6 +9,8 @@ let allowedVerbs: Set<String> = ["trusted", "begin", "end", "state", "tree", "pr
 enum SessionReason: String {
     case inAppUpdate = "in_app_update"
     case agentInAppUpdate = "agent_in_app_update"
+    case assistantInAppUpdate = "assistant_in_app_update"
+    case offerInAppUpdate = "offer_in_app_update"
     case aiInAppUpdate = "ai_in_app_update"
     case recordTree = "record_tree"
 }

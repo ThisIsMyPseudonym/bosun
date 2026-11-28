@@ -302,11 +302,21 @@ def _after_steps(
     )
 
 
+def _reason_for_actor(actor: str) -> str:
+    if registry.is_agent(actor):
+        return "agent_in_app_update"
+    if actor == registry.ASSISTANT:
+        return "assistant_in_app_update"
+    if registry.is_automation(actor):
+        return "offer_in_app_update"
+    return "in_app_update"
+
+
 def _execute_in_session(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
     *, version_wanted: str, actor: str, deps: _RunnerDeps,
 ) -> RunOutcome:
-    reason_code = "agent_in_app_update" if registry.is_agent(actor) else "in_app_update"
+    reason_code = _reason_for_actor(actor)
     try:
         with deps.open_session(
             data_dir, bundle_id=snap.bundle_id, bundle_path=snap.bundle_path,

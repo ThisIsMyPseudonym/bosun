@@ -625,6 +625,43 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         assert "for up to 5 minutes" in d_agent_data["message"]
         assert d_agent_data["informative"].startswith("An AI agent asked Bosun to update Zoom Workplace.")
 
+        # 2b2. `assistant_in_app_update` and `offer_in_app_update` reasons state who started the run
+        d_asst = tmp_path / "dialog_assistant.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "assistant_reason.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "assistant_in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_asst", "allow", d_asst),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        d_asst_data = json.loads(d_asst.read_text(encoding="utf-8"))
+        assert "Ask Bosun asked to update Zoom Workplace" in d_asst_data["informative"]
+
+        d_offer = tmp_path / "dialog_offer.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "offer_reason.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "offer_in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_offer", "allow", d_offer),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        d_offer_data = json.loads(d_offer.read_text(encoding="utf-8"))
+        assert "An automation you set up asked to update Zoom Workplace; you approved it in Bosun" in d_offer_data["informative"]
+
         # 2c. Shorter deadline (90 s) is preserved and shown accurately
         d_short = tmp_path / "dialog_short.json"
         rc, replies = _run_compiled_session(
