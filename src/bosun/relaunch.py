@@ -44,6 +44,15 @@ APPS = {
         win_exe="chrome.exe", win_staged_exe="new_chrome.exe",
         mac_bundle="/Applications/Google Chrome.app", mac_process="Google Chrome",
         mac_framework="Google Chrome Framework.framework"),
+    "brave": App(
+        id="brave", name="Brave Browser",
+        item_keys=("winget:Brave.Brave", "mac-app:com.brave.Browser", "brew-cask:brave-browser"),
+        win_dirs=(r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application",
+                  r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application",
+                  r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application"),
+        win_exe="brave.exe", win_staged_exe="new_brave.exe",
+        mac_bundle="/Applications/Brave Browser.app", mac_process="Brave Browser",
+        mac_framework="Brave Browser Framework.framework"),
 }
 
 _VERSION_DIR = re.compile(r"^\d+(\.\d+){1,3}$")
