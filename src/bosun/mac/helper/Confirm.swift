@@ -271,7 +271,77 @@ func acquireDialogLock() -> DialogLockResult {
     return .acquired(DialogLock(fd: fd))
 }
 
+struct OnScreenWindow {
+    let ownerPid: pid_t
+    let bounds: CGRect
+    let isOnScreen: Bool
+}
+
+func parseWindowList(_ rawList: [[String: Any]]) -> [OnScreenWindow] {
+    rawList.compactMap { entry in
+        let pidNum = (entry[kCGWindowOwnerPID as String] as? NSNumber) ?? (entry["owner_pid"] as? NSNumber)
+        guard let pidNum else { return nil }
+        let onScreen: Bool
+        if let flag = (entry[kCGWindowIsOnscreen as String] as? NSNumber) ?? (entry["is_onscreen"] as? NSNumber) {
+            onScreen = flag.boolValue
+        } else {
+            onScreen = true
+        }
+        let boundsDict = (entry[kCGWindowBounds as String] as? [String: Any]) ?? (entry["bounds"] as? [String: Any])
+        guard let boundsDict, let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
+            return OnScreenWindow(ownerPid: pid_t(pidNum.int32Value), bounds: .infinite, isOnScreen: onScreen)
+        }
+        return OnScreenWindow(ownerPid: pid_t(pidNum.int32Value), bounds: rect, isOnScreen: onScreen)
+    }
+}
+
+func hasOverlappingForeignWindow(
+    windows: [OnScreenWindow],
+    alertFrame: CGRect,
+    selfPid: pid_t
+) -> Bool {
+    guard !alertFrame.isEmpty, alertFrame.width > 0, alertFrame.height > 0 else {
+        return true
+    }
+    for win in windows {
+        guard win.isOnScreen else { continue }
+        if win.ownerPid == selfPid { continue }
+        if !win.bounds.isEmpty && win.bounds.intersects(alertFrame) {
+            return true
+        }
+    }
+    return false
+}
+
+func appKitRectToCG(_ nsRect: NSRect, primaryScreenHeight: CGFloat) -> CGRect {
+    CGRect(
+        x: nsRect.origin.x,
+        y: primaryScreenHeight - nsRect.origin.y - nsRect.size.height,
+        width: nsRect.size.width,
+        height: nsRect.size.height
+    )
+}
+
 #if BOSUN_TEST_DIALOG
+func evaluateSyntheticClickjacking(_ env: [String: String]) -> Bool {
+    if env["BOSUN_TEST_WINDOW_KEY"] == "0" || env["BOSUN_TEST_APP_ACTIVE"] == "0" {
+        return false
+    }
+    guard let rawJSON = env["BOSUN_TEST_WINDOWS_JSON"], !rawJSON.isEmpty else {
+        return true
+    }
+    guard let obj = try? JSONSerialization.jsonObject(with: Data(rawJSON.utf8), options: []),
+          let dict = obj as? [String: Any],
+          let frameDict = dict["alert_frame"] as? [String: Any],
+          let alertFrame = CGRect(dictionaryRepresentation: frameDict as CFDictionary),
+          let rawWindows = dict["windows"] as? [[String: Any]] else {
+        return false
+    }
+    let selfPid = pid_t((dict["self_pid"] as? NSNumber)?.int32Value ?? ProcessInfo.processInfo.processIdentifier)
+    let parsed = parseWindowList(rawWindows)
+    return !hasOverlappingForeignWindow(windows: parsed, alertFrame: alertFrame, selfPid: selfPid)
+}
+
 func showConfirmationDialog(content: DialogContent, timeoutSeconds: Double) -> ConfirmOutcome {
     let env = ProcessInfo.processInfo.environment
     if let outPath = env["BOSUN_TEST_DIALOG_OUT"], !outPath.isEmpty {
@@ -293,17 +363,61 @@ func showConfirmationDialog(content: DialogContent, timeoutSeconds: Double) -> C
         usleep(useconds_t(min(ms, 30_000) * 1000))
     }
     switch (env["BOSUN_TEST_DIALOG_ANSWER"] ?? "cancel").lowercased() {
-    case "allow": return .allowed
-    case "timeout": return .timedOut
-    default: return .cancelled
+    case "allow":
+        return evaluateSyntheticClickjacking(env) ? .allowed : .cancelled
+    case "timeout":
+        return .timedOut
+    default:
+        return .cancelled
     }
 }
 #else
+final class AllowClickGuard: NSObject {
+    let alert: NSAlert
+    var allowed = false
+
+    init(alert: NSAlert) {
+        self.alert = alert
+    }
+
+    @objc func handleAllow(_ sender: NSButton) {
+        let app = NSApplication.shared
+        let win = alert.window
+        guard sender.isEnabled,
+              app.isActive,
+              win.isKeyWindow,
+              win.isVisible,
+              win.windowNumber > 0,
+              let primaryHeight = NSScreen.screens.first?.frame.height,
+              primaryHeight > 0 else {
+            app.abortModal()
+            return
+        }
+        let cgFrame = appKitRectToCG(win.frame, primaryScreenHeight: primaryHeight)
+        let winNum = CGWindowID(win.windowNumber)
+        guard let rawAbove = CGWindowListCopyWindowInfo(
+            [.optionOnScreenAboveWindow, .excludeDesktopElements],
+            winNum
+        ) as? [[String: Any]] else {
+            app.abortModal()
+            return
+        }
+        let parsed = parseWindowList(rawAbove)
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        if hasOverlappingForeignWindow(windows: parsed, alertFrame: cgFrame, selfPid: selfPid) {
+            app.abortModal()
+            return
+        }
+        allowed = true
+        app.stopModal(withCode: .alertSecondButtonReturn)
+    }
+}
+
 func activateHelperWindow(_ alert: NSAlert) {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     alert.layout()
-    alert.window.level = .floating
+    alert.window.level = .popUpMenu
     alert.window.collectionBehavior.insert(.moveToActiveSpace)
     if #available(macOS 14.0, *) {
         app.activate()
@@ -323,14 +437,17 @@ func showConfirmationDialog(content: DialogContent, timeoutSeconds: Double) -> C
     alert.messageText = content.message
     alert.informativeText = content.informative
 
-    // Cancel is added first so it is the default (Return) button; Allow cannot take keyboard focus
-    // and starts disabled briefly to resist synthetic clicks timed to dialog appearance.
+    // Cancel is added first so it is the default (Return) button; Allow cannot take keyboard focus,
+    // starts disabled briefly, and validates key/active state + non-overlapping windows on click.
     let cancelBtn = alert.addButton(withTitle: "Cancel")
     cancelBtn.keyEquivalent = "\r"
     let allowBtn = alert.addButton(withTitle: "Allow")
     allowBtn.keyEquivalent = ""
     allowBtn.refusesFirstResponder = true
     allowBtn.isEnabled = false
+    let allowGuard = AllowClickGuard(alert: alert)
+    allowBtn.target = allowGuard
+    allowBtn.action = #selector(AllowClickGuard.handleAllow(_:))
 
     activateHelperWindow(alert)
 
@@ -354,7 +471,7 @@ func showConfirmationDialog(content: DialogContent, timeoutSeconds: Double) -> C
     alert.window.orderOut(nil)
 
     if timedOut { return .timedOut }
-    if response == .alertSecondButtonReturn && allowBtn.isEnabled { return .allowed }
+    if response == .alertSecondButtonReturn && allowGuard.allowed { return .allowed }
     return .cancelled
 }
 #endif

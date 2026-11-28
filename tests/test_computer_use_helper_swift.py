@@ -79,6 +79,11 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_dialog_and_peer_cr
         "displayName",
         "refusesFirstResponder",
         "abortModal",
+        "popUpMenu",
+        "optionOnScreenAboveWindow",
+        "hasOverlappingForeignWindow",
+        "isKeyWindow",
+        "isActive",
         "flock",
         "BOSUN_TEST_DIALOG",
     ):
@@ -832,6 +837,149 @@ def test_helper_swift_refuses_busy_instances_holds_flock_and_fails_closed_on_cor
             assert not d_unreadable.exists()
         finally:
             os.chmod(stamp_file, 0o600)
+    finally:
+        for p in sock_dir.iterdir():
+            p.unlink(missing_ok=True)
+        sock_dir.rmdir()
+
+
+def test_helper_swift_clickjacking_overlap_key_and_active_checks(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import plistlib
+
+    out = tmp_path / "BosunHelperOverlapTest"
+    _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG",))
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    zoom_app = apps_dir / "zoom.us.app"
+    (zoom_app / "Contents").mkdir(parents=True)
+    (zoom_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "us.zoom.xos", "CFBundleDisplayName": "Zoom"})
+    )
+
+    sock_dir = Path("/tmp") / f"bosun-swift-overlap-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    key = protocol.new_launch_key()
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    alert_frame = {"X": 400, "Y": 300, "Width": 420, "Height": 200}
+
+    def run_case(tag: str, extra_env: dict[str, str], *, expect_allow: bool) -> dict:
+        env = {
+            "PATH": base_path,
+            "BOSUN_TEST_APPS_DIR": str(apps_dir),
+            "BOSUN_TEST_STATE_DIR": str(tmp_path / f"st_{tag}"),
+            "BOSUN_TEST_DIALOG_ANSWER": "allow",
+            "BOSUN_TEST_COOLDOWN_SECONDS": "0",
+            **extra_env,
+        }
+        reqs = [
+            protocol.sign_request(
+                key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                params={"reason": "in_app_update"},
+            ),
+        ]
+        if expect_allow:
+            reqs.append(protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)))
+        rc, replies = _run_compiled_session(out, sock_dir / f"{tag}.sock", key, reqs, env=env)
+        assert rc == 0 and len(replies) == len(reqs), tag
+        return replies[0]
+
+    try:
+        # 1. Overlapping on-screen foreign window -> treated as Cancel (declined)
+        r = run_case(
+            "overlap_foreign",
+            {"BOSUN_TEST_WINDOWS_JSON": json.dumps({
+                "alert_frame": alert_frame,
+                "self_pid": 100,
+                "windows": [
+                    {"kCGWindowOwnerPID": 999, "kCGWindowIsOnscreen": True,
+                     "kCGWindowBounds": {"X": 500, "Y": 350, "Width": 120, "Height": 80}},
+                ],
+            })},
+            expect_allow=False,
+        )
+        assert r["ok"] is False and r["error"] == "declined" and r["reason"] == "cancelled"
+
+        # 2. Non-overlapping foreign window -> Allowed
+        r = run_case(
+            "no_overlap_foreign",
+            {"BOSUN_TEST_WINDOWS_JSON": json.dumps({
+                "alert_frame": alert_frame,
+                "self_pid": 100,
+                "windows": [
+                    {"kCGWindowOwnerPID": 999, "kCGWindowIsOnscreen": True,
+                     "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 300, "Height": 200}},
+                ],
+            })},
+            expect_allow=True,
+        )
+        assert r["ok"] is True and r["confirmed"] is True
+
+        # 3. Overlapping window belonging to self PID -> Allowed
+        r = run_case(
+            "overlap_self",
+            {"BOSUN_TEST_WINDOWS_JSON": json.dumps({
+                "alert_frame": alert_frame,
+                "self_pid": 100,
+                "windows": [
+                    {"kCGWindowOwnerPID": 100, "kCGWindowIsOnscreen": True,
+                     "kCGWindowBounds": {"X": 410, "Y": 310, "Width": 200, "Height": 100}},
+                ],
+            })},
+            expect_allow=True,
+        )
+        assert r["ok"] is True and r["confirmed"] is True
+
+        # 4. Off-screen overlapping foreign window -> Allowed
+        r = run_case(
+            "overlap_offscreen",
+            {"BOSUN_TEST_WINDOWS_JSON": json.dumps({
+                "alert_frame": alert_frame,
+                "self_pid": 100,
+                "windows": [
+                    {"kCGWindowOwnerPID": 999, "kCGWindowIsOnscreen": False,
+                     "kCGWindowBounds": {"X": 410, "Y": 310, "Width": 200, "Height": 100}},
+                ],
+            })},
+            expect_allow=True,
+        )
+        assert r["ok"] is True and r["confirmed"] is True
+
+        # 5. Foreign window with missing bounds -> fails closed (Cancel)
+        r = run_case(
+            "missing_bounds",
+            {"BOSUN_TEST_WINDOWS_JSON": json.dumps({
+                "alert_frame": alert_frame,
+                "self_pid": 100,
+                "windows": [{"kCGWindowOwnerPID": 999, "kCGWindowIsOnscreen": True}],
+            })},
+            expect_allow=False,
+        )
+        assert r["ok"] is False and r["error"] == "declined"
+
+        # 6. Empty alert frame -> fails closed (Cancel)
+        r = run_case(
+            "empty_frame",
+            {"BOSUN_TEST_WINDOWS_JSON": json.dumps({
+                "alert_frame": {"X": 0, "Y": 0, "Width": 0, "Height": 0},
+                "self_pid": 100,
+                "windows": [],
+            })},
+            expect_allow=False,
+        )
+        assert r["ok"] is False and r["error"] == "declined"
+
+        # 7. Alert window not key -> Cancel
+        r = run_case("not_key", {"BOSUN_TEST_WINDOW_KEY": "0"}, expect_allow=False)
+        assert r["ok"] is False and r["error"] == "declined"
+
+        # 8. App not active -> Cancel
+        r = run_case("not_active", {"BOSUN_TEST_APP_ACTIVE": "0"}, expect_allow=False)
+        assert r["ok"] is False and r["error"] == "declined"
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)
