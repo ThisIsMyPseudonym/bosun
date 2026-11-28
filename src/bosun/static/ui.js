@@ -305,6 +305,12 @@ MC.jobLabel = (j) => ((Array.isArray(j.argv) && j.argv[0] === "pin" ? MC.PIN_LAB
 // a Mac app with its own updater: Bosun opens it and the app does the rest
 MC.openable = (m) => MC.MACHINE.kind === "mac" && m.self_updates && m.manual && /\.app$/.test(m.location || "")
   && ["mac-app", "brew-cask"].includes(m.source);
+MC.inAppRunFor = (S, key) => (S && S.inAppRuns && S.inAppRuns[key]) || null;
+MC.inAppBusyFor = (S, key) => {
+  const run = MC.inAppRunFor(S, key);
+  if (run && run.status === "running") return true;
+  return !!(S && S.computerUse && S.computerUse.item_key === key);
+};
 // a Mac app with no updater that is updated by hand: Bosun can watch its bundle for the new version (appwatch.py)
 MC.watchable = (m) => MC.MACHINE.kind === "mac" && m.source === "mac-app" && !m.self_updates && !m.vendor && !!m.available
   && /\.app$/.test(m.location || "");
@@ -389,7 +395,7 @@ MC.itemAction = function itemAction(S, i) {
   const again = job && job.status === "failed";
   const route = MC.routeOf(S, i);
   const big = MC.bigJump(i) ? `${MC.jumpNote(i)} ` : "";
-  const say = (label, short, how, act) => ({ label, short: short || label, how: big + how, title: big + how, act });
+  const say = (label, short, how, act, disabled = false) => ({ label, short: short || label, how: big + how, title: big + how, act, disabled });
   if (route === "system") return say(`Open ${MC.MACHINE.updates}`, "Open", `${MC.MACHINE.updates} installs this. Bosun opens it for you.`, () => MC.actions.openUpdates());
   if (route === "watch") return null;
   if (MC.pinnable(S, i)) return say("Pin its version", "Pin", "Pins it to the newest version that has been out three days. Bosun backs up the config file first.", () => MC.actions.pin([i.key]));
@@ -410,6 +416,17 @@ MC.itemAction = function itemAction(S, i) {
     return say(label, "", "Bosun runs the command here, in its own terminal, and you type your password there.", () => MC.runRecipe(i.key, i.run, i.name));
   }
   if (MC.heldBack(i)) return null;
+  if (MC.MACHINE.kind === "mac" && i.in_app_plan && i.self_updates && /\.app$/.test(i.location || "")) {
+    if (MC.inAppBusyFor(S, i.key)) return null;
+    if (MC.MACHINE.helper_trusted === false) {
+      return say("Allow Bosun to update apps", "Allow Bosun",
+        "Opens macOS Accessibility settings so Bosun Helper can click the app's own update menu.",
+        () => MC.actions.allowHelper(), !!S.demo);
+    }
+    return say(`Update ${i.name} and restart it`, "Update & restart",
+      `Updates ${i.name} through its own menu and restarts it. Bosun asks for your OK in a macOS dialog, keeps your copy for 14 days, and puts it back if anything goes wrong.`,
+      () => MC.actions.updateInApp(i), !!S.demo);
+  }
   if (MC.openable(i)) return say(`Open ${i.name}`, "Open app", "Opens the app so its own updater can run. Accept the update it offers, or restart it if one is waiting.", () => MC.actions.openApp(i));
   // a manual update Bosun is watching for (appwatch.py): the click was made, the new version isn't there yet
   const watch = MC.watchFor(S, i);

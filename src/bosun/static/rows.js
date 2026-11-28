@@ -134,6 +134,11 @@ function standIn(S, lead, route) {
     return [el("span", { class: `status job-${job.status}`, title: job.hint || job.output || "", text: MC.jobLabel(job) }),
       job.status === "waiting" ? el("button", { class: "link", text: "Cancel", onclick: stop(() => MC.actions.cancelJob(job.id)) }) : null];
   }
+  if (MC.inAppBusyFor(S, lead.key)) {
+    const cu = S.computerUse || {};
+    const msg = cu.state === "waiting_dialog" ? (cu.message || "Waiting for Bosun Helper dialog…") : "Updating in app…";
+    return [el("span", { class: "status job-running", title: msg, text: msg })];
+  }
   if (route === "watch") return [el("span", { class: "state", text: "No fix yet" })];
   if (route === "system") return [];  // one trip to the system's updater covers them: its button is on the group
   if (MC.heldBack(lead)) return [el("span", { class: "state", title: lead.manual, text: "Not offered yet" })];
@@ -156,7 +161,7 @@ function machineRow(S, p, ctx) {
       el("button", { class: "morebtn", "aria-label": `More for ${p.name}`, "aria-haspopup": "menu", "aria-expanded": "false",
         "data-fk": `more:${lead.key}`, onclick: stop((e) => MC.menu(e.currentTarget, MC.itemMenu(S, lead))) }, MC.icon("more", "currentColor", 2.6)));
   } else {
-    acts.append(...(action ? [el("button", { class: "quiet", text: action.short, title: action.title, onclick: stop(action.act) })]
+    acts.append(...(action ? [el("button", { class: "quiet", disabled: !!action.disabled, text: action.short, title: action.title, onclick: stop(action.act) })]
       : standIn(S, lead, route)).filter(Boolean),
       el("button", { class: "morebtn", "aria-label": `More for ${p.name}`, "aria-haspopup": "menu", "aria-expanded": "false",
         "data-fk": `more:${lead.key}`, onclick: stop((e) => MC.menu(e.currentTarget, MC.itemMenu(S, lead))) }, MC.icon("more", "currentColor", 2.6)));
