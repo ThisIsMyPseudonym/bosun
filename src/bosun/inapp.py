@@ -110,28 +110,21 @@ def _default_launch_bg(bundle_path: Path) -> None:
     )
 
 
-def _session_running(sess: Any) -> bool:
-    try:
-        reply = sess.call("state")
-    except cu_helper.HelperError:
-        return False
-    return bool(reply.get("ok") and reply.get("running"))
-
-
-def _ensure_running(sess: Any, bundle_path: Path, deps: _RunnerDeps) -> tuple[bool, bool, str]:
-    """Return `(ok, launched_by_bosun, err)`. Launches in background if the app is not currently running."""
-    if _session_running(sess):
+def _ensure_running(bundle_path: Path, deps: _RunnerDeps) -> tuple[bool, bool, str]:
+    """Return `(ok, launched_by_bosun, err)`. Checks running state by bundle path, never helper pinned PIDs."""
+    if guard._default_is_running(bundle_path, deps.run_cmd):
         return True, False, ""
     try:
         deps.launch_bg(bundle_path)
     except OSError as exc:
-        return False, False, f"Could not launch {bundle_path.stem}: {exc}"
+        return False, False, f"Could not launch {bundle_path.stem} ({exc.__class__.__name__})."
     end = deps.clock() + LAUNCH_WAIT_S
     while deps.clock() < end:
-        if _session_running(sess):
+        if guard._default_is_running(bundle_path, deps.run_cmd):
             return True, True, ""
         deps.pause(min(0.5, max(0.05, end - deps.clock())))
-    return (_session_running(sess), True, "" if _session_running(sess) else f"{bundle_path.stem} did not start in time.")
+    alive = guard._default_is_running(bundle_path, deps.run_cmd)
+    return alive, True, "" if alive else f"{bundle_path.stem} did not start in time."
 
 
 def _later_step_ready(ax: AxTree, plan: Plan, idx: int, localized: dict[str, tuple[str, ...]]) -> bool:
@@ -266,13 +259,13 @@ def _finalize(
 
 def _after_steps(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
-    sess: Any, step_out: _StepOutcome, *, version_wanted: str, launched_by_bosun: bool, deps: _RunnerDeps,
+    step_out: _StepOutcome, *, version_wanted: str, launched_by_bosun: bool, deps: _RunnerDeps,
 ) -> RunOutcome:
     if step_out.status in ("not_offered", "stopped"):
         if step_out.status == "not_offered" and version_wanted:
             cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
         if launched_by_bosun and step_out.status == "not_offered":
-            sess.call("quit")
+            guard.quit_bundle(snap.bundle_path, deps.run_cmd)
         cu_staging.discard_copy(snap.kept_copy)
         return _finalize(
             store, tr, run_id, plan_name=plan.family, step=step_out.step, version_before=snap.version,
@@ -285,14 +278,14 @@ def _after_steps(
     with trace.span("inapp", "after_check", plan=plan.family, bundle_id=snap.bundle_id) as sp:
         res = guard.after(
             snap, store=store, kept_root=guard.kept_root_for(data_dir), ok=step_out.ok, mutated=step_out.mutated,
-            failure_reason=step_out.reason, quit_fn=lambda: sess.call("quit"), is_running_fn=lambda: _session_running(sess),
-            launch_fn=deps.launch_bg, run=deps.run_cmd, read=deps.read_app, pause=deps.pause, clock=deps.clock,
+            failure_reason=step_out.reason, launch_fn=deps.launch_bg, run=deps.run_cmd, read=deps.read_app,
+            pause=deps.pause, clock=deps.clock,
         )
         sp.set(status=res.status, restored=res.restored, version_after=res.version_after)
-    if res.status == "not_offered" and version_wanted:
+    if res.status == "not_offered" and version_wanted and not step_out.mutated:
         cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
     if launched_by_bosun and res.ok:
-        sess.call("quit")
+        guard.quit_bundle(snap.bundle_path, deps.run_cmd)
     return _finalize(
         store, tr, run_id, plan_name=plan.family, step=step_out.step if not step_out.ok else "after_check",
         version_before=snap.version, version_after=res.version_after, status=res.status,
@@ -318,7 +311,7 @@ def _execute_in_session(
             data_dir, bundle_id=snap.bundle_id, bundle_path=snap.bundle_path,
             reason=reason_code, timeout=min(plan.timeout_s, cu_helper.MAX_SESSION_DEADLINE_S),
         ) as sess:
-            ok_start, launched_by_bosun, start_err = _ensure_running(sess, snap.bundle_path, deps)
+            ok_start, launched_by_bosun, start_err = _ensure_running(snap.bundle_path, deps)
             if not ok_start:
                 cu_staging.discard_copy(snap.kept_copy)
                 return _finalize(
@@ -326,10 +319,10 @@ def _execute_in_session(
                     version_after=snap.version, status="failed", restored=False, reason=start_err, now_fn=deps.now,
                 )
             step_out = _run_plan_steps(store, run_id, sess, plan, snap, deps)
-            return _after_steps(
-                store, data_dir, run_id, tr, plan, snap, sess, step_out,
-                version_wanted=version_wanted, launched_by_bosun=launched_by_bosun, deps=deps,
-            )
+        return _after_steps(
+            store, data_dir, run_id, tr, plan, snap, step_out,
+            version_wanted=version_wanted, launched_by_bosun=launched_by_bosun, deps=deps,
+        )
     except cu_helper.HelperDeclined as exc:
         cu_staging.discard_copy(snap.kept_copy)
         return _finalize(

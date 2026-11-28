@@ -195,6 +195,14 @@ def test_after_reports_go_back_guidance_when_app_refuses_to_quit(tmp_path, monke
     )
     assert res.ok is False and res.status == "failed" and res.restored is False
     assert "go back" in res.reason.lower()
+    assert "2.1.0" in res.reason
+    assert "failed" in res.reason.lower() or "check" in res.reason.lower()
+    # Must NOT restore under a live process; must remember rejected 2.1.0 and keep Go back copy
+    from bosun.collectors.mac import read_app
+    assert read_app(bundle).version == "2.1.0"
+    assert goback.put_back(st).get(str(bundle)) == "2.0.0"
+    assert goback._read(st).get(str(bundle)) == {"left": "2.1.0", "back": "2.0.0"}
+    assert goback.listing(kept_root)[0]["kept"] == "2.0.0"
 
 
 def test_after_returns_not_offered_when_version_unchanged(tmp_path, monkeypatch):

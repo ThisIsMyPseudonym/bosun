@@ -249,3 +249,64 @@ func targetApps(bundleId: String, bundlePath: String, pinnedPids: Set<pid_t> = [
         return true
     }
 }
+
+struct CandidateProcess {
+    let pid: pid_t
+    let bundleId: String
+    let bundlePath: String
+    let executablePath: String
+}
+
+func expectedExecutablePath(bundlePath: String) -> String? {
+    let resolved = URL(fileURLWithPath: bundlePath).resolvingSymlinksInPath().standardizedFileURL
+    guard let info = readBundleInfoPlist(bundleURL: resolved),
+          let execName = info["CFBundleExecutable"] as? String,
+          !execName.isEmpty,
+          !execName.contains("/") else { return nil }
+    return resolved
+        .appendingPathComponent("Contents")
+        .appendingPathComponent("MacOS")
+        .appendingPathComponent(execName)
+        .resolvingSymlinksInPath()
+        .standardizedFileURL.path
+}
+
+// Re-pin a confirmed session only once all previously pinned PIDs have exited, target policy still holds,
+// and the replacement process matches the confirmed bundle id, bundle path, and executable path.
+func resolveRepinnedPids(
+    sessionBundleId: String,
+    sessionBundlePath: String,
+    currentPinnedPids: Set<pid_t>,
+    pinnedExecutablePath: String?,
+    pidAlive: (pid_t) -> Bool,
+    candidates: [CandidateProcess]
+) -> (pids: Set<pid_t>, executablePath: String?) {
+    guard validateTarget(bundleId: sessionBundleId, bundlePath: sessionBundlePath) == nil else {
+        return ([], pinnedExecutablePath)
+    }
+    if !currentPinnedPids.filter(pidAlive).isEmpty {
+        return (currentPinnedPids, pinnedExecutablePath)
+    }
+    let resolvedBundle = URL(fileURLWithPath: sessionBundlePath).resolvingSymlinksInPath().standardizedFileURL.path
+    let prefix = resolvedBundle.hasSuffix("/") ? resolvedBundle : resolvedBundle + "/"
+    let wantExec = pinnedExecutablePath ?? expectedExecutablePath(bundlePath: resolvedBundle)
+    let matched = candidates.filter { cand in
+        guard cand.pid > 0, cand.bundleId == sessionBundleId else { return false }
+        let candBundle = URL(fileURLWithPath: cand.bundlePath).resolvingSymlinksInPath().standardizedFileURL.path
+        guard candBundle == resolvedBundle else { return false }
+        let candExec = URL(fileURLWithPath: cand.executablePath).resolvingSymlinksInPath().standardizedFileURL.path
+        guard candExec.hasPrefix(prefix) else { return false }
+        if let wantExec {
+            return candExec == wantExec
+        }
+        return true
+    }
+    guard let first = matched.first else {
+        return ([], pinnedExecutablePath)
+    }
+    let chosenExec = wantExec ?? URL(fileURLWithPath: first.executablePath).resolvingSymlinksInPath().standardizedFileURL.path
+    let pids = Set(matched.filter {
+        URL(fileURLWithPath: $0.executablePath).resolvingSymlinksInPath().standardizedFileURL.path == chosenExec
+    }.map { $0.pid })
+    return (pids, chosenExec)
+}

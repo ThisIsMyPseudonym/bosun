@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -77,6 +78,7 @@ class _AfterCtx:
     read: ReadFn
     quit_fn: QuitFn | None
     is_running: IsRunningFn
+    is_running_strict: IsRunningFn
     launch_fn: LaunchFn
     pause: Callable[[float], None]
     clock: Callable[[], float]
@@ -88,9 +90,52 @@ def kept_root_for(data_dir: Path) -> Path:
     return data_dir / "kept-apps"
 
 
-def _default_is_running(bundle_path: Path, run: RunFn) -> bool:
+def _default_is_running(bundle_path: Path, run: RunFn, *, on_error: bool = False) -> bool:
     ps = run([goback.PS, "-axo", "comm="], timeout=15)
-    return bool(ps.ok and appguard.running(bundle_path, ps.stdout))
+    if not ps.ok:
+        return on_error
+    return appguard.running(bundle_path, ps.stdout)
+
+
+def bundle_pids(bundle_path: Path, run: RunFn = proc.run) -> tuple[int, ...] | None:
+    """PIDs of this user's processes running from `bundle_path`, or None if `ps` failed (fail closed)."""
+    ps = run([goback.PS, "-axo", "pid=,uid=,comm="], timeout=15)
+    if not ps.ok:
+        return None
+    prefixes = {f"{bundle_path}/", f"{bundle_path.resolve()}/"}
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    my_pid = os.getpid()
+    found: list[int] = []
+    for line in ps.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid, uid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if pid <= 0 or pid == my_pid or (my_uid is not None and uid != my_uid):
+            continue
+        if any(parts[2].startswith(pfx) for pfx in prefixes):
+            found.append(pid)
+    return tuple(found)
+
+
+def quit_bundle(bundle_path: Path, run: RunFn = proc.run) -> bool:
+    """Gracefully ask every process running from `bundle_path` to quit via SIGTERM (never force-kills)."""
+    pids = bundle_pids(bundle_path, run)
+    if pids is None:
+        return False
+    all_sent = True
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            log.warning("SIGTERM to pid %d for %s failed: %s", pid, bundle_path.stem, exc)
+            all_sent = False
+    return all_sent
 
 
 def _default_launch(bundle_path: Path) -> None:
@@ -173,14 +218,16 @@ def before(
 
 
 def _quit_for_rollback(snap: BeforeSnapshot, ctx: _AfterCtx) -> bool:
-    if not ctx.is_running():
+    if not ctx.is_running_strict():
         return True
-    if ctx.quit_fn is not None:
-        try:
+    try:
+        if ctx.quit_fn is not None:
             ctx.quit_fn()
-        except Exception as exc:
-            log.warning("helper quit for %s failed during rollback: %s", snap.app_name, exc)
-    return _wait_for(lambda: not ctx.is_running(), timeout_s=ctx.quit_wait_s, pause=ctx.pause, clock=ctx.clock)
+        else:
+            quit_bundle(snap.bundle_path, ctx.run)
+    except Exception as exc:
+        log.warning("quit for %s failed during rollback: %s", snap.app_name, exc)
+    return _wait_for(lambda: not ctx.is_running_strict(), timeout_s=ctx.quit_wait_s, pause=ctx.pause, clock=ctx.clock)
 
 
 def _set_aside_fallback(snap: BeforeSnapshot, why: str, problem: str, rejected_ver: str, kept_root: Path) -> AfterResult:
@@ -209,10 +256,14 @@ def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx)
             snap.kept_copy, ctx.kept_root,
             bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
         )
+        if ctx.store is not None and rejected_ver:
+            goback.remember(ctx.store, str(snap.bundle_path), rejected_ver, snap.version)
+        running_label = f"{snap.app_name} {rejected_ver}" if rejected_ver else snap.app_name
         return AfterResult(
             ok=False, status="failed", version_after=rejected_ver, restored=False,
             reason=(
-                f"{why} {snap.app_name} didn't quit so Bosun could not put {snap.version} back. "
+                f"{why} {running_label} failed Bosun's check and is still running because it didn't quit, "
+                f"so Bosun could not put {snap.version} back. "
                 f"Quit {snap.app_name} and click Go back in Bosun."
             ),
         )
@@ -315,7 +366,8 @@ def after(
     run_fn, read_fn = run or proc.run, read or read_app
     ctx = _AfterCtx(
         store=store, kept_root=kept_root, run=run_fn, read=read_fn, quit_fn=quit_fn,
-        is_running=is_running_fn or (lambda: _default_is_running(snap.bundle_path, run_fn)),
+        is_running=is_running_fn or (lambda: _default_is_running(snap.bundle_path, run_fn, on_error=False)),
+        is_running_strict=is_running_fn or (lambda: _default_is_running(snap.bundle_path, run_fn, on_error=True)),
         launch_fn=launch_fn or _default_launch, pause=pause, clock=clock,
         wait_running_s=wait_running_s, quit_wait_s=quit_wait_s,
     )

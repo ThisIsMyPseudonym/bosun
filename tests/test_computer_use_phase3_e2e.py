@@ -51,9 +51,20 @@ def _make_app(path: Path, *, bundle_id: str, version: str, feed: str = "") -> Pa
     return path
 
 
-def _fake_codesign(teams: dict[str, str]):
+def _fake_codesign(teams: dict[str, str], *, running: list[Path] | None = None):
+    import os
+
+    uid = os.getuid() if hasattr(os, "getuid") else 501
+
     def _run(argv, timeout=60, **kw):
         cmd = argv[0]
+        if cmd == goback.PS:
+            paths = list(running) if running is not None else []
+            if "pid=" in argv[-1]:
+                lines = [f"{1000 + i} {uid} {p}/Contents/MacOS/{p.stem}" for i, p in enumerate(paths)]
+            else:
+                lines = [f"{p}/Contents/MacOS/{p.stem}" for p in paths]
+            return proc.Result(tuple(argv), 0, "\n".join(lines) + ("\n" if lines else ""), "")
         if cmd == appguard.CP:
             shutil.copytree(argv[-2], argv[-1])
             return proc.Result(tuple(argv), 0, "", "")
@@ -145,7 +156,7 @@ def test_e2e_sparkle_and_squirrel_success_and_run_trace_view(tmp_path, monkeypat
                 [_fx("sparkle/2.0.0_before.json"), _fx("sparkle/2.0.0_offered.json"), _fx("sparkle/2.0.0_ready.json")],
                 on_action=on_sparkle,
             ),
-            run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None, restart_wait_s=0.0,
+            run_cmd=_fake_codesign({"default": TEAM_A}, running=[sparkle_bundle]), pause=lambda _s: None, restart_wait_s=0.0,
         )
         assert res1.ok is True and res1.status == "ok" and res1.version_after == "2.1.0" and res1.restored is False
 
@@ -164,7 +175,7 @@ def test_e2e_sparkle_and_squirrel_success_and_run_trace_view(tmp_path, monkeypat
                 [_fx("squirrel/4.40.0_before.json"), _fx("squirrel/4.40.0_before.json"), _fx("squirrel/4.40.0_ready.json")],
                 on_action=on_slack,
             ),
-            run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None, restart_wait_s=0.0,
+            run_cmd=_fake_codesign({"default": TEAM_A}, running=[slack_bundle]), pause=lambda _s: None, restart_wait_s=0.0,
         )
         assert res2.ok is True and res2.status == "ok" and res2.version_after == "4.41.0"
 
@@ -193,8 +204,11 @@ def test_e2e_rollback_on_signer_mismatch_crash_on_start_and_wont_quit_guidance(t
         "self_updates": True, "updater_name": "the app's own update feed",
     }
 
-    # 1. Signer mismatch rollback -> quits via helper, restores Team A copy, records in goback
+    # 1. Signer mismatch rollback -> quits by bundle path, restores Team A copy, records in goback
     teams = {str(bundle): TEAM_A, "default": TEAM_A}
+    live1 = [bundle]
+    killed1: list[int] = []
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", lambda pid, _sig: (killed1.append(pid), live1.clear()))
 
     def swap_bad_signer(verb, params):
         if verb == "press" and params.get("title") == "Install and Relaunch":
@@ -212,20 +226,22 @@ def test_e2e_rollback_on_signer_mismatch_crash_on_start_and_wont_quit_guidance(t
         return s
 
     out_sig = inapp.run_tier1(
-        st, tmp_path, item, open_session_fn=open_bad, run_cmd=_fake_codesign(teams),
+        st, tmp_path, item, open_session_fn=open_bad, run_cmd=_fake_codesign(teams, running=live1),
         pause=lambda _s: None, restart_wait_s=0.0,
     )
     assert out_sig.status == "restored" and out_sig.restored is True and out_sig.version_after == "2.0.0"
-    assert any(v == "quit" for v, _ in sessions[-1].calls)
+    assert len(killed1) >= 1
     assert read_app(bundle).version == "2.0.0"
     assert goback.put_back(st).get(str(bundle)) == "2.0.0"
 
     # 2. Crash on start rollback -> updated app exits and won't stay running -> restored
     teams[str(bundle)] = TEAM_A
+    live2 = [bundle]
 
     def swap_crashing(verb, params):
         if verb == "press" and params.get("title") == "Install and Relaunch":
             _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/cast.xml")
+            live2.clear()
             sessions[-1].running = False
 
     def open_crash(*a, **kw):
@@ -249,14 +265,17 @@ def test_e2e_rollback_on_signer_mismatch_crash_on_start_and_wont_quit_guidance(t
 
     clk1, pause1 = _fake_clock()
     out_crash = inapp.run_tier1(
-        st, tmp_path, item, open_session_fn=open_crash, run_cmd=_fake_codesign(teams),
-        launch_bg_fn=lambda _p: None,  # crashes immediately, running stays False
+        st, tmp_path, item, open_session_fn=open_crash, run_cmd=_fake_codesign(teams, running=live2),
+        launch_bg_fn=lambda _p: None,  # crashes immediately, running stays empty
         pause=pause1, clock=clk1, restart_wait_s=0.0,
     )
     assert out_crash.status == "restored" and out_crash.restored is True
     assert read_app(bundle).version == "2.0.0"
 
     # 3. Won't quit -> refuses to overwrite running bundle, gives Go back guidance
+    live3 = [bundle]
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", lambda _pid, _sig: None)  # refuses to terminate
+
     def open_wont_quit(*a, **kw):
         return _ScriptedSession(
             [_fx("sparkle/2.0.0_before.json"), _fx("sparkle/2.0.0_offered.json"), _fx("sparkle/2.0.0_ready.json")],
@@ -266,11 +285,12 @@ def test_e2e_rollback_on_signer_mismatch_crash_on_start_and_wont_quit_guidance(t
 
     clk2, pause2 = _fake_clock()
     out_wq = inapp.run_tier1(
-        st, tmp_path, item, open_session_fn=open_wont_quit, run_cmd=_fake_codesign(teams),
+        st, tmp_path, item, open_session_fn=open_wont_quit, run_cmd=_fake_codesign(teams, running=live3),
         pause=pause2, clock=clk2, restart_wait_s=0.0,
     )
     assert out_wq.status == "failed" and out_wq.restored is False
     assert "go back" in out_wq.reason.lower()
+    assert read_app(bundle).version == "2.1.0"
 
 
 def test_e2e_unexpected_tree_not_offered_modal_password_offer_cancel_and_demo(tmp_path, monkeypatch):
@@ -291,7 +311,7 @@ def test_e2e_unexpected_tree_not_offered_modal_password_offer_cancel_and_demo(tm
     out_unexp = inapp.run_tier1(
         st, tmp_path, item_to_dict(slack),
         open_session_fn=lambda *a, **kw: _ScriptedSession([unexpected]),
-        run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None,
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[slack_bundle]), pause=lambda _s: None,
     )
     assert out_unexp.status == "failed" and out_unexp.restored is False and out_unexp.step == "open_check"
     assert read_app(slack_bundle).version == "4.40.0"
@@ -300,7 +320,7 @@ def test_e2e_unexpected_tree_not_offered_modal_password_offer_cancel_and_demo(tm
     out_no = inapp.run_tier1(
         st, tmp_path, item_to_dict(slack),
         open_session_fn=lambda *a, **kw: _ScriptedSession([_fx("squirrel/4.40.0_before.json"), _fx("squirrel/4.40.0_up_to_date.json")]),
-        run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None,
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[slack_bundle]), pause=lambda _s: None,
     )
     assert out_no.status == "not_offered"
     assert appupdaters.Asker(store=st).ask("com.tinyspeck.slackmacgap", str(slack_bundle), "4.40.0").state == appupdaters.NOT_OFFERED
@@ -373,7 +393,7 @@ def test_e2e_non_mac_skip_direct_menu_fallback_and_already_ready_step_skip(tmp_p
     out_skip = inapp.run_tier1(
         st, tmp_path, item,
         open_session_fn=lambda *a, **kw: _ScriptedSession([_fx("squirrel/4.40.0_ready.json")], on_action=on_ready_click),
-        run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None, restart_wait_s=0.0,
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[slack_bundle]), pause=lambda _s: None, restart_wait_s=0.0,
     )
     assert out_skip.ok is True and clicked_menus == [["Slack", "Restart to Update"]]
 
@@ -392,7 +412,7 @@ def test_e2e_non_mac_skip_direct_menu_fallback_and_already_ready_step_skip(tmp_p
     out_direct = inapp.run_tier1(
         st, tmp_path, item,
         open_session_fn=lambda *a, **kw: _ScriptedSession([empty_menu_tree], on_action=on_direct),
-        run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None, restart_wait_s=0.0,
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[slack_bundle]), pause=lambda _s: None, restart_wait_s=0.0,
     )
     assert out_direct.ok is True
     assert direct_clicks == [["Slack", "Check for Updates…"], ["Slack", "Restart to Update"]]

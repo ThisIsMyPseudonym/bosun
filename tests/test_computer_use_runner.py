@@ -36,9 +36,21 @@ def _make_app(path: Path, *, bundle_id: str, version: str, feed: str = "") -> Pa
     return path
 
 
-def _fake_codesign(teams: dict[str, str]):
+def _fake_codesign(teams: dict[str, str], *, running: list[Path] | None = None):
+    import os
+    from bosun import goback
+
+    uid = os.getuid() if hasattr(os, "getuid") else 501
+
     def _run(argv, timeout=60, **kw):
         cmd = argv[0]
+        if cmd == goback.PS:
+            paths = list(running) if running is not None else []
+            if "pid=" in argv[-1]:
+                lines = [f"{1000 + i} {uid} {p}/Contents/MacOS/{p.stem}" for i, p in enumerate(paths)]
+            else:
+                lines = [f"{p}/Contents/MacOS/{p.stem}" for p in paths]
+            return proc.Result(tuple(argv), 0, "\n".join(lines) + ("\n" if lines else ""), "")
         if cmd == appguard.CP:
             shutil.copytree(argv[-2], argv[-1])
             return proc.Result(tuple(argv), 0, "", "")
@@ -121,6 +133,14 @@ def test_sparkle_tier1_happy_path_single_session_and_background_launch(tmp_path,
 
     sessions: list[_FakeSession] = []
     launched: list[Path] = []
+    running_apps: list[Path] = []
+    killed: list[int] = []
+
+    def fake_kill(pid: int, sig: int) -> None:
+        killed.append(pid)
+        running_apps.clear()
+
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", fake_kill)
 
     def on_action(verb, params):
         if verb == "press" and params.get("title") == "Install and Relaunch":
@@ -142,6 +162,7 @@ def test_sparkle_tier1_happy_path_single_session_and_background_launch(tmp_path,
 
     def fake_launch(path: Path):
         launched.append(path)
+        running_apps.append(path)
         sessions[-1].running = True
 
     try:
@@ -161,7 +182,7 @@ def test_sparkle_tier1_happy_path_single_session_and_background_launch(tmp_path,
             },
             actor="user",
             open_session_fn=fake_open,
-            run_cmd=_fake_codesign({"default": TEAM_A}),
+            run_cmd=_fake_codesign({"default": TEAM_A}, running=running_apps),
             launch_bg_fn=fake_launch,
             pause=lambda _s: None,
         )
@@ -173,7 +194,8 @@ def test_sparkle_tier1_happy_path_single_session_and_background_launch(tmp_path,
     assert sessions[0].reason == "in_app_update"
     assert launched == [bundle]
     verbs = [v for v, _ in sessions[0].calls]
-    assert "menu" in verbs and "press" in verbs and verbs[-1] == "quit"
+    assert "menu" in verbs and "press" in verbs
+    assert len(killed) == 1 and running_apps == []
     # Persisted in in_app_runs and trace
     row = cu_store.get_by_trace(st, out.trace_id)
     assert row is not None and row["status"] == "ok" and row["version_after"] == "2.1.0" and row["plan"] == "sparkle"
@@ -214,7 +236,7 @@ def test_squirrel_agent_uses_agent_reason_and_records_not_offered_in_asker(tmp_p
         },
         actor="agent:claude",
         open_session_fn=fake_open,
-        run_cmd=_fake_codesign({"default": TEAM_A}),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
         pause=lambda _s: None,
     )
     assert out.ok is False and out.status == "not_offered" and out.restored is False
@@ -263,7 +285,7 @@ def test_runner_handles_declined_dialog_password_prompt_and_modal_stop(tmp_path,
     out_pw = inapp.run_tier1(
         st, tmp_path, item,
         open_session_fn=lambda *a, **kw: _FakeSession(trees=[_fixture("sparkle/2.0.0_password_prompt.json")]),
-        run_cmd=_fake_codesign({"default": TEAM_A}),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
         pause=lambda _s: None,
     )
     assert out_pw.status == "stopped" and "password" in out_pw.reason.lower()
@@ -272,7 +294,7 @@ def test_runner_handles_declined_dialog_password_prompt_and_modal_stop(tmp_path,
     out_modal = inapp.run_tier1(
         st, tmp_path, item,
         open_session_fn=lambda *a, **kw: _FakeSession(trees=[_fixture("sparkle/2.0.0_modal_open.json")]),
-        run_cmd=_fake_codesign({"default": TEAM_A}),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
         pause=lambda _s: None,
     )
     assert out_modal.status == "stopped" and "window" in out_modal.reason.lower()
@@ -317,7 +339,7 @@ def test_declined_and_not_offered_runner_preserves_existing_go_back_copy(tmp_pat
     bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap", version="4.39.0")
     monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
     st = Store(tmp_path / "bosun.db")
-    run_cmd = _fake_codesign({"default": TEAM_A})
+    run_cmd = _fake_codesign({"default": TEAM_A}, running=[bundle])
 
     prior = appguard.keep(bundle, kept_root, "com.tinyspeck.slackmacgap", "4.39.0", run_cmd)
     _make_app(bundle, bundle_id="com.tinyspeck.slackmacgap", version="4.40.0")
@@ -388,13 +410,15 @@ def test_runner_proceeds_when_release_notes_say_latest_version_and_never_skips_a
             trees=[_fixture("sparkle/2.0.0_before.json"), offered_with_notes, _fixture("sparkle/2.0.0_ready.json")],
             on_action=on_action,
         ),
-        run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None, restart_wait_s=0.0,
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]), pause=lambda _s: None, restart_wait_s=0.0,
     )
     assert out.ok is True and out.status == "ok" and out.version_after == "2.1.0"
 
     # 2. Once Install Update (mutating step) has run, a later "up to date" window must NOT skip guard.after!
     _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
     teams = {str(bundle): TEAM_A, "default": TEAM_A}
+    live_mut = [bundle]
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", lambda _pid, _sig: live_mut.clear())
 
     def swap_bad_on_install(verb, params):
         if verb == "press" and params.get("title") == "Install Update":
@@ -419,7 +443,7 @@ def test_runner_proceeds_when_release_notes_say_latest_version_and_never_skips_a
             ],
             on_action=swap_bad_on_install,
         ),
-        run_cmd=_fake_codesign(teams), pause=pause, clock=clk, restart_wait_s=0.0,
+        run_cmd=_fake_codesign(teams, running=live_mut), pause=pause, clock=clk, restart_wait_s=0.0,
     )
     assert out_mut.status == "restored" and out_mut.restored is True
     assert cu_store.is_not_offered(st, "com.example.sparkleapp", "2.0.0", "2.1.0") is False
@@ -461,7 +485,7 @@ def test_direct_menu_polling_activates_app_only_once(tmp_path, monkeypatch):
     out = inapp.run_tier1(
         st, tmp_path, item,
         open_session_fn=lambda *a, **kw: _PollingMenuSession(),
-        run_cmd=_fake_codesign({"default": TEAM_A}),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
         pause=lambda _s: None,
         restart_wait_s=0.0,
     )
@@ -469,3 +493,162 @@ def test_direct_menu_polling_activates_app_only_once(tmp_path, monkeypatch):
     assert len(menu_calls) >= 4
     assert menu_calls[0].get("activate") is True
     assert all(c.get("activate") is False for c in menu_calls[1:]), menu_calls
+
+
+def test_relaunch_pid_change_succeeds_for_same_signer_rolls_back_for_bad_signer_and_handles_quit_failure(
+    tmp_path, monkeypatch,
+):
+    import os
+    from bosun import goback
+    from bosun.collectors.mac import read_app
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    bundle = _make_app(
+        apps_dir / "SparkleApp.app",
+        bundle_id="com.example.sparkleapp",
+        version="2.0.0",
+        feed="https://example.com/appcast.xml",
+    )
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    uid = os.getuid() if hasattr(os, "getuid") else 501
+    exe = f"{bundle}/Contents/MacOS/SparkleApp"
+
+    def make_env(teams: dict[str, str], live_pids: dict[int, str], *, refuse_term: bool = False):
+        killed: list[int] = []
+
+        def run_cmd(argv, timeout=60, **kw):
+            if argv[0] == goback.PS:
+                fmt = argv[-1]
+                if "pid=" in fmt:
+                    lines = [f"{pid} {uid} {path}" for pid, path in live_pids.items()]
+                else:
+                    lines = list(live_pids.values())
+                return proc.Result(tuple(argv), 0, "\n".join(lines) + ("\n" if lines else ""), "")
+            return _fake_codesign(teams)(argv, timeout=timeout, **kw)
+
+        def fake_kill(pid: int, sig: int) -> None:
+            killed.append(pid)
+            if not refuse_term:
+                live_pids.pop(pid, None)
+
+        return run_cmd, fake_kill, killed
+
+    class _StalePidSession(_FakeSession):
+        """Simulates a helper pinned to the pre-relaunch PID: once relaunched, state reports not running."""
+
+        def __init__(self, trees, *, pinned_pid: int | None, live_pids: dict[int, str], on_action=None):
+            super().__init__(trees=trees, running=pinned_pid in live_pids, on_action=on_action)
+            self.pinned_pid = pinned_pid
+            self.live_pids = live_pids
+
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            if verb == "state":
+                self.calls.append((verb, dict(params or {})))
+                alive = self.pinned_pid is not None and self.pinned_pid in self.live_pids
+                return {"ok": True, "running": alive, "pids": [self.pinned_pid] if alive else []}
+            if verb == "quit":
+                self.calls.append((verb, dict(params or {})))
+                if self.pinned_pid is not None and self.pinned_pid in self.live_pids:
+                    self.live_pids.pop(self.pinned_pid, None)
+                    return {"ok": True, "terminated": 1}
+                return {"ok": True, "terminated": 0}
+            return super().call(verb, params=params, **kw)
+
+    item = {
+        "key": "mac-app:com.example.sparkleapp", "source": "mac-app", "package_id": "com.example.sparkleapp",
+        "name": "SparkleApp", "installed": "2.0.0", "available": "2.1.0", "location": str(bundle),
+        "self_updates": True, "updater_name": "the app's own update feed",
+    }
+
+    # 1. Same-signer relaunch changes PID 1000 -> 2000 (launched by Bosun): result is OK and PID 2000 is quit!
+    st1 = Store(tmp_path / "s1.db")
+    live1: dict[int, str] = {}
+    run1, kill1, killed1 = make_env({"default": TEAM_A}, live1)
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill1)
+
+    def launch1(p: Path) -> None:
+        live1[1000] = exe
+
+    def on_relaunch_good(verb, params):
+        if verb == "press" and params.get("title") == "Install and Relaunch":
+            _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+            live1.pop(1000, None)
+            live1[2000] = exe
+
+    out_ok = inapp.run_tier1(
+        st1, tmp_path / "d1", item,
+        open_session_fn=lambda *a, **kw: _StalePidSession(
+            [_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+            pinned_pid=1000, live_pids=live1, on_action=on_relaunch_good,
+        ),
+        run_cmd=run1, launch_bg_fn=launch1, pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out_ok.ok is True and out_ok.status == "ok" and out_ok.version_after == "2.1.0"
+    assert 2000 in killed1 and 2000 not in live1
+
+    # 2. Different-signer relaunch changes PID 1000 -> 3000: quits PID 3000 cleanly, then restores 2.0.0
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    st2 = Store(tmp_path / "s2.db")
+    teams2 = {str(bundle): TEAM_A, "default": TEAM_A}
+    live2: dict[int, str] = {1000: exe}
+    run2, kill2, killed2 = make_env(teams2, live2)
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill2)
+
+    def on_relaunch_bad(verb, params):
+        if verb == "press" and params.get("title") == "Install and Relaunch":
+            _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+            teams2[str(bundle)] = TEAM_B
+            live2.pop(1000, None)
+            live2[3000] = exe
+
+    out_bad = inapp.run_tier1(
+        st2, tmp_path / "d2", item,
+        open_session_fn=lambda *a, **kw: _StalePidSession(
+            [_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+            pinned_pid=1000, live_pids=live2, on_action=on_relaunch_bad,
+        ),
+        run_cmd=run2, pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out_bad.status == "restored" and out_bad.restored is True and out_bad.version_after == "2.0.0"
+    assert 3000 in killed2 and 3000 not in live2
+    assert read_app(bundle).version == "2.0.0"
+
+    # 3. Different-signer relaunch + quit fails (PID 4000 stays alive): NO restore under live process, warns clearly
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    st3 = Store(tmp_path / "s3.db")
+    teams3 = {str(bundle): TEAM_A, "default": TEAM_A}
+    live3: dict[int, str] = {1000: exe}
+    run3, kill3, killed3 = make_env(teams3, live3, refuse_term=True)
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill3)
+
+    def on_relaunch_stuck(verb, params):
+        if verb == "press" and params.get("title") == "Install and Relaunch":
+            _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+            teams3[str(bundle)] = TEAM_B
+            live3.pop(1000, None)
+            live3[4000] = exe
+
+    now_box = [100.0]
+
+    def clk() -> float:
+        return now_box[0]
+
+    def pause(dt: float) -> None:
+        now_box[0] += max(dt, 1.0)
+
+    d3 = tmp_path / "d3"
+    out_stuck = inapp.run_tier1(
+        st3, d3, item,
+        open_session_fn=lambda *a, **kw: _StalePidSession(
+            [_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+            pinned_pid=1000, live_pids=live3, on_action=on_relaunch_stuck,
+        ),
+        run_cmd=run3, pause=pause, clock=clk, restart_wait_s=0.0,
+    )
+    assert out_stuck.status == "failed" and out_stuck.restored is False
+    assert 4000 in killed3 and 4000 in live3
+    assert read_app(bundle).version == "2.1.0"  # never restored under live process
+    assert "2.1.0" in out_stuck.reason and "go back" in out_stuck.reason.lower()
+    assert goback._read(st3).get(str(bundle)) == {"left": "2.1.0", "back": "2.0.0"}
+    assert goback.listing(d3 / "kept-apps")[0]["kept"] == "2.0.0"
