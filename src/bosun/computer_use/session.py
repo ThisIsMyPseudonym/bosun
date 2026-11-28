@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -29,7 +30,7 @@ DEFAULT_SESSION_TIMEOUT_S = 300.0
 DEFAULT_RETRIES = 3
 
 _UI_LOCK = threading.Lock()
-_UI_STATE: dict[str, Any] | None = None
+_UI_STATES: dict[str, dict[str, Any]] = {}
 
 
 class HelperError(RuntimeError):
@@ -73,16 +74,32 @@ class HelperBusy(HelperError):
     """Another Bosun Helper dialog or session is already running."""
 
 
-def ui_state() -> dict[str, Any] | None:
-    """Current active computer-use dialog/session state for `/api/state`, or None when idle."""
+def ui_states() -> dict[str, dict[str, Any]]:
+    """All active computer-use dialog/session states keyed by session id."""
     with _UI_LOCK:
-        return dict(_UI_STATE) if _UI_STATE is not None else None
+        return {sid: dict(val) for sid, val in _UI_STATES.items()}
 
 
-def _set_ui_state(state: dict[str, Any] | None) -> None:
-    global _UI_STATE
+def ui_state(session_id: str | None = None) -> dict[str, Any] | None:
+    """Active computer-use state for `session_id` (or the current primary session for `/api/state`), else None."""
     with _UI_LOCK:
-        _UI_STATE = dict(state) if state is not None else None
+        if session_id is not None:
+            entry = _UI_STATES.get(session_id)
+            return dict(entry) if entry is not None else None
+        if not _UI_STATES:
+            return None
+        for entry in reversed(tuple(_UI_STATES.values())):
+            if entry.get("state") == "waiting_dialog":
+                return dict(entry)
+        return dict(next(reversed(_UI_STATES.values())))
+
+
+def _set_ui_state(session_id: str, state: dict[str, Any] | None) -> None:
+    with _UI_LOCK:
+        if state is None:
+            _UI_STATES.pop(session_id, None)
+        else:
+            _UI_STATES[session_id] = {**state, "session_id": session_id}
 
 
 def ensure_helper_gone(pid: int | None) -> None:
@@ -204,6 +221,7 @@ class HelperSession:
         call_dir: Path, sock_path: Path, run: RunFn, timeout: float,
         verify_peer: PeerCheck, expected_pid: ExpectedPid,
     ) -> None:
+        self.session_id: str = secrets.token_hex(8)
         self.data_dir, self.app = data_dir, app
         self.bundle_id, self.bundle_path, self.reason = bundle_id, bundle_path, reason
         self._call_dir, self._sock_path, self._run = call_dir, sock_path, run
@@ -296,7 +314,7 @@ class HelperSession:
         assert self._conn is not None
         started = time.time()
         self._owns_ui = True
-        _set_ui_state({
+        _set_ui_state(self.session_id, {
             "state": "waiting_dialog", "message": WAITING_DIALOG_MESSAGE,
             "bundle_id": self.bundle_id, "app_name": "", "reason": self.reason, "started": started,
         })
@@ -314,18 +332,14 @@ class HelperSession:
         ) as sp:
             reply = exchange_frame(self._conn, self._launch_key, req, timeout=wait_s)
             self._handle_begin_reply(sp, reply)
-        _set_ui_state({
+        _set_ui_state(self.session_id, {
             "state": "running", "message": f"updating {self.app_name}" if self.app_name else "running",
             "bundle_id": self.bundle_id, "app_name": self.app_name, "reason": self.reason, "started": started,
         })
 
     def call(
-        self,
-        verb: str,
-        *,
-        params: Mapping[str, Any] | None = None,
-        retries: int = DEFAULT_RETRIES,
-        timeout: float = DEFAULT_TIMEOUT_S,
+        self, verb: str, *, params: Mapping[str, Any] | None = None,
+        retries: int = DEFAULT_RETRIES, timeout: float = DEFAULT_TIMEOUT_S,
     ) -> dict[str, Any]:
         """Run one target-scoped verb inside this confirmed session, retrying AX timeouts without re-prompting."""
         if verb not in protocol.SESSION_VERBS:
@@ -335,11 +349,8 @@ class HelperSession:
         attempts = max(1, retries)
         for attempt in range(attempts):
             req = protocol.sign_request(
-                self._launch_key,
-                verb=verb,
-                bundle_id=self.bundle_id,
-                bundle_path=self.bundle_path,
-                params=params,
+                self._launch_key, verb=verb, bundle_id=self.bundle_id,
+                bundle_path=self.bundle_path, params=params,
             )
             reply = exchange_frame(self._conn, self._launch_key, req, timeout=timeout)
             if reply.get("ok") is False and check_reply_error(self.data_dir, reply, attempt, attempts):
@@ -371,14 +382,13 @@ class HelperSession:
                     sock.close()
                 except OSError:
                     pass
-        self._conn = None
-        self._srv = None
+        self._conn = self._srv = None
         if self._launcher is not None and self._launcher.is_alive():
             self._launcher.join(timeout=2.0)
         if not ended_cleanly:
             ensure_helper_gone(self._peer_pid)
         if self._owns_ui:
-            _set_ui_state(None)
+            _set_ui_state(self.session_id, None)
             self._owns_ui = False
         self._sock_path.unlink(missing_ok=True)
         shutil.rmtree(self._call_dir, ignore_errors=True)

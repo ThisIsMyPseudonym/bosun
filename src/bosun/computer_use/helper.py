@@ -43,6 +43,7 @@ from .session import (
     RunFn,
     ScreenLockedError,
     ui_state,
+    ui_states,
 )
 
 SOCKET_BASE_MAX = 60  # keeps `<base>/bh-<8hex>/s` comfortably within macOS's 104-byte sun_path limit
@@ -73,6 +74,7 @@ __all__ = [
     "helper_app_path",
     "open_session",
     "ui_state",
+    "ui_states",
 ]
 
 

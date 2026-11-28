@@ -178,6 +178,56 @@ def test_open_session_runs_many_steps_under_one_confirmation_and_retries_ax_time
     assert helper.ui_state() is None
 
 
+def test_concurrent_sessions_key_ui_state_by_session_id_without_overwriting(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle, slack_target = _make_fake_app_and_target(tmp_path, monkeypatch)
+    zoom_target = tmp_path / "Applications" / "zoom.us.app"
+    zoom_target.mkdir(parents=True)
+
+    def make_run(app_name: str):
+        def _run(argv, timeout=300, env=None, **kw):
+            def handle(r: dict) -> dict:
+                if r["verb"] == "begin":
+                    return {"ok": True, "confirmed": True, "app_name": app_name, "pids": []}
+                if r["verb"] == "end":
+                    return {"ok": True, "ended": True}
+                return {"ok": True}
+
+            _fake_session_helper(argv[argv.index("--sock") + 1], handle)
+            return proc.Result(tuple(argv), 0, "", "")
+
+        return _run
+
+    s1 = helper.open_session(
+        tmp_path, bundle_id="com.tinyspeck.slackmacgap", bundle_path=slack_target,
+        helper_app=app_bundle, run=make_run("Slack"),
+    )
+    s2 = helper.open_session(
+        tmp_path, bundle_id="us.zoom.xos", bundle_path=zoom_target,
+        helper_app=app_bundle, run=make_run("Zoom"),
+    )
+    with s1:
+        assert s1.session_id
+        with s2:
+            assert s2.session_id and s2.session_id != s1.session_id
+            states = helper.ui_states()
+            assert set(states) == {s1.session_id, s2.session_id}
+            assert states[s1.session_id]["bundle_id"] == "com.tinyspeck.slackmacgap"
+            assert states[s1.session_id]["app_name"] == "Slack"
+            assert states[s2.session_id]["bundle_id"] == "us.zoom.xos"
+            assert states[s2.session_id]["app_name"] == "Zoom"
+            assert helper.ui_state(s1.session_id)["app_name"] == "Slack"
+            assert helper.ui_state(s2.session_id)["app_name"] == "Zoom"
+            # Closing s1 first must NOT erase s2's UI state
+            s1.close(graceful=True)
+            assert helper.ui_state(s1.session_id) is None
+            assert helper.ui_state(s2.session_id)["app_name"] == "Zoom"
+            assert helper.ui_state()["bundle_id"] == "us.zoom.xos"
+            assert set(helper.ui_states()) == {s2.session_id}
+    assert helper.ui_state() is None
+    assert helper.ui_states() == {}
+
+
 def test_dialog_waiting_state_in_ui_and_trace_and_declined_cancels_without_retry(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
