@@ -12,8 +12,10 @@ from typing import Literal
 from .catalog import (
     CHROMIUM_PLAN,
     DEFAULT_NOT_OFFERED_PHRASES,
+    DOCKER_PLAN,
     FIREFOX_PLAN,
     SPARKLE_PLAN,
+    SPOTIFY_PLAN,
     SQUIRREL_PLAN,
     ZOOM_PLAN,
     Plan,
@@ -261,10 +263,12 @@ def match_step(
 __all__ = [
     "CHROMIUM_PLAN",
     "DEFAULT_NOT_OFFERED_PHRASES",
+    "DOCKER_PLAN",
     "FIREFOX_PLAN",
     "MAX_NOT_OFFERED_CHARS",
     "MAX_STRINGS_BYTES",
     "SPARKLE_PLAN",
+    "SPOTIFY_PLAN",
     "SQUIRREL_PLAN",
     "ZOOM_PLAN",
     "MatchResult",

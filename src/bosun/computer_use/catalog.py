@@ -189,6 +189,76 @@ ZOOM_PLAN = Plan(
     ),
 )
 
+DOCKER_PLAN = Plan(
+    family="docker",
+    timeout_s=600.0,
+    steps=(
+        Step(
+            name="open_check",
+            action="menu",
+            role="AXMenuItem",
+            titles=("Check for Updates", "Check for Updates…", "Check for Updates..."),
+            section="menu_extras",
+            timeout_s=30.0,
+            menu_roots=("Docker Desktop", "Docker"),
+        ),
+        Step(
+            name="download_update",
+            action="press",
+            role="AXButton",
+            titles=("Download update", "Download Update"),
+            identifiers=("download-update",),
+            section="windows",
+            timeout_s=60.0,
+            optional=True,
+        ),
+        Step(
+            name="update_and_restart",
+            action="press",
+            role="AXButton",
+            titles=("Update and restart", "Update and Restart", "Restart and update", "Install and restart"),
+            identifiers=("update-restart",),
+            section="windows",
+            timeout_s=510.0,
+            mutates=True,
+        ),
+    ),
+)
+
+SPOTIFY_PLAN = Plan(
+    family="spotify",
+    timeout_s=600.0,
+    steps=(
+        Step(
+            name="open_about",
+            action="menu",
+            role="AXMenuItem",
+            titles=("About Spotify",),
+            section="menu_bar",
+            timeout_s=30.0,
+            menu_roots=("Spotify",),
+        ),
+        Step(
+            name="download_update",
+            action="press",
+            role="AXLink",
+            titles=("Click here to download", "Download update", "Click here to download the update"),
+            section="windows",
+            timeout_s=60.0,
+            optional=True,
+        ),
+        Step(
+            name="restart_spotify",
+            action="press",
+            role="AXButton",
+            titles=("Restart Spotify", "Restart to Update", "Restart and Update"),
+            section="windows",
+            timeout_s=510.0,
+            mutates=True,
+        ),
+    ),
+)
+
 
 def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Plan | None:
     """Return the Tier 1 scripted update plan for `bundle_id`, or None when unsupported or excluded."""
@@ -205,6 +275,10 @@ def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Pla
         return None
     if policy.is_zoom(bid):
         return ZOOM_PLAN
+    if policy.is_docker(bid):
+        return DOCKER_PLAN
+    if policy.is_spotify(bid):
+        return SPOTIFY_PLAN
     if policy.is_squirrel(bid):
         return SQUIRREL_PLAN
     if is_sparkle:

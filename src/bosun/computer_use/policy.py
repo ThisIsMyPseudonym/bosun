@@ -57,6 +57,8 @@ _CHROMIUM_BY_LOWER: dict[str, str] = {bid.lower(): app_id for bid, app_id in CHR
 
 FIREFOX_BUNDLE_ID = "org.mozilla.firefox"
 ZOOM_BUNDLE_ID = "us.zoom.xos"
+DOCKER_BUNDLE_ID = "com.docker.docker"
+SPOTIFY_BUNDLE_ID = "com.spotify.client"
 
 
 def is_browser(bundle_id: str, kind: str = "") -> bool:
@@ -96,6 +98,16 @@ def is_zoom(bundle_id: str) -> bool:
     return bundle_id.strip().lower() == ZOOM_BUNDLE_ID.lower()
 
 
+def is_docker(bundle_id: str) -> bool:
+    """True when `bundle_id` is Docker Desktop."""
+    return bundle_id.strip().lower() == DOCKER_BUNDLE_ID.lower()
+
+
+def is_spotify(bundle_id: str) -> bool:
+    """True when `bundle_id` is Spotify."""
+    return bundle_id.strip().lower() == SPOTIFY_BUNDLE_ID.lower()
+
+
 def is_apple_bundle(bundle_id: str) -> bool:
     """True when the bundle identifier belongs to an Apple platform app (`com.apple.*`)."""
     return bundle_id.strip().lower().startswith("com.apple.")
@@ -133,4 +145,8 @@ def app_slug(bundle_id: str) -> str:
         return "firefox"
     if is_zoom(bundle_id):
         return "zoom"
+    if is_docker(bundle_id):
+        return "docker"
+    if is_spotify(bundle_id):
+        return "spotify"
     return squirrel_slug(bundle_id) or chromium_relaunch_id(bundle_id)
