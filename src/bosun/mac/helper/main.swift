@@ -111,14 +111,17 @@ func dispatchSessionVerb(_ req: VerifiedRequest, session: inout ActiveSession, d
     #endif
     let pids = session.pinnedPids
     if req.verb == "quit" { return handleQuit(req, pinnedPids: pids, reason: session.reason) }
-    if isScreenLocked() { return ["ok": false, "error": "screen_locked", "message": "Unlock your Mac and try again"] }
     #if BOSUN_TEST_DIALOG
     let syntheticTreeActive = req.verb == "tree"
         && !(ProcessInfo.processInfo.environment["BOSUN_TEST_SYNTHETIC_TREE_JSON"] ?? "").isEmpty
-    if !syntheticTreeActive && !AXIsProcessTrusted() {
-        return ["ok": false, "error": "untrusted", "message": "Accessibility permission is not granted"]
+    if !syntheticTreeActive {
+        if isScreenLocked() { return ["ok": false, "error": "screen_locked", "message": "Unlock your Mac and try again"] }
+        if !AXIsProcessTrusted() {
+            return ["ok": false, "error": "untrusted", "message": "Accessibility permission is not granted"]
+        }
     }
     #else
+    if isScreenLocked() { return ["ok": false, "error": "screen_locked", "message": "Unlock your Mac and try again"] }
     if !AXIsProcessTrusted() { return ["ok": false, "error": "untrusted", "message": "Accessibility permission is not granted"] }
     #endif
     let stepDeadline = min(deadlineAt, ProcessInfo.processInfo.systemUptime + perStepDeadlineSeconds)

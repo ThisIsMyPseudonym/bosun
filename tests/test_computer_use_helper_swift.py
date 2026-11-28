@@ -109,10 +109,17 @@ def test_swift_and_python_allowed_verbs_are_identical():
 
 def test_swift_and_python_allowed_reasons_are_identical():
     src = _all_swift_source()
-    m = re.search(r"enum\s+SessionReason\s*:\s*String[^{]*\{([^}]+)\}", src, re.DOTALL)
+    m = re.search(r"enum\s+SessionReason\s*:\s*String[^{]*\{(.*?)\n\}", src, re.DOTALL)
     assert m is not None, "SessionReason enum not found in Swift source"
-    swift_reasons = set(re.findall(r'case\s+\w+\s*=\s*"([^"]+)"', m.group(1)))
+    body = m.group(1)
+    swift_reasons = set(re.findall(r'case\s+\w+\s*=\s*"([^"]+)"', body))
     assert swift_reasons == set(protocol.ALLOWED_REASONS)
+    case_map = dict(re.findall(r'case\s+(\w+)\s*=\s*"([^"]+)"', body))
+    m_t1 = re.search(r"var\s+isTier1Update\s*:\s*Bool[^{]*\{(.*?)return\s+true", body, re.DOTALL)
+    assert m_t1 is not None, "isTier1Update not found on SessionReason"
+    swift_t1_cases = re.findall(r"\.(\w+)", m_t1.group(1))
+    swift_t1_reasons = {case_map[c] for c in swift_t1_cases if c in case_map}
+    assert swift_t1_reasons == set(protocol.TIER1_REASONS)
 
 
 def test_swift_and_python_browser_denylists_are_identical():
@@ -1707,6 +1714,35 @@ def test_helper_swift_browser_tier1_allowance_refusals_and_web_area_redaction(tm
         child_roles = [c["role"] for c in tree_reply["windows"][0]["children"]]
         assert "AXWebArea" not in child_roles
         assert "AXButton" in child_roles
+
+        # 5. Browser tree enforces node cap (<= 80 nodes, truncated=True) and still never returns AXWebArea
+        huge_children = [
+            {"role": "AXWebArea" if i % 5 == 0 else "AXStaticText", "subrole": "", "title": f"Item {i}", "value": f"v{i}", "enabled": True, "path": [0, i], "children": []}
+            for i in range(120)
+        ]
+        capped_tree = {
+            "windows": [{
+                "role": "AXWindow", "subrole": "AXStandardWindow", "title": "About Chrome - Google Chrome",
+                "enabled": True, "path": [0], "children": huge_children,
+            }],
+            "sheets": [],
+        }
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "browser_cap.sock",
+            key,
+            [
+                protocol.sign_request(key, verb="begin", bundle_id="com.google.Chrome", bundle_path=str(chrome), params={"reason": "in_app_update"}),
+                protocol.sign_request(key, verb="tree", bundle_id="com.google.Chrome", bundle_path=str(chrome), params={"max_nodes": 500}),
+                protocol.sign_request(key, verb="end", bundle_id="com.google.Chrome", bundle_path=str(chrome)),
+            ],
+            env=make_env("browser_cap", BOSUN_TEST_SYNTHETIC_TREE_JSON=json.dumps(capped_tree)),
+        )
+        assert rc == 0 and len(replies) == 3
+        cap_reply = replies[1]
+        assert cap_reply["ok"] is True and cap_reply["truncated"] is True
+        assert "AXWebArea" not in json.dumps(cap_reply)
+        assert len(cap_reply["windows"][0]["children"]) <= 79
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)
