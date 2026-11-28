@@ -286,6 +286,30 @@ def test_dialog_waiting_state_in_ui_and_trace_and_declined_cancels_without_retry
             )
         assert rl_launches == 1
 
+        # Busy `begin` raises HelperBusy with zero retries
+        busy_launches = 0
+
+        def busy_run(argv, timeout=300, env=None, **kw):
+            nonlocal busy_launches
+            busy_launches += 1
+            _fake_session_helper(
+                argv[argv.index("--sock") + 1],
+                lambda r: {"ok": False, "error": "busy", "message": "Another dialog is open"},
+            )
+            return proc.Result(tuple(argv), 0, "", "")
+
+        with pytest.raises(helper.HelperBusy, match="Another dialog"):
+            helper.call(
+                tmp_path,
+                "state",
+                bundle_id="com.tinyspeck.slackmacgap",
+                bundle_path=target,
+                helper_app=app_bundle,
+                run=busy_run,
+                retries=3,
+            )
+        assert busy_launches == 1
+
         # Timeout decline also cancels without retry
         def timeout_decline_run(argv, timeout=300, env=None, **kw):
             _fake_session_helper(

@@ -69,6 +69,10 @@ class HelperRateLimited(HelperError):
     """Helper refused to open a confirmation dialog because one was just shown."""
 
 
+class HelperBusy(HelperError):
+    """Another Bosun Helper dialog or session is already running."""
+
+
 def ui_state() -> dict[str, Any] | None:
     """Current active computer-use dialog/session state for `/api/state`, or None when idle."""
     with _UI_LOCK:
@@ -175,6 +179,8 @@ def check_reply_error(data_dir: Path, reply: Mapping[str, Any], attempt: int, at
         raise HelperDeclined(msg or "Cancelled by user", reason=reason)
     if err == "rate_limited":
         raise HelperRateLimited(msg or "A confirmation dialog was just shown. Wait a few seconds and try again.")
+    if err == "busy":
+        raise HelperBusy(msg or "Another Bosun Helper dialog or session is already active.")
     if err == "screen_locked":
         raise ScreenLockedError(msg or "Unlock your Mac and try again")
     if err == "untrusted":
@@ -191,42 +197,23 @@ class HelperSession:
     """One user-confirmed Bosun Helper launch serving multiple steps against a single target app."""
 
     def __init__(
-        self,
-        *,
-        data_dir: Path,
-        app: Path,
-        bundle_id: str,
-        bundle_path: str,
-        reason: str,
-        call_dir: Path,
-        sock_path: Path,
-        run: RunFn,
-        timeout: float,
-        verify_peer: PeerCheck,
-        expected_pid: ExpectedPid,
+        self, *, data_dir: Path, app: Path, bundle_id: str, bundle_path: str, reason: str,
+        call_dir: Path, sock_path: Path, run: RunFn, timeout: float,
+        verify_peer: PeerCheck, expected_pid: ExpectedPid,
     ) -> None:
-        self.data_dir = data_dir
-        self.app = app
-        self.bundle_id = bundle_id
-        self.bundle_path = bundle_path
-        self.reason = reason
-        self._call_dir = call_dir
-        self._sock_path = sock_path
-        self._run = run
+        self.data_dir, self.app = data_dir, app
+        self.bundle_id, self.bundle_path, self.reason = bundle_id, bundle_path, reason
+        self._call_dir, self._sock_path, self._run = call_dir, sock_path, run
         self._timeout = max(0.1, min(timeout, MAX_SESSION_DEADLINE_S))
-        self._verify_peer = verify_peer
-        self._expected_pid = expected_pid
+        self._verify_peer, self._expected_pid = verify_peer, expected_pid
         self._launch_key = protocol.new_launch_key()
         self._srv: socket.socket | None = None
         self._conn: socket.socket | None = None
-        self._stop = threading.Event()
-        self._launch_done = threading.Event()
+        self._stop, self._launch_done = threading.Event(), threading.Event()
         self._launch_res: dict[str, Any] = {}
         self._launcher: threading.Thread | None = None
         self._peer_pid: int | None = None
-        self._confirmed = False
-        self._closed = False
-        self._owns_ui = False
+        self._confirmed = self._closed = self._owns_ui = False
         self.app_name: str = ""
         self.pids: tuple[int, ...] = ()
 

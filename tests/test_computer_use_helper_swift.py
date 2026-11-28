@@ -643,6 +643,151 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         sock_dir.rmdir()
 
 
+def test_helper_swift_refuses_busy_instances_holds_flock_and_fails_closed_on_corrupt_or_deleted_stamp(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import plistlib
+
+    out = tmp_path / "BosunHelperBusyTest"
+    _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG",))
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    zoom_app = apps_dir / "zoom.us.app"
+    (zoom_app / "Contents").mkdir(parents=True)
+    (zoom_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "us.zoom.xos", "CFBundleDisplayName": "Zoom"})
+    )
+
+    sock_dir = Path("/tmp") / f"bosun-swift-busy-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    key = protocol.new_launch_key()
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+
+    def make_env(state_dir: Path, answer: str, dialog_out: Path | None = None, cooldown: str = "0.4", **extra: str) -> dict[str, str]:
+        env = {
+            "PATH": base_path,
+            "BOSUN_TEST_APPS_DIR": str(apps_dir),
+            "BOSUN_TEST_STATE_DIR": str(state_dir),
+            "BOSUN_TEST_DIALOG_ANSWER": answer,
+            "BOSUN_TEST_COOLDOWN_SECONDS": cooldown,
+            **extra,
+        }
+        if dialog_out is not None:
+            env["BOSUN_TEST_DIALOG_OUT"] = str(dialog_out)
+        return env
+
+    def begin_req() -> protocol.HelperRequest:
+        return protocol.sign_request(
+            key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+            params={"reason": "in_app_update"},
+        )
+
+    def end_req() -> protocol.HelperRequest:
+        return protocol.sign_request(
+            key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+        )
+
+    try:
+        # 1. Another running instance of com.bosun.helper -> busy, no dialog
+        d_other = tmp_path / "d_other.json"
+        rc, replies = _run_compiled_session(
+            out, sock_dir / "other.sock", key, [begin_req()],
+            env=make_env(tmp_path / "st_other", "allow", d_other, cooldown="0", BOSUN_TEST_OTHER_INSTANCE="1"),
+        )
+        assert rc == 0 and len(replies) == 1
+        assert replies[0]["ok"] is False and replies[0]["error"] == "busy"
+        assert not d_other.exists()
+
+        # 2. First helper holds flock while dialog is open -> concurrent second helper gets `busy` immediately
+        lock_state = tmp_path / "st_lock"
+        d_first, d_second = tmp_path / "d_first.json", tmp_path / "d_second.json"
+        first_result: list[tuple[int, list[dict]]] = []
+
+        def run_first() -> None:
+            first_result.append(
+                _run_compiled_session(
+                    out, sock_dir / "lock1.sock", key, [begin_req(), end_req()],
+                    env=make_env(lock_state, "allow", d_first, cooldown="0", BOSUN_TEST_DIALOG_DELAY_MS="900"),
+                )
+            )
+
+        t = threading.Thread(target=run_first, daemon=True)
+        t.start()
+        deadline_wait = time.monotonic() + 3.0
+        while not d_first.exists() and time.monotonic() < deadline_wait:
+            time.sleep(0.02)
+        assert d_first.exists(), "first helper never entered dialog"
+
+        rc2, replies2 = _run_compiled_session(
+            out, sock_dir / "lock2.sock", key, [begin_req()],
+            env=make_env(lock_state, "allow", d_second, cooldown="0"),
+        )
+        t.join(timeout=5.0)
+        assert rc2 == 0 and len(replies2) == 1
+        assert replies2[0]["ok"] is False and replies2[0]["error"] == "busy"
+        assert not d_second.exists()
+        assert len(first_result) == 1 and first_result[0][0] == 0 and first_result[0][1][0]["ok"] is True
+
+        # 3. Corrupt stamp (garbage, empty, future uptime) fails closed -> rate_limited, no dialog
+        corrupt_state = tmp_path / "st_corrupt"
+        corrupt_state.mkdir(mode=0o700)
+        stamp_file = corrupt_state / "last_dialog"
+        for tag, bad_content in (
+            ("garbage", "not-a-timestamp\n"),
+            ("empty", ""),
+            ("future", "9999999999 999999999.0\n"),
+        ):
+            stamp_file.write_text(bad_content, encoding="utf-8")
+            os.chmod(stamp_file, 0o600)
+            d_bad = tmp_path / f"d_{tag}.json"
+            rc, replies = _run_compiled_session(
+                out, sock_dir / f"corrupt-{tag}.sock", key, [begin_req()],
+                env=make_env(corrupt_state, "allow", d_bad, cooldown="0.3"),
+            )
+            assert rc == 0 and replies[0]["ok"] is False and replies[0]["error"] == "rate_limited", tag
+            assert not d_bad.exists(), tag
+
+        # After cooldown elapses following the fail-closed stamp rewrite, helper recovers cleanly
+        time.sleep(0.35)
+        d_recover = tmp_path / "d_recover.json"
+        rc, replies = _run_compiled_session(
+            out, sock_dir / "recover.sock", key, [begin_req(), end_req()],
+            env=make_env(corrupt_state, "allow", d_recover, cooldown="0.3"),
+        )
+        assert rc == 0 and replies[0]["ok"] is True and d_recover.is_file()
+
+        # 4. Deleted stamp inside an existing state dir fails closed -> rate_limited, no dialog
+        time.sleep(0.35)
+        stamp_file.unlink()
+        d_deleted = tmp_path / "d_deleted.json"
+        rc, replies = _run_compiled_session(
+            out, sock_dir / "deleted.sock", key, [begin_req()],
+            env=make_env(corrupt_state, "allow", d_deleted, cooldown="0.3"),
+        )
+        assert rc == 0 and replies[0]["ok"] is False and replies[0]["error"] == "rate_limited"
+        assert not d_deleted.exists()
+
+        # 5. Unreadable stamp file (mode 000) fails closed -> rate_limited, no dialog
+        os.chmod(stamp_file, 0o000)
+        d_unreadable = tmp_path / "d_unreadable.json"
+        try:
+            rc, replies = _run_compiled_session(
+                out, sock_dir / "unreadable.sock", key, [begin_req()],
+                env=make_env(corrupt_state, "allow", d_unreadable, cooldown="0.3"),
+            )
+            assert rc == 0 and replies[0]["ok"] is False and replies[0]["error"] == "rate_limited"
+            assert not d_unreadable.exists()
+        finally:
+            os.chmod(stamp_file, 0o600)
+    finally:
+        for p in sock_dir.iterdir():
+            p.unlink(missing_ok=True)
+        sock_dir.rmdir()
+
+
 def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tmp_path):
     if not machine.IS_MAC or not launcher.swiftc():
         pytest.skip("swiftc on macOS not available")

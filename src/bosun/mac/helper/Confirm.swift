@@ -10,6 +10,52 @@ private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 let dialogTimeoutSeconds: Double = 60.0
 let allowEnableDelaySeconds: Double = 0.75
 let defaultDialogCooldownSeconds: Double = 5.0
+let helperBundleIdentifier = "com.bosun.helper"
+
+func otherHelperInstanceRunning() -> Bool {
+    #if BOSUN_TEST_DIALOG
+    if ProcessInfo.processInfo.environment["BOSUN_TEST_OTHER_INSTANCE"] == "1" {
+        return true
+    }
+    #endif
+    let myPid = ProcessInfo.processInfo.processIdentifier
+    return NSRunningApplication.runningApplications(withBundleIdentifier: helperBundleIdentifier).contains { app in
+        app.processIdentifier != myPid && !app.isTerminated
+    }
+}
+
+final class DialogLock {
+    private var fd: Int32
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func touchAndRelease() {
+        guard fd >= 0 else { return }
+        writeRateLimitStamp(fd: fd, boot: systemBootSeconds(), uptime: ProcessInfo.processInfo.systemUptime)
+        _ = posixFlock(fd, LOCK_UN)
+        Darwin.close(fd)
+        fd = -1
+    }
+
+    func release() {
+        guard fd >= 0 else { return }
+        _ = posixFlock(fd, LOCK_UN)
+        Darwin.close(fd)
+        fd = -1
+    }
+
+    deinit {
+        release()
+    }
+}
+
+enum DialogLockResult {
+    case acquired(DialogLock)
+    case busy
+    case rateLimited
+}
 
 struct DialogContent {
     let message: String
@@ -104,27 +150,28 @@ func ensurePrivateStateDir(_ dirPath: String) -> Bool {
     return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == geteuid() && (st.st_mode & 0o077) == 0
 }
 
-func openLockedRateLimitFile(_ dirPath: String) -> Int32? {
-    guard ensurePrivateStateDir(dirPath) else { return nil }
-    let filePath = URL(fileURLWithPath: dirPath).appendingPathComponent("last_dialog").path
-    let fd = Darwin.open(filePath, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
-    guard fd >= 0 else { return nil }
-    guard posixFlock(fd, LOCK_EX) == 0 else {
-        Darwin.close(fd)
-        return nil
+func unlockAndClose(_ fd: Int32) {
+    _ = posixFlock(fd, LOCK_UN)
+    Darwin.close(fd)
+}
+
+func openStampFile(_ filePath: String) -> (Int32, Bool)? {
+    let existing = Darwin.open(filePath, O_RDWR | O_NOFOLLOW, 0o600)
+    if existing >= 0 {
+        return (existing, false)
     }
-    var st = stat()
-    guard fstat(fd, &st) == 0,
-          (st.st_mode & S_IFMT) == S_IFREG,
-          st.st_uid == geteuid() else {
-        _ = posixFlock(fd, LOCK_UN)
-        Darwin.close(fd)
-        return nil
+    guard errno == ENOENT else { return nil }
+    let created = Darwin.open(filePath, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    if created >= 0 {
+        return (created, true)
     }
-    if (st.st_mode & 0o077) != 0 {
-        _ = Darwin.fchmod(fd, 0o600)
+    if errno == EEXIST {
+        let retry = Darwin.open(filePath, O_RDWR | O_NOFOLLOW, 0o600)
+        if retry >= 0 {
+            return (retry, false)
+        }
     }
-    return fd
+    return nil
 }
 
 func readRateLimitStamp(fd: Int32) -> (Int64, Double)? {
@@ -151,32 +198,50 @@ func writeRateLimitStamp(fd: Int32, boot: Int64, uptime: Double) {
     _ = Darwin.fsync(fd)
 }
 
-func checkAndMarkDialogRateLimit() -> Bool {
+func acquireDialogLock() -> DialogLockResult {
     let dirPath = rateLimitStateDirPath()
-    guard let fd = openLockedRateLimitFile(dirPath) else { return false }
-    defer {
-        _ = posixFlock(fd, LOCK_UN)
+    var dirStat = stat()
+    let dirExisted = lstat(dirPath, &dirStat) == 0
+    guard ensurePrivateStateDir(dirPath) else { return .rateLimited }
+    let filePath = URL(fileURLWithPath: dirPath).appendingPathComponent("last_dialog").path
+    guard let (fd, fileCreated) = openStampFile(filePath) else { return .rateLimited }
+    if posixFlock(fd, LOCK_EX | LOCK_NB) != 0 {
+        let err = errno
         Darwin.close(fd)
+        return (err == EWOULDBLOCK || err == EAGAIN) ? .busy : .rateLimited
+    }
+    var st = stat()
+    guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == geteuid() else {
+        unlockAndClose(fd)
+        return .rateLimited
+    }
+    if (st.st_mode & 0o077) != 0 {
+        _ = Darwin.fchmod(fd, 0o600)
     }
     let boot = systemBootSeconds()
     let nowUptime = ProcessInfo.processInfo.systemUptime
     let cooldown = dialogCooldownSeconds()
-    if cooldown > 0, let (savedBoot, savedUptime) = readRateLimitStamp(fd: fd),
-       savedBoot == boot, nowUptime >= savedUptime, (nowUptime - savedUptime) < cooldown {
-        return false
+    if fileCreated {
+        writeRateLimitStamp(fd: fd, boot: boot, uptime: nowUptime)
+        if dirExisted {
+            unlockAndClose(fd)
+            return .rateLimited
+        }
+        return .acquired(DialogLock(fd: fd))
+    }
+    guard let (savedBoot, savedUptime) = readRateLimitStamp(fd: fd),
+          savedBoot > 0, savedBoot <= boot, savedUptime >= 0,
+          (savedBoot < boot || savedUptime <= nowUptime) else {
+        writeRateLimitStamp(fd: fd, boot: boot, uptime: nowUptime)
+        unlockAndClose(fd)
+        return .rateLimited
+    }
+    if cooldown > 0 && savedBoot == boot && (nowUptime - savedUptime) < cooldown {
+        unlockAndClose(fd)
+        return .rateLimited
     }
     writeRateLimitStamp(fd: fd, boot: boot, uptime: nowUptime)
-    return true
-}
-
-func touchDialogRateLimitAfterClose() {
-    let dirPath = rateLimitStateDirPath()
-    guard let fd = openLockedRateLimitFile(dirPath) else { return }
-    defer {
-        _ = posixFlock(fd, LOCK_UN)
-        Darwin.close(fd)
-    }
-    writeRateLimitStamp(fd: fd, boot: systemBootSeconds(), uptime: ProcessInfo.processInfo.systemUptime)
+    return .acquired(DialogLock(fd: fd))
 }
 
 #if BOSUN_TEST_DIALOG

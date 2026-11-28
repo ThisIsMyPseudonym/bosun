@@ -105,7 +105,24 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32) -> (ActiveSession?, [String:
     if let refusal = validateTarget(bundleId: req.bundleId, bundlePath: req.bundlePath) {
         return (nil, ["ok": false, "error": "target_refused", "message": refusal])
     }
-    guard checkAndMarkDialogRateLimit() else {
+    if otherHelperInstanceRunning() {
+        return (nil, [
+            "ok": false,
+            "error": "busy",
+            "message": "Another Bosun Helper dialog or session is already active.",
+        ])
+    }
+    let dialogLock: DialogLock
+    switch acquireDialogLock() {
+    case .acquired(let lock):
+        dialogLock = lock
+    case .busy:
+        return (nil, [
+            "ok": false,
+            "error": "busy",
+            "message": "Another Bosun Helper confirmation dialog is already open.",
+        ])
+    case .rateLimited:
         return (nil, [
             "ok": false,
             "error": "rate_limited",
@@ -118,7 +135,7 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32) -> (ActiveSession?, [String:
     let peerMonitor = PeerDisconnectMonitor(fd: fd)
     let outcome = showConfirmationDialog(content: content, timeoutSeconds: dialogTimeoutSeconds)
     peerMonitor.stop()
-    touchDialogRateLimitAfterClose()
+    dialogLock.touchAndRelease()
 
     switch outcome {
     case .cancelled:
