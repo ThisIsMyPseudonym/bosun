@@ -936,20 +936,20 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
     @actions.bind("helper_trust")
     def helper_trust(ctx: ActionContext, body: HelperTrustIn):
-        """Check or prompt macOS Accessibility permission for Bosun Helper. Owner at the dashboard only."""
+        """Check macOS Accessibility permission for Bosun Helper and optionally open Settings. Owner only."""
         if ctx.actor != "user":
             raise Forbidden("Only the person at the dashboard can manage Bosun Helper permissions")
         if not machine.IS_MAC:
             raise NotFound(cu_policy.MAC_ONLY_MSG)
         try:
-            res = cu_helper.call(s.data_dir, "trusted", params={"prompt": body.prompt})
+            res = cu_helper.call(s.data_dir, "trusted", params={"prompt": False})
         except cu_helper.HelperUnavailable as exc:
             raise NotFound(str(exc))
         except cu_helper.HelperError as exc:
             raise Failed(str(exc))
         trusted = bool(res.get("trusted"))
         opened_settings = False
-        if body.open_settings and not trusted:
+        if (body.open_settings or body.prompt) and not trusted:
             try:
                 subprocess.Popen(
                     ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],

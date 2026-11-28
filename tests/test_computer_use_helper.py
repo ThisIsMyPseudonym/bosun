@@ -499,6 +499,9 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     with pytest.raises(helper.HelperAuthError, match="peer"):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=peer_connect, verify_peer=lambda _c: False)
 
+    with pytest.raises(ValueError, match="read-only"):
+        helper.call(tmp_path, "trusted", params={"prompt": True}, helper_app=app_bundle, run=never_run)
+
     with pytest.raises(ValueError, match="unsupported"):
         helper.call(tmp_path, "shell", helper_app=app_bundle)
     with pytest.raises(helper.HelperError, match="bundle_id"):
@@ -747,14 +750,16 @@ def test_helper_trust_is_owner_only_panel_and_refused_in_demo_or_off_mac(tmp_pat
     assert seen_calls == [("trusted", {"params": {"prompt": False}})]
 
     opened_urls: list[list[str]] = []
+    seen_prompt_calls: list[tuple] = []
     monkeypatch.setattr(
         "bosun.computer_use.helper.call",
-        lambda data_dir, verb, **kw: {"ok": True, "trusted": False},
+        lambda data_dir, verb, **kw: seen_prompt_calls.append((verb, kw)) or {"ok": True, "trusted": False},
     )
     with monkeypatch.context() as mp:
         mp.setattr(server.subprocess, "Popen", lambda argv, **kw: opened_urls.append(list(argv)))
         r = user.post("/api/computer-use/trust", json={"prompt": True, "open_settings": True}, headers=headers)
     assert r.status_code == 200 and r.json() == {"trusted": False, "opened_settings": True}
+    assert seen_prompt_calls == [("trusted", {"params": {"prompt": False}})]
     assert opened_urls == [
         ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
     ]

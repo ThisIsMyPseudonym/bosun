@@ -377,6 +377,17 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_pre_begin_ipc_on_m
         assert protocol.verify_reply(key, trusted_req.nonce, parsed) is True
         assert parsed["payload"]["ok"] is True
         assert isinstance(parsed["payload"]["trusted"], bool)
+
+        # 8b. `trusted` with prompt=True is refused (read-only on the helper; never triggers TCC prompt)
+        prompt_req = protocol.sign_request(key, verb="trusted", params={"prompt": True})
+        rc, raw = _run_compiled_exchange(
+            out, sock_dir / "trusted-prompt.sock", send_key_and(prompt_req.to_bytes()), env=base_env,
+        )
+        assert rc == 0 and raw is not None
+        parsed = json.loads(raw.decode("utf-8"))
+        assert protocol.verify_reply(key, prompt_req.nonce, parsed) is True
+        assert parsed["payload"]["ok"] is False
+        assert parsed["payload"]["error"] == "prompt_refused"
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)

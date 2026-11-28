@@ -188,7 +188,10 @@ def check_reply_error(data_dir: Path, reply: Mapping[str, Any], attempt: int, at
         raise HelperUntrusted(msg or "Accessibility permission is not granted")
     if err == "auth_failed":
         raise HelperAuthError(msg or "Helper authentication failed")
-    if err in ("target_refused", "target_mismatch", "session_required", "session_already_active", "invalid_reason"):
+    if err in (
+        "target_refused", "target_mismatch", "session_required",
+        "session_already_active", "invalid_reason", "prompt_refused",
+    ):
         raise HelperError(msg or f"Helper refused request ({err})")
     return False
 

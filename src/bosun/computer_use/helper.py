@@ -221,9 +221,11 @@ def _call_trusted(
     data_dir: Path, app: Path, params: Mapping[str, Any] | None, run: RunFn,
     timeout: float, verify_peer: PeerCheck, expected_pid: ExpectedPid,
 ) -> dict[str, Any]:
-    """Run one standalone `trusted` check with no session, no dialog, and no target app."""
+    """Run one standalone read-only `trusted` check with no session, no dialog, and no TCC prompt."""
+    if params and params.get("prompt"):
+        raise ValueError("trusted is read-only on Bosun Helper; prompt=True is not permitted")
     launch_key = protocol.new_launch_key()
-    req = protocol.sign_request(launch_key, verb="trusted", params=params)
+    req = protocol.sign_request(launch_key, verb="trusted", params={"prompt": False})
     call_dir, sock_path = _make_call_dir()
     srv, stop, worker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), threading.Event(), None
     slot: dict[str, Any] = {}

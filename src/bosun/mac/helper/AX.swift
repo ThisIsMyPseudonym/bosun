@@ -141,8 +141,15 @@ func serializeNode(
 }
 
 func handleTrusted(_ params: [String: Any]) -> [String: Any] {
-    let prompt = (params["prompt"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
-    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
+    if let p = params["prompt"] as? NSNumber,
+       CFGetTypeID(p) == CFBooleanGetTypeID(), p.boolValue {
+        return [
+            "ok": false,
+            "error": "prompt_refused",
+            "message": "trusted is read-only; grant Accessibility in System Settings from the Bosun dashboard",
+        ]
+    }
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: false] as CFDictionary
     return ["ok": true, "trusted": AXIsProcessTrustedWithOptions(opts)]
 }
 
