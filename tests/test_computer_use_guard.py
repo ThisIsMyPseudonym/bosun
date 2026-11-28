@@ -1,0 +1,271 @@
+"""Tests for before/after signer checks, launch health, and automatic rollback in `computer_use/guard.py`."""
+
+from __future__ import annotations
+
+import plistlib
+from pathlib import Path
+
+from bosun import appguard, goback, proc
+from bosun.computer_use import guard
+from bosun.store import Store
+
+TEAM_A = "ABCDE12345"
+TEAM_B = "ZZZZZ99999"
+
+
+def _make_app(path: Path, *, bundle_id: str = "com.example.sparkleapp", version: str = "2.0.0") -> Path:
+    contents = path / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    plist = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "CFBundleName": path.stem,
+    }
+    (contents / "Info.plist").write_bytes(plistlib.dumps(plist))
+    return path
+
+
+def _codesign_runner(*, current_team: dict[str, str], assess_fail: list[int] | None = None):
+    """Fake `proc.run` supporting `cp`, `codesign -dv`, `codesign --verify`, and `spctl`."""
+    import shutil
+
+    def _run(argv, timeout=60, **kw):
+        cmd = argv[0]
+        if cmd == appguard.CP:
+            shutil.copytree(argv[-2], argv[-1])
+            return proc.Result(tuple(argv), 0, "", "")
+        if cmd == appguard.CODESIGN and "-dv" in argv:
+            target = argv[-1]
+            team = current_team.get(target) or current_team.get("default", TEAM_A)
+            if team == "ERROR":
+                return proc.Result(tuple(argv), 1, "", "internal error")
+            if team == "UNSIGNED":
+                return proc.Result(tuple(argv), 1, "", "code object is not signed at all")
+            return proc.Result(tuple(argv), 0, "", f"TeamIdentifier={team}\nAuthority=Developer ID: Example ({team})\n")
+        if cmd == appguard.CODESIGN and "--verify" in argv:
+            target = argv[-1]
+            team = current_team.get(target) or current_team.get("default", TEAM_A)
+            req = next((a for a in argv if a.startswith("-R=")), "")
+            if req:
+                ok = f'"{team}"' in req
+                return proc.Result(tuple(argv), 0 if ok else 3, "", "" if ok else "designated requirement failed")
+            ok = team not in ("ERROR", "UNSIGNED", "BADSIG")
+            return proc.Result(tuple(argv), 0 if ok else 3, "", "" if ok else "signature invalid")
+        if cmd == appguard.SPCTL:
+            if assess_fail and assess_fail[0] > 0:
+                assess_fail[0] -= 1
+                return proc.Result(tuple(argv), 3, "", "rejected")
+            return proc.Result(tuple(argv), 0, "", "")
+        return proc.Result(tuple(argv), 0, "", "")
+
+    return _run
+
+
+def test_before_keeps_copy_and_after_accepts_newer_same_signer_running_app(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+
+    teams = {"default": TEAM_A}
+    run = _codesign_runner(current_team=teams)
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+    assert snap.version == "2.0.0" and snap.team == TEAM_A and snap.deep_passed is True
+    assert snap.kept_copy is not None and snap.kept_copy.is_dir()
+
+    # Simulate update writing newer version signed by same team; Gatekeeper fails once then passes on 8s retry
+    _make_app(bundle, version="2.1.0")
+    sleeps: list[float] = []
+    res = guard.after(
+        snap,
+        store=st,
+        kept_root=kept_root,
+        ok=True,
+        run=_codesign_runner(current_team=teams, assess_fail=[1]),
+        is_running_fn=lambda: True,
+        pause=sleeps.append,
+    )
+    assert res.ok is True and res.status == "ok" and res.version_after == "2.1.0" and res.restored is False
+    assert 8 in sleeps
+
+
+def test_after_rolls_back_on_signer_mismatch_and_records_goback(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+
+    teams = {str(bundle): TEAM_A, "default": TEAM_A}
+    run = _codesign_runner(current_team=teams)
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+
+    # Update replaces bundle with version 2.1.0 signed by a DIFFERENT developer (TEAM_B)
+    _make_app(bundle, version="2.1.0")
+    teams[str(bundle)] = TEAM_B
+    running = [True]
+    quits: list[str] = []
+
+    def fake_quit():
+        quits.append("quit")
+        running[0] = False
+        return {"ok": True, "terminated": 1}
+
+    res = guard.after(
+        snap,
+        store=st,
+        kept_root=kept_root,
+        ok=True,
+        run=run,
+        quit_fn=fake_quit,
+        is_running_fn=lambda: running[0],
+        pause=lambda _s: None,
+    )
+    assert res.ok is False and res.status == "restored" and res.restored is True
+    assert res.version_after == "2.0.0"
+    assert TEAM_B in res.reason and TEAM_A in res.reason
+    assert quits == ["quit"]
+    assert goback.put_back(st).get(str(bundle)) == "2.0.0"
+    # On-disk version is back to 2.0.0
+    from bosun.collectors.mac import read_app
+    restored_app = read_app(bundle)
+    assert restored_app is not None and restored_app.version == "2.0.0"
+
+
+def test_after_rolls_back_when_updated_app_crashes_on_launch(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+
+    teams = {"default": TEAM_A}
+    run = _codesign_runner(current_team=teams)
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+
+    _make_app(bundle, version="2.1.0")
+    launched: list[Path] = []
+    res = guard.after(
+        snap,
+        store=st,
+        kept_root=kept_root,
+        ok=True,
+        run=run,
+        quit_fn=lambda: {"ok": True, "terminated": 0},
+        is_running_fn=lambda: False,  # never stays alive -> crash on launch
+        launch_fn=lambda p: launched.append(p),
+        pause=lambda _s: None,
+        wait_running_s=0.0,
+    )
+    assert launched == [bundle]
+    assert res.ok is False and res.status == "restored" and res.restored is True
+    assert "launch" in res.reason.lower() or "start" in res.reason.lower()
+    assert goback.put_back(st).get(str(bundle)) == "2.0.0"
+
+
+def test_after_reports_go_back_guidance_when_app_refuses_to_quit(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+
+    teams = {str(bundle): TEAM_A, "default": TEAM_A}
+    run = _codesign_runner(current_team=teams)
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+
+    _make_app(bundle, version="2.1.0")
+    teams[str(bundle)] = TEAM_B
+    res = guard.after(
+        snap,
+        store=st,
+        kept_root=kept_root,
+        ok=True,
+        run=run,
+        quit_fn=lambda: {"ok": True, "terminated": 0},
+        is_running_fn=lambda: True,  # refuses to quit
+        pause=lambda _s: None,
+        quit_wait_s=0.0,
+    )
+    assert res.ok is False and res.status == "failed" and res.restored is False
+    assert "go back" in res.reason.lower()
+
+
+def test_after_returns_not_offered_when_version_unchanged(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+
+    run = _codesign_runner(current_team={"default": TEAM_A})
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+
+    res = guard.after(snap, store=st, kept_root=kept_root, ok=True, run=run, is_running_fn=lambda: True)
+    assert res.ok is False and res.status == "not_offered" and res.restored is False
+
+
+def test_before_stops_when_codesign_unknown_and_after_leaves_untouched_if_not_mutated(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+
+    snap, err = guard.before(bundle, kept_root=kept_root, run=_codesign_runner(current_team={"default": "ERROR"}))
+    assert snap is None and "who signed" in err.lower()
+
+    run_ok = _codesign_runner(current_team={"default": TEAM_A})
+    snap2, err2 = guard.before(bundle, kept_root=kept_root, run=run_ok)
+    assert err2 == "" and snap2 is not None
+    res = guard.after(
+        snap2,
+        store=None,
+        kept_root=kept_root,
+        ok=False,
+        mutated=False,
+        failure_reason="Menu item not found",
+        run=run_ok,
+    )
+    assert res.ok is False and res.status == "failed" and res.restored is False
+    assert "Menu item not found" in res.reason
+
+
+def test_after_restores_missing_bundle_and_sets_aside_if_no_kept_copy(tmp_path, monkeypatch):
+    import shutil
+
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+
+    teams = {str(bundle): TEAM_A, "default": TEAM_A}
+    run = _codesign_runner(current_team=teams)
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+
+    # Missing bundle after failed update -> restores kept copy
+    shutil.rmtree(bundle)
+    res_missing = guard.after(
+        snap, store=st, kept_root=kept_root, ok=False, run=run, is_running_fn=lambda: False, pause=lambda _s: None,
+    )
+    assert res_missing.status == "restored" and res_missing.restored is True and bundle.is_dir()
+
+    # If kept copy is missing when signer mismatches -> set_aside moves new bundle out of Applications
+    no_copy = guard.BeforeSnapshot(**{**snap.__dict__, "kept_copy": None})
+    _make_app(bundle, version="2.1.0")
+    teams[str(bundle)] = TEAM_B
+    res_aside = guard.after(
+        no_copy, store=st, kept_root=kept_root, ok=True, run=run, is_running_fn=lambda: False, pause=lambda _s: None,
+    )
+    assert res_aside.status == "failed" and res_aside.restored is False
+    assert not bundle.exists()
+    assert "moved" in res_aside.reason.lower()
+
