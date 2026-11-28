@@ -22,6 +22,7 @@ from . import policy, protocol
 
 RunFn = Callable[..., proc.Result]
 PeerCheck = Callable[[socket.socket], bool]
+ExpectedPid = int | Callable[[], int | None] | None
 
 SOCKET_BASE_MAX = 60  # keeps `<base>/bh-<8hex>/s` comfortably within macOS's 104-byte sun_path limit
 DEFAULT_TIMEOUT_S = 20.0
@@ -142,32 +143,46 @@ def _ensure_helper_gone(pid: int | None) -> None:
                 time.sleep(0.02)
 
 
+def _accept_single(srv: socket.socket, deadline: float, stop: threading.Event) -> socket.socket | None:
+    """Accept at most one peer connection, immediately closing the listening socket so no second peer is served."""
+    while time.monotonic() < deadline:
+        try:
+            conn, _ = srv.accept()
+            try:
+                srv.close()
+            except OSError:
+                pass
+            return conn
+        except TimeoutError:
+            if stop.is_set():
+                return None
+        except OSError:
+            return None
+    return None
+
+
 def _exchange(
     srv: socket.socket,
     req: protocol.HelperRequest,
     launch_key: str,
     deadline: float,
     verify_peer: PeerCheck,
+    expected_pid: ExpectedPid,
     stop: threading.Event,
     slot: dict[str, Any],
 ) -> None:
-    """Accept one helper connection, check peer UID, send key + signed request, read and verify signed reply."""
-    conn: socket.socket | None = None
+    """Accept one helper connection, verify peer UID and optional PID, send key + signed request, verify reply."""
+    conn = _accept_single(srv, deadline, stop)
+    if conn is None:
+        return
     try:
-        while time.monotonic() < deadline:
-            try:
-                conn, _ = srv.accept()
-                break
-            except TimeoutError:
-                if stop.is_set():
-                    return
-            except OSError:
-                return
-        if conn is None:
-            return
         with conn:
             if not verify_peer(conn):
                 slot["error"] = HelperAuthError("helper socket peer UID mismatch")
+                return
+            want_pid = expected_pid() if callable(expected_pid) else expected_pid
+            if want_pid is not None and not protocol.check_peer(conn, expected_pid=want_pid):
+                slot["error"] = HelperAuthError("helper socket peer PID mismatch")
                 return
             slot["peer_pid"] = protocol.peer_pid(conn)
             conn.settimeout(max(0.5, deadline - time.monotonic()))
@@ -220,6 +235,7 @@ def _call_once(
     run: RunFn,
     timeout: float,
     verify_peer: PeerCheck,
+    expected_pid: ExpectedPid,
 ) -> dict[str, Any]:
     """Run one authenticated helper invocation over a fresh private Unix domain socket."""
     launch_key = protocol.new_launch_key()
@@ -238,7 +254,7 @@ def _call_once(
         srv.settimeout(0.05)
         worker = threading.Thread(
             target=_exchange,
-            args=(srv, req, launch_key, time.monotonic() + timeout, verify_peer, stop, slot),
+            args=(srv, req, launch_key, time.monotonic() + timeout, verify_peer, expected_pid, stop, slot),
             name="bosun-helper-ipc",
             daemon=True,
         )
@@ -274,6 +290,7 @@ def call(
     retries: int = DEFAULT_RETRIES,
     timeout: float = DEFAULT_TIMEOUT_S,
     verify_peer: PeerCheck = protocol.check_peer_uid,
+    expected_pid: ExpectedPid = None,
 ) -> dict[str, Any]:
     """Invoke `Bosun Helper.app` for one verb, retrying AX timeouts up to `retries` times."""
     _ = data_dir  # reserved for callers passing Settings.data_dir; auth uses socket key handshake
@@ -290,7 +307,7 @@ def call(
         raise HelperUnavailable("Bosun Helper.app does not match this Bosun version; run `uv run bosun install-launcher`")
     attempts = max(1, retries)
     for attempt in range(attempts):
-        reply = _call_once(app, verb, clean_id, clean_path, params, run, timeout, verify_peer)
+        reply = _call_once(app, verb, clean_id, clean_path, params, run, timeout, verify_peer, expected_pid)
         if reply.get("ok") is False:
             err = str(reply.get("error") or "")
             if err in ("timeout", "ax_timeout"):

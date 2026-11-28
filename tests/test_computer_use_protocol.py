@@ -19,8 +19,10 @@ from bosun.computer_use.protocol import (
     HelperRequest,
     ProtocolError,
     canonical_json,
+    check_peer,
     check_peer_uid,
     new_launch_key,
+    peer_pid,
     peer_uid,
     read_frame,
     sign_reply,
@@ -169,13 +171,20 @@ def test_peer_uid_matches_current_user_and_rejects_mismatch(monkeypatch):
     try:
         if sys.platform == "darwin" or sys.platform.startswith("linux"):
             assert peer_uid(a) == os.getuid()
+            assert peer_pid(a) == os.getpid()
             assert check_peer_uid(a) is True
             assert check_peer_uid(a, expected_uid=os.getuid() + 1) is False
-            # Fails closed if peer_uid cannot be retrieved on macOS/Linux
+            assert check_peer(a, expected_pid=os.getpid()) is True
+            assert check_peer(a, expected_pid=os.getpid() + 1) is False
+            # Fails closed if peer_uid or peer_pid cannot be retrieved on macOS/Linux
+            monkeypatch.setattr("bosun.computer_use.protocol.peer_pid", lambda _s: None)
+            assert check_peer(a, expected_pid=os.getpid()) is False
             monkeypatch.setattr("bosun.computer_use.protocol.peer_uid", lambda _s: None)
             assert check_peer_uid(a) is False
+            assert check_peer(a) is False
     finally:
         a.close()
         b.close()
     # Closed socket returns None without raising
     assert peer_uid(a) is None
+    assert peer_pid(a) is None

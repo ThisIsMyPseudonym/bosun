@@ -365,6 +365,83 @@ def test_helper_client_passes_capped_deadline_and_cleans_up_stalled_helper_proce
                 child.wait(timeout=2.0)
 
 
+def test_helper_socket_accepts_only_one_peer_checks_pid_and_never_serves_second_connection(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle = tmp_path / "Bosun Helper.app"
+    (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
+    (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
+
+    # 1. Wrong peer PID when expected_pid is known -> closes socket without sending key and rejects 2nd peer
+    second_served = False
+
+    def rogue_pid_then_second(argv, timeout=30, env=None, **kw):
+        nonlocal second_served
+        sock_path = argv[argv.index("--sock") + 1]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rogue:
+            rogue.connect(sock_path)
+            assert rogue.recv(64) == b""  # closed immediately without leaking launch key
+        time.sleep(0.05)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as second:
+                second.settimeout(0.2)
+                second.connect(sock_path)
+                if second.recv(64):
+                    second_served = True
+        except OSError:
+            pass
+        return proc.Result(tuple(argv), 0, "", "")
+
+    with pytest.raises(helper.HelperAuthError, match="PID"):
+        helper.call(
+            tmp_path,
+            "trusted",
+            helper_app=app_bundle,
+            run=rogue_pid_then_second,
+            expected_pid=os.getpid() + 99999,
+        )
+    assert second_served is False
+
+    # 2. Rogue first peer fails reply MAC -> closes listening socket and never serves a second legitimate peer
+    second_served = False
+
+    def rogue_mac_then_legit(argv, timeout=30, env=None, **kw):
+        nonlocal second_served
+        sock_path = argv[argv.index("--sock") + 1]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rogue:
+            rogue.connect(sock_path)
+            protocol.read_frame(rogue, max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+            raw = protocol.read_frame(rogue, max_bytes=protocol.MAX_REQUEST_BYTES)
+            req = json.loads(raw.decode("utf-8"))
+            bad = protocol.sign_reply("z" * 64, req["nonce"], {"ok": True, "trusted": True})
+            protocol.write_frame(rogue, bad.to_bytes(), max_bytes=protocol.MAX_REPLY_BYTES)
+        time.sleep(0.05)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as legit:
+                legit.settimeout(0.2)
+                legit.connect(sock_path)
+                if legit.recv(64):
+                    second_served = True
+        except OSError:
+            pass
+        return proc.Result(tuple(argv), 0, "", "")
+
+    with pytest.raises(helper.HelperAuthError, match="MAC"):
+        helper.call(tmp_path, "trusted", helper_app=app_bundle, run=rogue_mac_then_legit, retries=3)
+    assert second_served is False
+
+    # 3. Matching expected_pid succeeds
+    def matching_pid_run(argv, timeout=30, env=None, **kw):
+        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda _r: {"ok": True, "trusted": True})
+        return proc.Result(tuple(argv), 0, "", "")
+
+    res = helper.call(
+        tmp_path, "trusted", helper_app=app_bundle, run=matching_pid_run, expected_pid=os.getpid(),
+    )
+    assert res == {"ok": True, "trusted": True}
+
+
 def test_helper_trust_is_owner_only_panel_and_refused_in_demo_or_off_mac(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

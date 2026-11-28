@@ -316,3 +316,20 @@ def check_peer_uid(sock: socket.socket, expected_uid: int | None = None) -> bool
     if got is None:
         return not (sys.platform == "darwin" or sys.platform.startswith("linux"))
     return got == want
+
+
+def check_peer(
+    sock: socket.socket,
+    *,
+    expected_uid: int | None = None,
+    expected_pid: int | None = None,
+) -> bool:
+    """Verify Unix-socket peer UID and, when knowable, peer PID; fails closed on macOS/Linux."""
+    if not check_peer_uid(sock, expected_uid=expected_uid):
+        return False
+    if expected_pid is None or os.name == "nt":
+        return True
+    got_pid = peer_pid(sock)
+    if got_pid is None:
+        return not (sys.platform == "darwin" or sys.platform.startswith("linux"))
+    return got_pid == expected_pid
