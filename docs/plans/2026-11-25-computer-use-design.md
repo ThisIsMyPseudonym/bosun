@@ -240,6 +240,7 @@ Test first, 80% coverage or better.
 | Screenshots in the record | None kept. They go to the provider for that step only; the run keeps a text trace. |
 | Browsers in tier 2 | Excluded for now; browsers use tier 1 only. |
 | Agents starting tier 1 | Under the existing "Let agents quit and reopen apps" switch. |
+| Other programs driving the helper | The helper shows its own macOS dialog before it acts on an app ("Update Zoom? Allow / Cancel"), once per run. Its text names the app from the bundle on disk, never from the request. A program without Accessibility can't press it, so launching the helper with its own key gets nothing. An agent-started run waits for your click. (Agreed 2026-11-28, after the phase 1 review.) |
 
 ## Future work
 
