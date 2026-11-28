@@ -22,15 +22,23 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-# Keep identical to BosunHelper's `allowedVerbs`; `screenshot` is deferred to phase 6.
-ALLOWED_VERBS: frozenset[str] = frozenset({
-    "trusted",
+# Verbs allowed only inside a user-confirmed session (after `begin` succeeds).
+SESSION_VERBS: frozenset[str] = frozenset({
     "state",
     "tree",
     "press",
     "key",
     "menu",
     "quit",
+})
+
+# Keep identical to BosunHelper's `allowedVerbs`; `screenshot` is deferred to phase 6.
+ALLOWED_VERBS: frozenset[str] = frozenset({"trusted", "begin", "end"}) | SESSION_VERBS
+
+# Fixed reason codes accepted by `begin` (keep identical to BosunHelper's `SessionReason`).
+ALLOWED_REASONS: frozenset[str] = frozenset({
+    "in_app_update",
+    "ai_in_app_update",
 })
 
 REQUEST_TTL_S = 30.0

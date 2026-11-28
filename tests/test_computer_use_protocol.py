@@ -12,9 +12,11 @@ import pytest
 
 from bosun.computer_use.policy import BROWSER_BUNDLE_IDS, MAC_ONLY_MSG, is_browser, is_mau_app
 from bosun.computer_use.protocol import (
+    ALLOWED_REASONS,
     ALLOWED_VERBS,
     MAX_REPLY_BYTES,
     MAX_REQUEST_BYTES,
+    SESSION_VERBS,
     HelperReply,
     HelperRequest,
     ProtocolError,
@@ -188,3 +190,30 @@ def test_peer_uid_matches_current_user_and_rejects_mismatch(monkeypatch):
     # Closed socket returns None without raising
     assert peer_uid(a) is None
     assert peer_pid(a) is None
+
+
+def test_session_verbs_and_reason_codes():
+    assert {"trusted", "begin", "end", "state", "tree", "press", "key", "menu", "quit"} == set(ALLOWED_VERBS)
+    assert {"state", "tree", "press", "key", "menu", "quit"} == set(SESSION_VERBS)
+    assert "trusted" not in SESSION_VERBS and "begin" not in SESSION_VERBS and "end" not in SESSION_VERBS
+    assert "in_app_update" in ALLOWED_REASONS
+    assert "ai_in_app_update" in ALLOWED_REASONS
+
+    key = new_launch_key()
+    begin_req = sign_request(
+        key,
+        verb="begin",
+        bundle_id="us.zoom.xos",
+        bundle_path="/Applications/zoom.us.app",
+        params={"reason": "in_app_update"},
+        now=1000.0,
+    )
+    assert verify_request(key, begin_req.to_dict(), now=1002.0) is True
+    end_req = sign_request(
+        key,
+        verb="end",
+        bundle_id="us.zoom.xos",
+        bundle_path="/Applications/zoom.us.app",
+        now=1003.0,
+    )
+    assert verify_request(key, end_req.to_dict(), now=1004.0) is True
