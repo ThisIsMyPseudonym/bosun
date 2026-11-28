@@ -25,6 +25,7 @@ from .. import machine, proc
 CODESIGN = "/usr/bin/codesign"
 HELPER_IDENTIFIER = "com.bosun.helper"
 HELPER_SOURCE_DIR = Path(__file__).resolve().parents[1] / "mac" / "helper"
+FORBIDDEN_BUILD_FLAGS: tuple[str, ...] = ("BOSUN_TEST_DIALOG", "BOSUN_TEST_SLOW_PATH")
 HELPER_INFO = {
     "CFBundleName": "Bosun Helper",
     "CFBundleDisplayName": "Bosun Helper",
@@ -191,15 +192,21 @@ def _clear_failed_build(binary: Path, state_dir: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+def assert_no_test_build_flags(argv: list[str] | tuple[str, ...]) -> None:
+    """Assert that no test-only Swift compile flags are present in a production helper build."""
+    for arg in argv:
+        if any(flag in arg for flag in FORBIDDEN_BUILD_FLAGS) or arg.startswith("-DBOSUN_TEST"):
+            raise RuntimeError(f"refusing test-only compiler flag in production helper build: {arg}")
+
+
 def _compile_helper(compiler: str, tmp: Path, sources: tuple[Path, ...]) -> str:
-    r = proc.run(
-        [
-            "xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp),
-            *(str(p) for p in sources),
-            "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "CryptoKit",
-        ],
-        timeout=300,
-    )
+    argv = [
+        "xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp),
+        *(str(p) for p in sources),
+        "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "CryptoKit",
+    ]
+    assert_no_test_build_flags(argv)
+    r = proc.run(argv, timeout=300)
     if not r.ok:
         tmp.unlink(missing_ok=True)
         return (r.stderr or r.stdout).strip()[-400:] or f"swiftc exit {r.returncode}"

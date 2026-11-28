@@ -85,6 +85,41 @@ def test_helper_rebuilds_only_when_source_hash_changes_and_skips_off_mac(tmp_pat
     assert len(compiles) == 4 and len(signs) == 4
 
 
+def test_production_helper_build_forbids_test_only_swift_flags(tmp_path, monkeypatch):
+    from bosun.computer_use import bundle as helper_bundle
+
+    app = tmp_path / "Bosun.app"
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(launcher, "MAC_APP", app)
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    seen_compile_argv: list[tuple[str, ...]] = []
+
+    def fake_run(argv, timeout=300, **kw):
+        if argv[0] == "/usr/bin/codesign":
+            if "-dv" in argv:
+                return proc.Result(tuple(argv), 0, "", "Identifier=com.bosun.helper\nCDHash=" + ("a" * 40) + "\n")
+            return proc.Result(tuple(argv), 0, "", "")
+        seen_compile_argv.append(tuple(argv))
+        out = argv[argv.index("-o") + 1]
+        with open(out, "wb") as f:
+            f.write(b"fake-macho")
+        return proc.Result(tuple(argv), 0, "", "")
+
+    monkeypatch.setattr(launcher, "swiftc", lambda: "/usr/bin/swiftc")
+    monkeypatch.setattr(proc, "run", fake_run)
+
+    assert launcher.ensure_helper(app, data_dir=data_dir) == ""
+    assert len(seen_compile_argv) == 1
+    for flag in helper_bundle.FORBIDDEN_BUILD_FLAGS:
+        assert all(flag not in arg for arg in seen_compile_argv[0])
+    assert all(not arg.startswith("-DBOSUN_TEST") for arg in seen_compile_argv[0])
+
+    # Explicit assertion rejects test-only flags if ever injected into the build argv
+    for bad in ("-DBOSUN_TEST_DIALOG", "-DBOSUN_TEST_SLOW_PATH", "-DBOSUN_TEST_OTHER"):
+        with pytest.raises(RuntimeError, match="test-only"):
+            helper_bundle.assert_no_test_build_flags(["xcrun", "/usr/bin/swiftc", bad, "-o", "out"])
+
+
 def test_helper_build_failure_reports_error_and_leaves_no_partial_binary(tmp_path, monkeypatch):
     app = tmp_path / "Bosun.app"
     monkeypatch.setattr(launcher, "MAC_APP", app)
