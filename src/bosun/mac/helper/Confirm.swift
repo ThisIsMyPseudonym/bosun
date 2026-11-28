@@ -109,7 +109,7 @@ func buildDialogContent(appName: String, reason: SessionReason, sessionSeconds: 
         firstLine = "Only click Allow if you just asked Bosun to update \(appName) with an AI assistant."
         scopeLine = "Bosun Helper can only act on \(appName) during this run. "
     case .recordTree:
-        message = "Allow Bosun Helper to read \(appName)'s windows for up to \(duration), to record a test example?"
+        message = "Allow Bosun Helper to read \(appName)'s windows for up to \(duration) and save their text to a file, to record a test example?"
         firstLine = "Only click Allow if you just ran `bosun dev record-ax` for \(appName)."
         scopeLine = "Bosun Helper can only read \(appName) during this run. "
     }

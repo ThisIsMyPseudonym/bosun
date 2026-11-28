@@ -684,7 +684,7 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         d_rec_data = json.loads(d_rec.read_text(encoding="utf-8"))
         assert (
             d_rec_data["message"]
-            == "Allow Bosun Helper to read Zoom Workplace's windows for up to 5 minutes, to record a test example?"
+            == "Allow Bosun Helper to read Zoom Workplace's windows for up to 5 minutes and save their text to a file, to record a test example?"
         )
         assert "press its buttons" not in d_rec_data["message"]
         assert "only read Zoom Workplace" in d_rec_data["informative"]
