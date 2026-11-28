@@ -130,7 +130,7 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32, sessionDeadlineSeconds: Doub
         ])
     }
     let stdPath = URL(fileURLWithPath: req.bundlePath).standardizedFileURL.path
-    let appName = resolveAppDisplayName(bundlePath: stdPath)
+    let appName = resolveAppDisplayName(bundlePath: stdPath, bundleId: req.bundleId)
     let cappedDeadline = min(maxBeginSessionDeadlineSeconds, max(minRequestDeadlineSeconds, sessionDeadlineSeconds))
     let content = buildDialogContent(appName: appName, reason: reason, sessionSeconds: cappedDeadline)
     let peerMonitor = PeerDisconnectMonitor(fd: fd)

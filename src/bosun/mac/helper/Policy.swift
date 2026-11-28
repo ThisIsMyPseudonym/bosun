@@ -84,24 +84,57 @@ func readBundleInfoPlist(bundleURL: URL) -> [String: Any]? {
     return dict
 }
 
-func sanitizeDisplayName(_ raw: String) -> String {
-    let mapped = raw.unicodeScalars.map { scalar -> Character in
-        if CharacterSet.controlCharacters.contains(scalar) || CharacterSet.newlines.contains(scalar) {
-            return " "
-        }
-        return Character(scalar)
+let maxDisplayNameScalars = 60
+
+func isAllowedDisplayScalar(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.properties.generalCategory {
+    case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+         .decimalNumber, .letterNumber, .otherNumber,
+         .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+         .initialPunctuation, .finalPunctuation, .otherPunctuation,
+         .mathSymbol, .currencySymbol, .modifierSymbol, .otherSymbol:
+        return true
+    default:
+        return false
     }
-    let collapsed = String(mapped)
-        .split(whereSeparator: { $0.isWhitespace })
-        .joined(separator: " ")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    if collapsed.count > 80 {
-        return String(collapsed.prefix(80))
-    }
-    return collapsed
 }
 
-func resolveAppDisplayName(bundlePath: String) -> String {
+func isDisplayWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.properties.generalCategory {
+    case .spaceSeparator, .lineSeparator, .paragraphSeparator:
+        return true
+    default:
+        return scalar.value == 0x09 || scalar.value == 0x0A || scalar.value == 0x0B
+            || scalar.value == 0x0C || scalar.value == 0x0D
+    }
+}
+
+func sanitizeDisplayName(_ raw: String, maxScalars: Int = maxDisplayNameScalars) -> String {
+    var out = String.UnicodeScalarView()
+    out.reserveCapacity(min(maxScalars, 64))
+    var pendingSpace = false
+    for scalar in raw.unicodeScalars {
+        if isDisplayWhitespace(scalar) {
+            if !out.isEmpty {
+                pendingSpace = true
+            }
+            continue
+        }
+        guard isAllowedDisplayScalar(scalar) else {
+            continue
+        }
+        if pendingSpace {
+            if out.count >= maxScalars { break }
+            out.append(" ")
+            pendingSpace = false
+        }
+        if out.count >= maxScalars { break }
+        out.append(scalar)
+    }
+    return String(out)
+}
+
+func resolveAppDisplayName(bundlePath: String, bundleId: String) -> String {
     let bundleURL = URL(fileURLWithPath: bundlePath).standardizedFileURL
     if let info = readBundleInfoPlist(bundleURL: bundleURL) {
         for key in ["CFBundleDisplayName", "CFBundleName"] {
@@ -114,7 +147,9 @@ func resolveAppDisplayName(bundlePath: String) -> String {
     let fmName = FileManager.default.displayName(atPath: bundleURL.path)
     let stripped = fmName.hasSuffix(".app") ? String(fmName.dropLast(4)) : fmName
     let clean = sanitizeDisplayName(stripped)
-    return clean.isEmpty ? "this app" : clean
+    if !clean.isEmpty { return clean }
+    let cleanId = sanitizeDisplayName(bundleId)
+    return cleanId.isEmpty ? "this app" : cleanId
 }
 
 func validateTarget(bundleId: String, bundlePath: String) -> String? {

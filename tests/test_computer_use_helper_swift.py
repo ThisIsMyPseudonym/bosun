@@ -986,6 +986,99 @@ def test_helper_swift_clickjacking_overlap_key_and_active_checks(tmp_path):
         sock_dir.rmdir()
 
 
+def test_helper_swift_sanitizes_combining_marks_rtl_zero_width_and_scalar_cap(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import plistlib
+
+    out = tmp_path / "BosunHelperNameTest"
+    _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG",))
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+
+    def make_app(dir_name: str, info: dict) -> Path:
+        app = apps_dir / dir_name
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
+        return app
+
+    zalgo_app = make_app(
+        "ZalgoZoom.app",
+        {"CFBundleIdentifier": "us.zoom.zalgo", "CFBundleDisplayName": "Zoom" + ("\u0301" * 100_000)},
+    )
+    long_app = make_app(
+        "LongName.app",
+        {"CFBundleIdentifier": "com.example.long", "CFBundleDisplayName": "A" * 200},
+    )
+    bidi_app = make_app(
+        "BidiApp.app",
+        {
+            "CFBundleIdentifier": "com.example.bidi",
+            "CFBundleDisplayName": "\u202eZoom\u200b\u200f\u2067\t\n  Pro\ufeff\u200d",
+        },
+    )
+    empty_app = make_app(
+        "\u200b.app",
+        {
+            "CFBundleIdentifier": "com.example.fallback",
+            "CFBundleDisplayName": "\u202e\u200b\u0301\u20dd",
+            "CFBundleName": "\u200f\ufeff  \t\n",
+        },
+    )
+
+    sock_dir = Path("/tmp") / f"bosun-swift-names-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    key = protocol.new_launch_key()
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+
+    def inspect_name(tag: str, bid: str, app_path: Path) -> dict:
+        dialog_out = tmp_path / f"d_{tag}.json"
+        env = {
+            "PATH": base_path,
+            "BOSUN_TEST_APPS_DIR": str(apps_dir),
+            "BOSUN_TEST_STATE_DIR": str(tmp_path / f"st_{tag}"),
+            "BOSUN_TEST_DIALOG_ANSWER": "cancel",
+            "BOSUN_TEST_COOLDOWN_SECONDS": "0",
+            "BOSUN_TEST_DIALOG_OUT": str(dialog_out),
+        }
+        req = protocol.sign_request(
+            key, verb="begin", bundle_id=bid, bundle_path=str(app_path),
+            params={"reason": "in_app_update"},
+        )
+        rc, replies = _run_compiled_session(out, sock_dir / f"{tag}.sock", key, [req], env=env)
+        assert rc == 0 and len(replies) == 1 and replies[0]["error"] == "declined", tag
+        return json.loads(dialog_out.read_text(encoding="utf-8"))
+
+    try:
+        # 1. "Zoom" + 100k U+0301 -> combining marks stripped -> "Zoom"
+        d_zalgo = inspect_name("zalgo", "us.zoom.zalgo", zalgo_app)
+        assert d_zalgo["app_name"] == "Zoom"
+        assert "\u0301" not in d_zalgo["message"]
+
+        # 2. 200-char name -> capped at 60 unicode scalars
+        d_long = inspect_name("long", "com.example.long", long_app)
+        assert d_long["app_name"] == "A" * 60
+        assert len(d_long["app_name"]) == 60
+
+        # 3. RTL overrides, bidi isolates, zero-width, BOM stripped; whitespace collapsed
+        d_bidi = inspect_name("bidi", "com.example.bidi", bidi_app)
+        assert d_bidi["app_name"] == "Zoom Pro"
+        for ch in ("\u202e", "\u200b", "\u200f", "\u2067", "\ufeff", "\u200d"):
+            assert ch not in d_bidi["message"]
+
+        # 4. Empty after sanitizing -> falls back to bundle id
+        d_empty = inspect_name("empty", "com.example.fallback", empty_app)
+        assert d_empty["app_name"] == "com.example.fallback"
+        assert "com.example.fallback" in d_empty["message"]
+    finally:
+        for p in sock_dir.iterdir():
+            p.unlink(missing_ok=True)
+        sock_dir.rmdir()
+
+
 def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tmp_path):
     if not machine.IS_MAC or not launcher.swiftc():
         pytest.skip("swiftc on macOS not available")
