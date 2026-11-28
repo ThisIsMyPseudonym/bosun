@@ -123,7 +123,7 @@ def _validate_before_bundle(bundle_path: Path | str, app_name: str, home: Path |
         if hasattr(os, "getuid") and os.stat(path).st_uid != os.getuid():
             return None, f"Not run: {app_name or path.stem} belongs to another user and cannot be replaced without admin rights."
     except OSError as exc:
-        return None, f"Not run: could not inspect {path.name}: {exc}"
+        return None, f"Not run: could not inspect {app_name or path.stem} ({exc.__class__.__name__})."
     return path, ""
 
 
@@ -190,16 +190,16 @@ def _quit_for_rollback(snap: BeforeSnapshot, ctx: _AfterCtx) -> bool:
 def _set_aside_fallback(snap: BeforeSnapshot, why: str, problem: str, rejected_ver: str, kept_root: Path) -> AfterResult:
     try:
         if snap.bundle_path.exists():
-            moved = appguard.set_aside(snap.bundle_path, kept_root)
+            appguard.set_aside(snap.bundle_path, kept_root)
             return AfterResult(
                 ok=False, status="failed", version_after="", restored=False,
                 reason=(
-                    f"{why} {problem}, so Bosun moved the new {snap.app_name} out of Applications to {moved}. "
-                    f"Reinstall {snap.app_name} from its maker."
+                    f"{why} {problem}, so Bosun moved the new {snap.app_name} out of Applications "
+                    f"to Bosun's rejected-apps folder. Reinstall {snap.app_name} from its maker."
                 ),
             )
     except OSError as exc:
-        problem += f", and could not move the new one out of Applications ({exc})"
+        problem += f", and could not move the new one out of Applications ({exc.__class__.__name__})"
     return AfterResult(
         ok=False, status="failed", version_after=rejected_ver, restored=False,
         reason=f"{why} {problem}: do not open {snap.app_name} until you have reinstalled it from its maker.",

@@ -371,7 +371,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                             "updates": machine.UPDATES_LABEL,
                             "bosun": {**running, "update": selfupdate.last_status(store) if s.self_update else None},
                             "name": machine.display_name(store),
-                            "helper_trusted": cu_bundle.read_trust_state(s.data_dir) if machine.IS_MAC else None,
+                            "helper_trusted": None if s.demo else (cu_bundle.read_trust_state(s.data_dir) if machine.IS_MAC else None),
                             "coverage": _coverage(), "kept": _kept(), "rejected": _rejected()},
                 "history": store.history(), "autopilot": _autopilot(snap), "relaunch": _pending_relaunch(),
                 "notify": {"on": notify.is_on(store)},
@@ -882,7 +882,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             )
         except Exception as exc:
             log.exception("in-app update for %s failed", item.get("key"))
-            cu_store.finish_run(store, run_id, status="failed", reason=f"In-app update failed: {exc}")
+            cu_store.finish_run(store, run_id, status="failed", reason=f"In-app update failed ({exc.__class__.__name__}).")
             inapp.release_lock()
             return
         if out.status in ("ok", "restored", "not_offered") and item.get("source"):

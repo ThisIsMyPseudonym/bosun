@@ -163,3 +163,63 @@ def test_update_in_app_server_guards_non_mac_mau_browser_conflict_and_demo(tmp_p
     demo.seed(dst)
     dc = TestClient(create_app(s_demo, dst, TOKEN), base_url=f"http://127.0.0.1:{s_demo.port}", cookies=signed_in(s_demo.port))
     assert dc.post("/api/in-app/update", json={"key": items[0].key}, headers=H).status_code == 403
+
+
+def test_demo_hides_real_helper_trust_and_run_reasons_strip_local_paths(tmp_path, monkeypatch):
+    from bosun import query, trace
+    from bosun.computer_use import bundle as cu_bundle, store as cu_store
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    cu_bundle.record_trust_state(tmp_path, True)
+    assert cu_bundle.read_trust_state(tmp_path) is True
+
+    # Demo mode must NOT leak real helper trust state in /api/state
+    s_demo = load_settings()
+    s_demo = type(s_demo)(**{**s_demo.__dict__, "demo": True, "self_update": False, "data_dir": tmp_path})
+    dst = Store(tmp_path / "demo.db")
+    demo.seed(dst)
+    dc = TestClient(create_app(s_demo, dst, TOKEN), base_url=f"http://127.0.0.1:{s_demo.port}", cookies=signed_in(s_demo.port))
+    state_body = dc.get("/api/state").json()
+    assert state_body["machine"]["helper_trusted"] is None
+
+    # Local filesystem paths in run reasons are stripped across storage, get_item, get_trace, and v_in_app_runs
+    st = Store(tmp_path / "bosun.db")
+    apps_dir = tmp_path / "Applications"
+    slack_bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    slack = Item(Source.MAC_APP, "com.tinyspeck.slackmacgap", "Slack", "4.40.0", "4.41.0",
+                 location=str(slack_bundle), self_updates=True)
+    st.save_snapshot([item_to_dict(slack)], [])
+
+    trace.configure(st.path, "serve")
+    try:
+        with trace.run("in_app_update", subject=slack.key, actor="user") as tr:
+            tid = tr.trace_id
+            rid = cu_store.create_run(
+                st, trace_id=tid, item_key=slack.key, bundle_id="com.tinyspeck.slackmacgap",
+                app_name="Slack", tier=1, plan="squirrel", version_before="4.40.0", version_wanted="4.41.0",
+            )
+            cu_store.finish_run(
+                st, rid, status="failed", step="after_check", version_after="4.40.0",
+                reason=(
+                    "Moved to /Users/alice/Library/Application Support/bosun/kept-apps/rejected/Slack.rejected "
+                    "and failed on '/tmp/bosun-501/bh-1234/s' near ~/Applications/Slack.app"
+                ),
+            )
+    finally:
+        trace.configure(None)
+
+    app = create_app(load_settings(), st, TOKEN)
+    user = TestClient(app, base_url=BASE, cookies=signed_in())
+
+    item_reason = user.get("/api/item", params={"key": slack.key}).json()["in_app_run"]["reason"]
+    trace_reason = user.get(f"/api/runs/{tid}").json()["in_app_run"]["reason"]
+    view_rows = query.run(st.path, "SELECT reason FROM v_in_app_runs")["rows"]
+    assert len(view_rows) == 1
+    view_reason = view_rows[0][0]
+
+    for text in (item_reason, trace_reason, view_reason):
+        assert "/Users/alice" not in text, text
+        assert "/tmp/bosun-501" not in text, text
+        assert "~/Applications" not in text, text
+        assert "rejected/Slack.rejected" not in text, text

@@ -260,11 +260,12 @@ def _finalize(
     plan_name: str, step: str, version_before: str, version_after: str,
     status: str, restored: bool, reason: str, now_fn: Callable[[], float],
 ) -> RunOutcome:
+    clean_reason = cu_store.sanitize_reason(reason)
     cu_store.finish_run(store, run_id, status=status, step=step, version_after=version_after,
-                        reason=reason, restored=restored, now=now_fn())
-    tr.note(reason) if status in ("ok", "not_offered") else (tr.cancel(reason) if status == "cancelled" else tr.fail(reason))
+                        reason=clean_reason, restored=restored, now=now_fn())
+    tr.note(clean_reason) if status in ("ok", "not_offered") else (tr.cancel(clean_reason) if status == "cancelled" else tr.fail(clean_reason))
     return RunOutcome(ok=status == "ok", status=status, run_id=run_id, trace_id=tr.trace_id, plan=plan_name,
-                      step=step, version_before=version_before, version_after=version_after, restored=restored, reason=reason)
+                      step=step, version_before=version_before, version_after=version_after, restored=restored, reason=clean_reason)
 
 
 def _after_steps(

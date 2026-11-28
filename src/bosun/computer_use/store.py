@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from .. import appguard, machine, redact
@@ -19,8 +21,45 @@ MAX_VERSION_CHARS = 80
 SPARKLE_UPDATER_NAME = "the app's own update feed"
 
 
+_QUOTED_PATH_RE = re.compile(r"""(['"])(?:~|/[A-Za-z0-9._-]|[A-Za-z]:\\)[^'"\n]*(?:[/\\][^'"\n]+)+\1""")
+_MAC_SPACE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9:._/-])(?:/Users/[^\s\"'<>(),;:]+/Library/Application Support(?:/[^\s\"'<>(),;:]+)*"
+    r"|/Library/Application Support(?:/[^\s\"'<>(),;:]+)*)"
+)
+_POSIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9:._/-])(?:~/[^\s\"'<>(),;:]+|"
+    r"/(?:Users|Applications|Library|System|Volumes|private|var|tmp|opt|etc|home|usr|bin|sbin|root)(?:/[^\s\"'<>(),;:]+)*|"
+    r"/[A-Za-z0-9._-]+(?:/[^\s\"'<>(),;:]+)+)"
+)
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'<>(),;:]+")
+
+
 def _clean(text: Any, limit: int = 200) -> str:
     return redact.text(str(text or "")).strip()[:limit]
+
+
+def sanitize_reason(text: Any, limit: int = MAX_REASON_CHARS) -> str:
+    """Redact credentials and strip local filesystem paths from run reason text."""
+    s = str(text or "")
+    if not s:
+        return ""
+    home = str(Path.home())
+    if home and len(home) > 1 and home in s:
+        s = s.replace(home, "~")
+    s = _QUOTED_PATH_RE.sub("[path]", s)
+    s = _MAC_SPACE_PATH_RE.sub("[path]", s)
+    s = _POSIX_PATH_RE.sub("[path]", s)
+    s = _WIN_PATH_RE.sub("[path]", s)
+    return redact.text(s).strip()[:limit]
+
+
+def _run_dict(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out = dict(row)
+    if "reason" in out:
+        out["reason"] = sanitize_reason(out["reason"])
+    return out
 
 
 def create_run(
@@ -77,12 +116,14 @@ def update_run(
     for col, val, cap in (
         ("step", step, MAX_STEP_CHARS),
         ("plan", plan, 40),
-        ("reason", reason, MAX_REASON_CHARS),
         ("version_before", version_before, MAX_VERSION_CHARS),
     ):
         if val is not None:
             sets.append(f"{col} = ?")
             args.append(_clean(val, cap))
+    if reason is not None:
+        sets.append("reason = ?")
+        args.append(sanitize_reason(reason, MAX_REASON_CHARS))
     if not sets:
         return
     with store._tx(write=True) as db:
@@ -106,7 +147,7 @@ def finish_run(
     args: list[Any] = [
         _clean(status, 32),
         _clean(version_after, MAX_VERSION_CHARS),
-        _clean(reason, MAX_REASON_CHARS),
+        sanitize_reason(reason, MAX_REASON_CHARS),
         int(bool(restored)),
         ts,
     ]
@@ -120,7 +161,7 @@ def finish_run(
 def get_run(store: Store, run_id: int) -> dict[str, Any] | None:
     with store._tx() as db:
         row = db.execute("SELECT * FROM in_app_runs WHERE id = ?", (run_id,)).fetchone()
-    return dict(row) if row is not None else None
+    return _run_dict(row)
 
 
 def get_by_trace(store: Store, trace_id: str) -> dict[str, Any] | None:
@@ -131,7 +172,7 @@ def get_by_trace(store: Store, trace_id: str) -> dict[str, Any] | None:
             "SELECT * FROM in_app_runs WHERE trace_id = ? ORDER BY id DESC LIMIT 1",
             (trace_id,),
         ).fetchone()
-    return dict(row) if row is not None else None
+    return _run_dict(row)
 
 
 def list_runs(
@@ -155,7 +196,7 @@ def list_runs(
     sql += " ORDER BY created DESC, id DESC LIMIT ?"
     with store._tx() as db:
         rows = db.execute(sql, (*args, max(1, min(limit, 500)))).fetchall()
-    return [dict(r) for r in rows]
+    return [r for r in (_run_dict(row) for row in rows) if r is not None]
 
 
 def latest_for_item(store: Store, item_key: str) -> dict[str, Any] | None:
@@ -178,7 +219,7 @@ def active_run(store: Store) -> dict[str, Any] | None:
         row = db.execute(
             "SELECT * FROM in_app_runs WHERE status = 'running' ORDER BY created DESC, id DESC LIMIT 1"
         ).fetchone()
-    return dict(row) if row is not None else None
+    return _run_dict(row)
 
 
 def recover_running(store: Store, *, now: float | None = None) -> int:

@@ -268,4 +268,6 @@ def test_after_restores_missing_bundle_and_sets_aside_if_no_kept_copy(tmp_path, 
     assert res_aside.status == "failed" and res_aside.restored is False
     assert not bundle.exists()
     assert "moved" in res_aside.reason.lower()
+    assert str(kept_root) not in res_aside.reason
+    assert str(tmp_path) not in res_aside.reason
 
