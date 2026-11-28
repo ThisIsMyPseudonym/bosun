@@ -114,6 +114,22 @@ class Probe:
         """Opt-in live check (`bosun doctor --providers`): one tiny call per login, recording its readings."""
         return check_providers(s)
 
+    def helper_trust(self, s: Settings) -> dict:
+        """Read-only check of Bosun Helper.app presence, hashes, signature/CDHash, and cached Accessibility state."""
+        if not machine.IS_MAC:
+            return {"installed": False, "trusted": None, "hash_changed": False, "signature_ok": False}
+        from .computer_use import bundle as helper_bundle
+
+        st = launcher.helper_status(data_dir=s.data_dir)
+        if not st["installed"]:
+            return {"installed": False, "trusted": None, "hash_changed": False, "signature_ok": False}
+        if st["hash_changed"]:
+            return {"installed": True, "trusted": None, "hash_changed": True, "signature_ok": False}
+        if not st["signature_ok"]:
+            return {"installed": True, "trusted": None, "hash_changed": False, "signature_ok": False}
+        cached = helper_bundle.read_trust_state(s.data_dir, expected_cdhash=st["cdhash"])
+        return {"installed": True, "trusted": cached, "hash_changed": False, "signature_ok": True}
+
     def signing(self, root: Path) -> list[str]:
         """What stops self-update from verifying a commit here; empty when nothing does."""
         problems = []
@@ -188,6 +204,35 @@ def _retired_budget_env() -> list[Line]:
                    if k.startswith("BOSUN_") and k.endswith("_BUDGET_USD") and v.strip())
     return [Line(OPTIONAL, f"{name} is set and ignored: AI use is now measured by your plans' windows",
                  f"unset {name} in your shell or service environment") for name in found]
+
+
+def _helper_lines(probe: Probe, s: Settings) -> list[Line]:
+    """On macOS, report Bosun Helper.app presence, hash/signature status, and last-known Accessibility state."""
+    if not machine.IS_MAC:
+        return []
+    st = probe.helper_trust(s)
+    if not st.get("installed"):
+        return [Line(OPTIONAL, "Bosun Helper: not installed",
+                     "run `uv run bosun install-launcher` to build Bosun Helper.app for in-app updates")]
+    if st.get("hash_changed"):
+        return [Line(OPTIONAL, "Bosun Helper: installed, hash mismatch (rebuild needed)",
+                     "run `uv run bosun install-launcher` to rebuild Bosun Helper.app; if System Settings still "
+                     "shows it on, remove Bosun Helper from the list and add it again")]
+    if st.get("signature_ok") is False:
+        return [Line(OPTIONAL, "Bosun Helper: installed, code signature verification failed",
+                     "run `uv run bosun install-launcher` to rebuild and re-sign Bosun Helper.app")]
+    if st.get("error"):
+        return [Line(OPTIONAL, f"Bosun Helper: installed, could not check Accessibility ({st['error']})",
+                     "run `uv run bosun install-launcher` or check System Settings > Privacy & Security > Accessibility")]
+    trusted = st.get("trusted")
+    if trusted is True:
+        return [Line(OK, "Bosun Helper: installed, hash and signature match, Accessibility granted (last run)")]
+    if trusted is False:
+        return [Line(OPTIONAL, "Bosun Helper: installed, hash and signature match, Accessibility not granted (last run)",
+                     "grant Accessibility to Bosun Helper in System Settings > Privacy & Security > Accessibility "
+                     "(if it is already listed and on, remove Bosun Helper from the list and add it again)")]
+    return [Line(OPTIONAL, "Bosun Helper: installed, hash and signature match, Accessibility unknown (not yet checked)",
+                 "use 'Allow Bosun to update apps' in the dashboard to check or grant Accessibility")]
 
 
 def _reading_summary(readings: tuple[windows.Reading, ...]) -> str:
@@ -279,6 +324,7 @@ def check(s: Settings, probe: Probe | None = None, root: Path = PROJECT_ROOT, *,
     out.append(Line(OK, "self-update can verify commit signatures") if not why else
                Line(OPTIONAL, "self-update can't verify commit signatures: " + "; ".join(why),
                     "without this Bosun installs no update by itself; pull and review changes yourself (see 'Staying current')"))
+    out += _helper_lines(p, s)
     return out
 
 

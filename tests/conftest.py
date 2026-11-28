@@ -55,6 +55,7 @@ def signed_in(port: int = 8787) -> dict:
 def _no_real_app_bundle(monkeypatch, tmp_path):
     """Tests never open, rebuild or overwrite the Bosun app in ~/Applications."""
     monkeypatch.setattr("bosun.launcher.MAC_APP", tmp_path / "Applications" / "Bosun.app")
+    monkeypatch.setattr("bosun.computer_use.bundle.STATE_DIR", tmp_path / "helper-state")
 
 
 @pytest.fixture(autouse=True)
