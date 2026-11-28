@@ -189,6 +189,26 @@ def test_dev_record_ax_scrubs_current_username_and_is_not_exposed_in_api_or_mcp(
     assert not (data_dir / "record-ax-test.db").exists()
 
 
+def test_scrub_text_scrubs_short_usernames_down_to_two_chars_on_word_boundaries(monkeypatch):
+    from bosun.computer_use import record
+
+    monkeypatch.setenv("USER", "li")
+    monkeypatch.delenv("USERNAME", raising=False)
+    res = record.scrub_text("Hello Li and LI, glib stays intact")
+    assert "[user]" in res
+    assert " Li " not in res and " LI," not in res
+    assert "glib" in res
+
+    monkeypatch.setenv("USER", "bob")
+    res_bob = record.scrub_text("Inbox (3) - Bob and bob, bobcat stays")
+    assert "Bob" not in res_bob and " bob," not in res_bob
+    assert "bobcat" in res_bob
+
+    # Single-character username is not scrubbed
+    monkeypatch.setenv("USER", "x")
+    assert record.scrub_text("press x now") == "press x now"
+
+
 def test_find_installed_app_and_tree_error_handling(tmp_path, monkeypatch):
     from bosun.computer_use import record
 

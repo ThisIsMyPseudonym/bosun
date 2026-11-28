@@ -43,8 +43,8 @@ def _check_strings(rel_path: str, data: Any) -> list[str]:
     errs: list[str] = []
     home_str = str(Path.home())
     user_names = {
-        n for n in (os.environ.get("USER", ""), os.environ.get("USERNAME", ""), Path.home().name)
-        if len(n) >= 4
+        clean for raw in (os.environ.get("USER", ""), os.environ.get("USERNAME", ""), Path.home().name)
+        if len(clean := raw.strip()) >= 2
     }
     for field_path, text in _walk_strings(data):
         if home_str and len(home_str) > 4 and home_str in text:
@@ -181,6 +181,30 @@ def test_ax_fixture_hygiene_rejects_paths_usernames_tokens_emails_screenshots_an
     assert "control or bidi" in joined
     assert "sensitive role" in joined
     assert "identifier on sensitive role" in joined
+
+
+def test_ax_fixture_hygiene_rejects_short_usernames_down_to_two_chars(tmp_path: Path, monkeypatch):
+    d = tmp_path / "shortuser"
+    d.mkdir()
+    tree_li = prune_tree(
+        {"bundle_id": "com.example.app", "windows": [{"role": "AXWindow", "title": "Notes for Li", "children": []}]},
+        app_version="1.0.0",
+    )
+    (d / "li.json").write_text(tree_li.to_json(indent=2) + "\n", encoding="utf-8")
+    monkeypatch.setenv("USER", "li")
+    monkeypatch.delenv("USERNAME", raising=False)
+    errs = ax_fixture_hygiene_errors(d)
+    assert any("current machine username" in e for e in errs), errs
+
+    # Word boundary respected: "glib" does not trigger for username "li"
+    d_ok = tmp_path / "shortuser_ok"
+    d_ok.mkdir()
+    tree_glib = prune_tree(
+        {"bundle_id": "com.example.app", "windows": [{"role": "AXWindow", "title": "glib", "children": []}]},
+        app_version="1.0.0",
+    )
+    (d_ok / "glib.json").write_text(tree_glib.to_json(indent=2) + "\n", encoding="utf-8")
+    assert ax_fixture_hygiene_errors(d_ok) == []
 
 
 def test_all_ax_fixtures_pass_hygiene_and_cover_every_updater_family_and_state():

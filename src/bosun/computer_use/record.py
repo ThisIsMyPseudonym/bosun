@@ -55,7 +55,7 @@ def _current_usernames() -> tuple[str, ...]:
     names: list[str] = []
     for raw in (os.environ.get("USER", ""), os.environ.get("USERNAME", ""), Path.home().name):
         clean = raw.strip()
-        if len(clean) >= 4 and clean not in names:
+        if len(clean) >= 2 and clean not in names:
             names.append(clean)
     return tuple(names)
 
