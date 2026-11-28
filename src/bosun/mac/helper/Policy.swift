@@ -289,7 +289,11 @@ func resolveRepinnedPids(
     }
     let resolvedBundle = URL(fileURLWithPath: sessionBundlePath).resolvingSymlinksInPath().standardizedFileURL.path
     let prefix = resolvedBundle.hasSuffix("/") ? resolvedBundle : resolvedBundle + "/"
-    let wantExec = pinnedExecutablePath ?? expectedExecutablePath(bundlePath: resolvedBundle)
+    // Compare resolved paths on both sides: a pinned path under a symlinked folder (/var, a linked home)
+    // must still match the same executable as the system reports it.
+    let wantExec = (pinnedExecutablePath ?? expectedExecutablePath(bundlePath: resolvedBundle)).map {
+        URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
+    }
     let matched = candidates.filter { cand in
         guard cand.pid > 0, cand.bundleId == sessionBundleId else { return false }
         let candBundle = URL(fileURLWithPath: cand.bundlePath).resolvingSymlinksInPath().standardizedFileURL.path
@@ -308,5 +312,5 @@ func resolveRepinnedPids(
     let pids = Set(matched.filter {
         URL(fileURLWithPath: $0.executablePath).resolvingSymlinksInPath().standardizedFileURL.path == chosenExec
     }.map { $0.pid })
-    return (pids, chosenExec)
+    return (pids, pinnedExecutablePath ?? chosenExec)  // keep the pinned identity as it was given
 }
