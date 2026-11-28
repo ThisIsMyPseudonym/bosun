@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from bosun import launcher, machine, proc
-from bosun.computer_use import policy, protocol
+from bosun.computer_use import policy, protocol, tree
 
 
 def _swift_files() -> tuple[Path, ...]:
@@ -61,6 +61,8 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_dialog_and_peer_cr
         "AXTextField",
         "AXTextArea",
         "AXWebArea",
+        "AXComboBox",
+        "isRedactedNode",
         "AXUIElementGetPid",
         "CGEvent",
         "postToPid",
@@ -120,6 +122,73 @@ def test_swift_and_python_browser_denylists_are_identical():
     swift_browsers = {b.lower() for b in re.findall(r'"([^"]+)"', m.group(1))}
     python_browsers = {b.lower() for b in policy.BROWSER_BUNDLE_IDS}
     assert swift_browsers == python_browsers
+
+
+def test_swift_and_python_redacted_roles_and_editable_subrole_parity(tmp_path):
+    src = _all_swift_source()
+    m = re.search(r"redactedValueRoles\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
+    assert m is not None, "redactedValueRoles not found in Swift source"
+    swift_roles = set(re.findall(r'"([^"]+)"', m.group(1)))
+    assert "AXComboBox" in swift_roles
+    assert swift_roles == set(tree.REDACTED_VALUE_ROLES)
+
+    ms = re.search(r"redactedSubroles\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
+    assert ms is not None, "redactedSubroles not found in Swift source"
+    swift_subroles = set(re.findall(r'"([^"]+)"', ms.group(1)))
+    assert swift_subroles == set(tree.REDACTED_SUBROLES)
+
+    if not machine.IS_MAC or not launcher.swiftc():
+        return
+    # Compile Policy.swift with a small synthetic Swift driver to test isRedactedNode directly
+    driver = tmp_path / "main.swift"
+    driver.write_text(
+        """
+import Foundation
+let cases: [(String, String, Bool)] = [
+    ("AXComboBox", "", true),
+    ("AXTextField", "", true),
+    ("AXTextArea", "", true),
+    ("AXWebArea", "", true),
+    ("AXSecureTextField", "", true),
+    ("AXGroup", "AXSecureTextField", true),
+    ("AXGroup", "AXSearchField", true),
+    ("AXGroup", "AXEditableText", true),
+    ("AXGroup", "AXContentEditable", true),
+    ("AXButton", "", false),
+    ("AXWindow", "AXStandardWindow", false),
+]
+for (role, subrole, want) in cases {
+    let got = isRedactedNode(role: role, subrole: subrole)
+    if got != want {
+        fputs("mismatch for \\(role)/\\(subrole): got \\(got) want \\(want)\\n", stderr)
+        exit(1)
+    }
+}
+print("ok")
+""",
+        encoding="utf-8",
+    )
+    policy_swift = next(p for p in _swift_files() if p.name == "Policy.swift")
+    probe = tmp_path / "RedactionProbe"
+    r = proc.run(
+        [
+            "xcrun",
+            launcher.swiftc(),
+            "-swift-version",
+            "5",
+            "-o",
+            str(probe),
+            str(policy_swift),
+            str(driver),
+            "-framework",
+            "Cocoa",
+        ],
+        timeout=120,
+    )
+    assert r.ok, r.stderr
+    run_res = subprocess.run([str(probe)], capture_output=True, text=True, timeout=15, check=False)
+    assert run_res.returncode == 0, run_res.stderr
+    assert run_res.stdout.strip() == "ok"
 
 
 def _run_compiled_exchange(

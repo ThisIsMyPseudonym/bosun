@@ -88,13 +88,24 @@ def test_prune_assigns_short_ids_drops_long_free_text_strips_sensitive_roles_and
                         ],
                     },
                     {
+                        "role": "AXComboBox",
+                        "title": "Recipient",
+                        "value": "combo-secret-entry",
+                        "enabled": True,
+                        "actions": [],
+                        "path": [0, 6],
+                        "children": [
+                            {"role": "AXStaticText", "title": "ComboChild", "value": "combo-child-secret"},
+                        ],
+                    },
+                    {
                         "role": "AXButton",
                         "title": "Install and Relaunch",
                         "identifier": "btn-install",
                         "value": "",
                         "enabled": True,
                         "actions": ["AXPress"],
-                        "path": [0, 6],
+                        "path": [0, 7],
                     },
                 ],
             }
@@ -134,7 +145,7 @@ def test_prune_assigns_short_ids_drops_long_free_text_strips_sensitive_roles_and
 
     rendered = pruned.to_json()
     for secret in ("supersecret123", "leak-child", "private search query", "draft message content",
-                   "page body", "web-child-secret", "ghp_"):
+                   "page body", "web-child-secret", "combo-secret-entry", "combo-child-secret", "ghp_"):
         assert secret not in rendered
 
     nodes = pruned.flat()
@@ -162,11 +173,67 @@ def test_prune_assigns_short_ids_drops_long_free_text_strips_sensitive_roles_and
     assert btn.enabled is True
     assert "AXPress" in btn.actions
     assert btn.root == "windows"
-    assert btn.path == (0, 6)
+    assert btn.path == (0, 7)
 
     # Round-trip through dict/JSON
     reloaded = AxTree.from_dict(json.loads(rendered))
     assert reloaded == pruned
+
+
+def test_prune_redacts_combobox_and_editable_subroles():
+    assert "AXComboBox" in REDACTED_VALUE_ROLES
+    raw = {
+        "bundle_id": "com.example.editor",
+        "windows": [
+            {
+                "role": "AXWindow",
+                "title": "Editor",
+                "children": [
+                    {
+                        "role": "AXComboBox",
+                        "title": "Address",
+                        "value": "secret-combo-text",
+                        "children": [{"role": "AXStaticText", "value": "combo-nested"}],
+                    },
+                    {
+                        "role": "AXGroup",
+                        "subrole": "AXEditableText",
+                        "title": "Editable Group",
+                        "value": "secret-editable-text",
+                        "children": [{"role": "AXStaticText", "value": "editable-nested"}],
+                    },
+                    {
+                        "role": "AXGroup",
+                        "subrole": "AXContentEditable",
+                        "title": "Rich Editor",
+                        "value": "secret-rich-text",
+                        "children": [{"role": "AXStaticText", "value": "rich-nested"}],
+                    },
+                    {
+                        "role": "AXGroup",
+                        "subrole": "AXSearchField",
+                        "title": "Custom Search",
+                        "value": "secret-search-text",
+                    },
+                ],
+            }
+        ],
+    }
+    pruned = prune_tree(raw)
+    rendered = pruned.to_json()
+    for leaked in (
+        "secret-combo-text",
+        "combo-nested",
+        "secret-editable-text",
+        "editable-nested",
+        "secret-rich-text",
+        "rich-nested",
+        "secret-search-text",
+    ):
+        assert leaked not in rendered
+    for child in pruned.windows[0].children:
+        assert child.value == ""
+        assert child.children == ()
 
 
 def test_prune_detects_appkit_secure_text_field_subrole_and_modals_and_security_agent():

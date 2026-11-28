@@ -45,13 +45,31 @@ let browserBundleIds: Set<String> = [
     "net.waterfox.waterfox",
 ]
 
-// Roles whose AXValue must never be read or returned (role + short title only).
+// Roles whose AXValue must never be read or returned (mirrors Python tree.REDACTED_VALUE_ROLES).
 let redactedValueRoles: Set<String> = [
     "AXTextField",
     "AXTextArea",
     "AXWebArea",
     "AXSecureTextField",
+    "AXComboBox",
 ]
+
+// Subroles treated as redacted regardless of role (mirrors Python tree.REDACTED_SUBROLES).
+let redactedSubroles: Set<String> = [
+    "AXSecureTextField",
+    "AXSearchField",
+    "AXEditableText",
+    "AXTextField",
+    "AXTextArea",
+    "AXComboBox",
+]
+
+func isRedactedNode(role: String, subrole: String) -> Bool {
+    if redactedValueRoles.contains(role) || redactedSubroles.contains(subrole) {
+        return true
+    }
+    return subrole.lowercased().contains("editable")
+}
 
 let maxTitleChars = 120
 

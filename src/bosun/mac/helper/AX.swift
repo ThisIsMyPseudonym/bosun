@@ -122,8 +122,8 @@ func serializeNode(
     let title = shortTitle(el)
     let identifier = shortIdentifier(el)
     let enabled = axBool(el, kAXEnabledAttribute)
-    // Never read AXValue (or descend into content) for text fields, text areas, web areas, or secure fields.
-    if redactedValueRoles.contains(role) || subrole == "AXSecureTextField" {
+    // Never read AXValue (or descend into content) for redacted roles or editable subroles.
+    if isRedactedNode(role: role, subrole: subrole) {
         return ["role": role, "subrole": subrole, "title": title, "identifier": identifier, "enabled": enabled]
     }
     let rawVal = axString(el, kAXValueAttribute)

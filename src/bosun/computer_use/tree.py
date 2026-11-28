@@ -23,6 +23,16 @@ REDACTED_VALUE_ROLES: frozenset[str] = frozenset({
     "AXTextArea",
     "AXWebArea",
     "AXSecureTextField",
+    "AXComboBox",
+})
+# Subroles treated as redacted regardless of parent role (mirrors Bosun Helper Policy.swift).
+REDACTED_SUBROLES: frozenset[str] = frozenset({
+    "AXSecureTextField",
+    "AXSearchField",
+    "AXEditableText",
+    "AXTextField",
+    "AXTextArea",
+    "AXComboBox",
 })
 MODAL_ROLES: frozenset[str] = frozenset({"AXSheet", "AXDialog"})
 SECTIONS: tuple[str, ...] = ("menu_bar", "windows", "sheets", "menu_extras")
@@ -92,8 +102,9 @@ def _is_password_node(role: str, subrole: str) -> bool:
     return role == "AXSecureTextField" or subrole == "AXSecureTextField"
 
 
-def _is_redacted_role(role: str, subrole: str) -> bool:
-    return role in REDACTED_VALUE_ROLES or subrole == "AXSecureTextField"
+def is_redacted_role(role: str, subrole: str) -> bool:
+    """True when the role or subrole is sensitive or editable and its content must never be kept."""
+    return role in REDACTED_VALUE_ROLES or subrole in REDACTED_SUBROLES or "editable" in subrole.lower()
 
 
 def _is_modal_node(role: str, subrole: str) -> bool:
@@ -280,7 +291,7 @@ def _prune_node(
     if _is_modal_node(role, subrole):
         state.has_modal = True
 
-    if _is_redacted_role(role, subrole):
+    if is_redacted_role(role, subrole):
         return AxNode(
             id=eid, role=role, subrole=subrole, title=title, identifier=identifier,
             value="", enabled=enabled, actions=actions, root=root, path=path, children=(),

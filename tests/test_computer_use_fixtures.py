@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from bosun import redact
-from bosun.computer_use.tree import REDACTED_VALUE_ROLES, AxTree, prune_tree
+from bosun.computer_use.tree import AxTree, is_redacted_role, prune_tree
 
 AX_DIR = Path(__file__).parent / "fixtures" / "ax"
 IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".tiff", ".bmp", ".icns", ".pdf"})
@@ -66,7 +66,7 @@ def _check_strings(rel_path: str, data: Any) -> list[str]:
 def _check_redacted_roles(rel_path: str, tree: AxTree) -> list[str]:
     errs: list[str] = []
     for node in tree.flat():
-        if node.role in REDACTED_VALUE_ROLES or node.subrole == "AXSecureTextField":
+        if is_redacted_role(node.role, node.subrole):
             if node.value:
                 errs.append(f"{rel_path}:{node.id}: non-empty value on sensitive role {node.role}")
             if node.children:
