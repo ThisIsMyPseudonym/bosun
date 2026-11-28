@@ -72,7 +72,7 @@ def test_update_in_app_in_automations_schema_ask_only_and_preset_migration(tmp_p
     assert row is not None and row["enabled"] == 0 and row["grant_digest"] == ""
     assert astore.parse_def(row).action == "update_in_app"
 
-    # Untouched stub row (enabled=0, grant_digest='', action='open_app') migrates to update_in_app
+    # Untouched stub row (enabled=0, grant_digest='', exact legacy definition) migrates once to update_in_app
     st2 = Store(tmp_path / "legacy.db")
     old_def = AutomationDef(
         name="Offer in-app updates",
@@ -82,10 +82,53 @@ def test_update_in_app_in_automations_schema_ask_only_and_preset_migration(tmp_p
         scope=AppActionScope(mode="trigger_app"),
         mode="ask",
     )
-    astore.save(st2, old_def, preset="offer_in_app_updates", enabled=False, grant_digest="", granted_by="", granted_at=None)
-    presets.seed(st2)
+    astore.save(st2, old_def, preset="offer_in_app_updates", enabled=False, grant_digest="", granted_by="", granted_at=None, now=100.0)
+    presets.seed(st2, now=200.0)
     migrated = astore.get_by_preset(st2, "offer_in_app_updates")
     assert migrated is not None and astore.parse_def(migrated).action == "update_in_app"
+    # Idempotent: subsequent startup seed does not rewrite the row
+    presets.seed(st2, now=300.0)
+    again = astore.get_by_preset(st2, "offer_in_app_updates")
+    assert again is not None and again["updated"] == migrated["updated"]
+
+    # Edited-but-disabled stub (e.g. filtered apps, custom name, or custom cooldown) is NOT overwritten
+    for tag, edited_def in (
+        ("apps", AutomationDef(
+            name="Offer in-app updates",
+            trigger=InAppUpdateTrigger(),
+            conditions=InAppUpdateConditions(apps=("slack",)),
+            action="open_app",
+            scope=AppActionScope(mode="trigger_app"),
+            mode="ask",
+        )),
+        ("name", AutomationDef(
+            name="Only open my apps",
+            trigger=InAppUpdateTrigger(),
+            conditions=InAppUpdateConditions(),
+            action="open_app",
+            scope=AppActionScope(mode="trigger_app"),
+            mode="ask",
+        )),
+        ("cooldown", AutomationDef(
+            name="Offer in-app updates",
+            trigger=InAppUpdateTrigger(),
+            conditions=InAppUpdateConditions(),
+            action="open_app",
+            scope=AppActionScope(mode="trigger_app"),
+            mode="ask",
+            cooldown_s=1800,
+        )),
+    ):
+        st_ed = Store(tmp_path / f"edited_{tag}.db")
+        astore.save(
+            st_ed, edited_def, preset="offer_in_app_updates",
+            enabled=False, grant_digest="", granted_by="", granted_at=None, now=100.0,
+        )
+        presets.seed(st_ed, now=200.0)
+        row_ed = astore.get_by_preset(st_ed, "offer_in_app_updates")
+        assert row_ed is not None, tag
+        assert astore.parse_def(row_ed) == edited_def, tag
+        assert row_ed["updated"] == 100.0, tag
 
     # Owner-enabled or granted open_app row is NOT overwritten by seed()
     st3 = Store(tmp_path / "edited.db")

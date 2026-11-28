@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import sqlite3
+from typing import Any
+
+from pydantic import ValidationError
 
 from ..store import Store
 from . import store as astore
@@ -26,6 +29,23 @@ from .schema import (
 )
 
 DELETED_PRESETS_SETTING = "automations_deleted_presets"
+IN_APP_STUB_MIGRATED_SETTING = "automations_offer_in_app_stub_migrated"
+
+_LEGACY_IN_APP_STUB = AutomationDef(
+    name="Offer in-app updates",
+    trigger=InAppUpdateTrigger(kind="in_app_update"),
+    conditions=InAppUpdateConditions(apps=()),
+    action="open_app",
+    scope=AppActionScope(mode="trigger_app"),
+    mode="ask",
+)
+
+
+def _canonical_def(defn: AutomationDef) -> str:
+    return json.dumps(defn.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+
+
+_LEGACY_IN_APP_STUB_CANON = _canonical_def(_LEGACY_IN_APP_STUB)
 
 
 @dataclass(frozen=True)
@@ -125,8 +145,38 @@ def record_deleted_preset(db: sqlite3.Connection, slug: str) -> None:
     )
 
 
+def _maybe_migrate_legacy_in_app_stub(
+    store: Store, spec: PresetSpec, existing: dict[str, Any], *, now: float | None = None,
+) -> None:
+    if store.setting(IN_APP_STUB_MIGRATED_SETTING) == "1":
+        return
+    if (
+        existing["enabled"] == 0
+        and not existing["grant_digest"]
+        and not existing.get("granted_by")
+        and existing.get("granted_at") is None
+    ):
+        try:
+            stored = astore.parse_def(existing)
+        except (ValueError, ValidationError):
+            stored = None
+        if stored is not None and _canonical_def(stored) == _LEGACY_IN_APP_STUB_CANON:
+            astore.save(
+                store,
+                spec.definition,
+                automation_id=int(existing["id"]),
+                preset=spec.slug,
+                enabled=False,
+                grant_digest="",
+                granted_by="",
+                granted_at=None,
+                now=now,
+            )
+    store.set_setting(IN_APP_STUB_MIGRATED_SETTING, "1")
+
+
 def seed(store: Store, *, now: float | None = None) -> int:
-    """Insert missing presets disabled/ungranted, and upgrade untouched `offer_in_app_updates` stubs."""
+    """Insert missing presets disabled/ungranted, and upgrade exact untouched `offer_in_app_updates` stubs once."""
     if store.read_only:
         return 0
     tombstones = deleted_presets(store)
@@ -136,23 +186,8 @@ def seed(store: Store, *, now: float | None = None) -> int:
             continue
         existing = astore.get_by_preset(store, spec.slug)
         if existing is not None:
-            if (
-                spec.slug == "offer_in_app_updates"
-                and existing["enabled"] == 0
-                and not existing["grant_digest"]
-                and existing["action"] == "open_app"
-            ):
-                astore.save(
-                    store,
-                    spec.definition,
-                    automation_id=int(existing["id"]),
-                    preset=spec.slug,
-                    enabled=False,
-                    grant_digest="",
-                    granted_by="",
-                    granted_at=None,
-                    now=now,
-                )
+            if spec.slug == "offer_in_app_updates":
+                _maybe_migrate_legacy_in_app_stub(store, spec, existing, now=now)
             continue
         astore.save(
             store,
@@ -164,5 +199,7 @@ def seed(store: Store, *, now: float | None = None) -> int:
             granted_at=None,
             now=now,
         )
+        if spec.slug == "offer_in_app_updates":
+            store.set_setting(IN_APP_STUB_MIGRATED_SETTING, "1")
         added += 1
     return added
