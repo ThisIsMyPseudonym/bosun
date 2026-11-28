@@ -90,11 +90,11 @@ PRESETS: tuple[PresetSpec, ...] = (
             name="Offer in-app updates",
             trigger=InAppUpdateTrigger(kind="in_app_update"),
             conditions=InAppUpdateConditions(apps=()),
-            action="open_app",
+            action="update_in_app",
             scope=AppActionScope(mode="trigger_app"),
             mode="ask",
         ),
-        summary="When an app has an in-app update waiting, offer to open it so its updater can run (always asks first).",
+        summary="When an app has an in-app update waiting, offer to update and restart it (always asks first).",
     ),
 )
 
@@ -126,13 +126,33 @@ def record_deleted_preset(db: sqlite3.Connection, slug: str) -> None:
 
 
 def seed(store: Store, *, now: float | None = None) -> int:
-    """Insert any missing shipped presets disabled and ungranted; never overwrites edits or deleted presets."""
+    """Insert missing presets disabled/ungranted, and upgrade untouched `offer_in_app_updates` stubs."""
     if store.read_only:
         return 0
     tombstones = deleted_presets(store)
     added = 0
     for spec in PRESETS:
-        if spec.slug in tombstones or astore.get_by_preset(store, spec.slug) is not None:
+        if spec.slug in tombstones:
+            continue
+        existing = astore.get_by_preset(store, spec.slug)
+        if existing is not None:
+            if (
+                spec.slug == "offer_in_app_updates"
+                and existing["enabled"] == 0
+                and not existing["grant_digest"]
+                and existing["action"] == "open_app"
+            ):
+                astore.save(
+                    store,
+                    spec.definition,
+                    automation_id=int(existing["id"]),
+                    preset=spec.slug,
+                    enabled=False,
+                    grant_digest="",
+                    granted_by="",
+                    granted_at=None,
+                    now=now,
+                )
             continue
         astore.save(
             store,

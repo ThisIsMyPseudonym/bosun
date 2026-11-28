@@ -100,7 +100,7 @@ def offer_items(
                     return (_item_entry(k, known[k]),)
             return ({"key": f"relaunch:{app_id}", "name": digest._clean_name(app_info.name), "installed": "", "available": ""},)
         return ({"key": f"relaunch:{app_id}", "name": digest._clean_name(app_id), "installed": "", "available": ""},)
-    if action == "open_app" and isinstance(input_data.get("key"), str):
+    if action in ("open_app", "update_in_app") and isinstance(input_data.get("key"), str):
         k = input_data["key"]
         return (_item_entry(k, known.get(k)),)
     raw_keys = input_data.get("keys")
@@ -131,6 +131,9 @@ def action_summary(action: str, input_data: Mapping[str, Any], items: Sequence[M
     if action == "open_app":
         label = _format_item_with_ver(items[0]) if items else digest._clean_name(str(input_data.get("key") or "app"))
         return f"Open {label} so its updater can run"
+    if action == "update_in_app":
+        label = _format_item_with_ver(items[0]) if items else digest._clean_name(str(input_data.get("key") or "app"))
+        return f"Update {label} and restart it"
     if action == "upgrade":
         if len(items) == 1:
             return f"Upgrade {_format_item_with_ver(items[0])}"

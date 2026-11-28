@@ -458,7 +458,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     app.state.triage_tokens, app.state.triager = triage_tokens, triager
     if not s.demo and not store.read_only:
         threading.Thread(target=triager.run, daemon=True, name="triage").start()
-    automator = aengine.Automator(store, s, actions)
+    automator = aengine.Automator(store, s, actions, in_app_reader=cu_store.in_app_reader)
     app.state.automator = automator
     if not s.demo and not store.read_only:
         threading.Thread(target=automator.run, daemon=True, name="automations").start()

@@ -1,0 +1,161 @@
+"""Tests for wiring `in_app_reader` and `update_in_app` into automation offers and `offer_in_app_updates` preset."""
+
+from __future__ import annotations
+
+import plistlib
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from conftest import signed_in
+
+from bosun import appguard, inapp, machine
+from bosun.automations import in_app as auto_in_app, offers, presets, store as astore
+from bosun.automations.schema import (
+    ALLOWLIST,
+    SYSTEM_ACTIONS,
+    AppActionScope,
+    AutomationDef,
+    InAppUpdateConditions,
+    InAppUpdateTrigger,
+    grant_digest,
+)
+from bosun.computer_use import store as cu_store
+from bosun.config import load_settings
+from bosun.models import Item, Source
+from bosun.registry import ActionContext, Forbidden, KeyIn
+from bosun.serialize import item_to_dict
+from bosun.server import create_app
+from bosun.store import Store
+
+TOKEN = "t" * 32
+BASE = "http://127.0.0.1:8787"
+H = {"x-bosun-token": TOKEN}
+
+
+def _make_app(path: Path, *, bundle_id: str, version: str = "4.40.0") -> Path:
+    contents = path / "Contents"
+    contents.mkdir(parents=True, exist_ok=True)
+    plist = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "CFBundleName": path.stem,
+    }
+    (contents / "Info.plist").write_bytes(plistlib.dumps(plist))
+    return path
+
+
+def test_update_in_app_in_automations_schema_ask_only_and_preset_migration(tmp_path):
+    assert "update_in_app" in ALLOWLIST
+    assert "update_in_app" in SYSTEM_ACTIONS
+
+    # mode='run' is strictly rejected for update_in_app
+    with pytest.raises(ValidationError):
+        AutomationDef(
+            name="Bad unattended in-app",
+            trigger=InAppUpdateTrigger(),
+            conditions=InAppUpdateConditions(),
+            action="update_in_app",
+            scope=AppActionScope(mode="trigger_app"),
+            mode="run",
+        )
+
+    # Fresh seed creates offer_in_app_updates targeting update_in_app (disabled, ungranted, ask-only)
+    st = Store(tmp_path / "bosun.db")
+    presets.seed(st)
+    row = astore.get_by_preset(st, "offer_in_app_updates")
+    assert row is not None and row["enabled"] == 0 and row["grant_digest"] == ""
+    assert astore.parse_def(row).action == "update_in_app"
+
+    # Untouched stub row (enabled=0, grant_digest='', action='open_app') migrates to update_in_app
+    st2 = Store(tmp_path / "legacy.db")
+    old_def = AutomationDef(
+        name="Offer in-app updates",
+        trigger=InAppUpdateTrigger(),
+        conditions=InAppUpdateConditions(),
+        action="open_app",
+        scope=AppActionScope(mode="trigger_app"),
+        mode="ask",
+    )
+    astore.save(st2, old_def, preset="offer_in_app_updates", enabled=False, grant_digest="", granted_by="", granted_at=None)
+    presets.seed(st2)
+    migrated = astore.get_by_preset(st2, "offer_in_app_updates")
+    assert migrated is not None and astore.parse_def(migrated).action == "update_in_app"
+
+    # Owner-enabled or granted open_app row is NOT overwritten by seed()
+    st3 = Store(tmp_path / "edited.db")
+    astore.save(st3, old_def, preset="offer_in_app_updates", enabled=True, grant_digest=grant_digest(old_def), granted_by="user")
+    presets.seed(st3)
+    kept = astore.get_by_preset(st3, "offer_in_app_updates")
+    assert kept is not None and astore.parse_def(kept).action == "open_app" and kept["enabled"] == 1
+
+
+def test_real_in_app_reader_offer_approve_spends_approval_and_runs_update_in_app(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    slack_bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap", version="4.40.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+
+    st = Store(tmp_path / "bosun.db")
+    now = time.time() - 30.0
+    slack = Item(Source.MAC_APP, "com.tinyspeck.slackmacgap", "Slack", "4.40.0", "4.41.0",
+                 location=str(slack_bundle), self_updates=True)
+    st.save_snapshot([item_to_dict(slack)], [])
+
+    app = create_app(load_settings(), st, TOKEN)
+    user = TestClient(app, base_url=BASE, cookies=signed_in())
+
+    # Server wired the real in_app_reader (not empty_reader)
+    assert app.state.automator.in_app_reader is cu_store.in_app_reader
+    assert app.state.automator.in_app_reader is not auto_in_app.empty_reader
+
+    # Enable offer_in_app_updates preset as owner
+    row = astore.get_by_preset(st, "offer_in_app_updates")
+    assert row is not None
+    assert user.post(f"/api/automations/{row['id']}/enabled", json={"enabled": True}, headers=H).status_code == 200
+
+    # Tick automator -> real in_app_reader discovers Slack and creates an offer
+    rep = app.state.automator.tick(now=now + 5.0)
+    assert rep.scanned == 1 and rep.offered == 1 and rep.ran == 0
+
+    state_offers = user.get("/api/state").json()["automation_offers"]
+    assert len(state_offers) == 1
+    offer = state_offers[0]
+    assert offer["action"] == "update_in_app"
+    assert "Update Slack" in offer["action_label"] and "restart it" in offer["action_label"]
+    fid = offer["id"]
+
+    # Automation actor WITHOUT a spent approval is refused by Actions.permit
+    with pytest.raises(Forbidden):
+        app.state.actions.run(
+            "update_in_app", KeyIn(key=slack.key),
+            ActionContext(actor=f"automation:{row['id']}", surface="automation", firing_id=fid, now=now + 10.0),
+        )
+
+    # Approve via decide_offer -> spends one Approval -> permit -> update_in_app starts (still needs helper dialog)
+    called: list[tuple[str, str]] = []
+    done = threading.Event()
+
+    def fake_run(store, data_dir, item, *, actor="user", trace_id=None, run_id=None, lock_held=False, **kw):
+        called.append((item["key"], actor))
+        if run_id is not None:
+            cu_store.finish_run(store, run_id, status="stopped", step="confirm_dialog", reason="dialog")
+        inapp.release_lock()
+        done.set()
+        return inapp.RunOutcome(False, "stopped", run_id or 1, trace_id or "t" * 32, "squirrel", "confirm_dialog", "4.40.0", "4.40.0", False, "dialog")
+
+    monkeypatch.setattr(inapp, "run_tier1", fake_run)
+    r_ok = user.post(f"/api/automations/firings/{fid}/decide", json={"approve": True}, headers=H)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "done" and r_ok.json()["approval_id"]
+    assert done.wait(timeout=3.0)
+    assert called == [(slack.key, f"automation:{row['id']}")]
+
+    # Check action_summary directly as well
+    summary = offers.action_summary("update_in_app", {"key": slack.key}, offers.offer_items(st, "update_in_app", {"key": slack.key}))
+    assert "Update Slack" in summary and "restart it" in summary

@@ -6,7 +6,7 @@ const { el, api } = MC;
 
 const UNSET_PROJECT = "__pick_project__";
 const INSTALL_ACTIONS = new Set(["upgrade", "start_fix", "pin_mcp"]);
-const SYSTEM_ACTIONS = new Set(["relaunch_app", "open_app"]);
+const SYSTEM_ACTIONS = new Set(["relaunch_app", "open_app", "update_in_app"]);
 const PROJECT_ACTIONS = new Set(["start_fix", "explain_item", "recheck_project"]);
 const TRIGGERS = [
   ["refresh", "After a full refresh"],
@@ -22,6 +22,7 @@ const ACTIONS = [
   ["start_fix", "Run Branch + test"],
   ["relaunch_app", "Offer to relaunch app (asks first)"],
   ["open_app", "Offer to open app updater (asks first)"],
+  ["update_in_app", "Offer to update and restart app (asks first)"],
 ];
 const VERDICT_CATEGORIES = [
   ["", "Any category"],

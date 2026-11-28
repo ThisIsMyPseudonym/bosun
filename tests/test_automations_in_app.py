@@ -35,7 +35,7 @@ def test_in_app_update_preset_ships_disabled_ungranted_and_ask_only(tmp_path):
     assert row["enabled"] == 0 and row["grant_digest"] == ""
     defn = astore.parse_def(row)
     assert defn.trigger.kind == "in_app_update"
-    assert defn.action == "open_app"
+    assert defn.action == "update_in_app"
     assert defn.mode == "ask"
     assert isinstance(defn.scope, AppActionScope) and defn.scope.mode == "trigger_app"
 

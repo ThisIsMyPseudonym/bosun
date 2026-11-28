@@ -61,7 +61,7 @@ class Automator:
 
     def __init__(
         self, store: Store, settings: Settings, actions: Actions,
-        *, tz: tzinfo | None = None, in_app_reader: in_app.InAppUpdateReader = in_app.empty_reader,
+        *, tz: tzinfo | None = None, in_app_reader: in_app.InAppUpdateReader = in_app.default_reader,
     ) -> None:
         self.store, self.settings, self.actions, self.tz = store, settings, actions, tz
         self.in_app_reader = in_app_reader
