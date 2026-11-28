@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import plistlib
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -182,12 +183,16 @@ def _parse_strings_file(path: Path) -> dict[str, str]:
             return {str(k): str(v) for k, v in loaded.items() if isinstance(k, str) and isinstance(v, str)}
         return {}
     text = ""
-    for enc in ("utf-16", "utf-8"):
-        try:
-            text = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                text = raw.decode("utf-16")
+            except UnicodeDecodeError:
+                return {}
+        else:
+            return {}
     if not text:
         return {}
     out: dict[str, str] = {}
@@ -210,27 +215,39 @@ def _candidate_strings_paths(bundle: Path) -> list[Path]:
     return paths
 
 
+def sparkle_localized_map(
+    bundle_path: Path | str | None,
+    step_keys: Mapping[str, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    """Read and parse a bundle's Sparkle `.strings` files once per run for all step key sets."""
+    out: dict[str, tuple[str, ...]] = {name: () for name in step_keys}
+    if not bundle_path or not any(step_keys.values()):
+        return out
+    bundle = Path(bundle_path)
+    if not bundle.is_dir():
+        return out
+    tables = [_parse_strings_file(path) for path in _candidate_strings_paths(bundle)]
+    for name, keys in step_keys.items():
+        if not keys:
+            continue
+        wanted_raw = set(keys)
+        wanted_norm = {normalize_label(k) for k in keys}
+        found: list[str] = []
+        seen: set[str] = set()
+        for table in tables:
+            for k, v in table.items():
+                if v.strip() and (k in wanted_raw or normalize_label(k) in wanted_norm) and v not in seen:
+                    seen.add(v)
+                    found.append(v)
+        out[name] = tuple(found)
+    return out
+
+
 def sparkle_localized_strings(bundle_path: Path | str | None, keys: tuple[str, ...]) -> tuple[str, ...]:
     """Read localized Sparkle UI strings matching `keys` from an app bundle's `.lproj` files."""
     if not bundle_path or not keys:
         return ()
-    bundle = Path(bundle_path)
-    if not bundle.is_dir():
-        return ()
-    wanted_raw = set(keys)
-    wanted_norm = {normalize_label(k) for k in keys}
-    found: list[str] = []
-    seen: set[str] = set()
-    for path in _candidate_strings_paths(bundle):
-        table = _parse_strings_file(path)
-        for k, v in table.items():
-            if not v.strip():
-                continue
-            if k in wanted_raw or normalize_label(k) in wanted_norm:
-                if v not in seen:
-                    seen.add(v)
-                    found.append(v)
-    return tuple(found)
+    return sparkle_localized_map(bundle_path, {"_": keys}).get("_", ())
 
 
 def _collect_not_offered_texts(node: AxNode, out: list[str]) -> None:

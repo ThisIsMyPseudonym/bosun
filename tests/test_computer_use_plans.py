@@ -188,3 +188,46 @@ def test_release_notes_with_latest_version_do_not_trigger_false_not_offered():
     })
     res_notes = match_step(notes_only, SPARKLE_PLAN.steps[1])
     assert res_notes.outcome == "missing"
+
+
+def test_strings_decoding_prefers_utf8_over_utf16_bom_and_caches_per_run(tmp_path, monkeypatch):
+    from bosun.computer_use import plans
+
+    bundle = tmp_path / "SparkleApp.app"
+    # Even-length UTF-8 file (previously decoded as garbage UTF-16 without error!)
+    es = bundle / "Contents" / "Resources" / "es.lproj"
+    es.mkdir(parents=True)
+    utf8_text = '"Install Update" = "Instalar actualizacion!";\n'
+    assert len(utf8_text.encode("utf-8")) % 2 == 0
+    (es / "Sparkle.strings").write_bytes(utf8_text.encode("utf-8"))
+
+    # UTF-16 with BOM file
+    ja = bundle / "Contents" / "Resources" / "ja.lproj"
+    ja.mkdir(parents=True)
+    (ja / "Sparkle.strings").write_bytes('"Install and Relaunch" = "インストールして再起動";\n'.encode("utf-16"))
+
+    # Garbage binary without UTF-16 BOM -> ignored cleanly
+    bad = bundle / "Contents" / "Resources" / "zz.lproj"
+    bad.mkdir(parents=True)
+    (bad / "Sparkle.strings").write_bytes(b"\x80\x81\x82\x83")
+
+    parse_calls = 0
+    orig_parse = plans._parse_strings_file
+
+    def counting_parse(p: Path) -> dict[str, str]:
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(p)
+
+    monkeypatch.setattr(plans, "_parse_strings_file", counting_parse)
+    mapped = plans.sparkle_localized_map(
+        bundle,
+        {
+            "install_update": ("Install Update",),
+            "install_and_relaunch": ("Install and Relaunch",),
+        },
+    )
+    assert "Instalar actualizacion!" in mapped["install_update"]
+    assert "インストールして再起動" in mapped["install_and_relaunch"]
+    # Each of the 3 .strings files parsed only ONCE across all steps (not 3 * 2 = 6)
+    assert parse_calls == 3

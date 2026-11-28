@@ -423,3 +423,49 @@ def test_runner_proceeds_when_release_notes_say_latest_version_and_never_skips_a
     )
     assert out_mut.status == "restored" and out_mut.restored is True
     assert cu_store.is_not_offered(st, "com.example.sparkleapp", "2.0.0", "2.1.0") is False
+
+
+def test_direct_menu_polling_activates_app_only_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap", version="4.40.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+    item = {
+        "key": "mac-app:com.tinyspeck.slackmacgap", "source": "mac-app", "package_id": "com.tinyspeck.slackmacgap",
+        "name": "Slack", "installed": "4.40.0", "available": "4.41.0", "location": str(bundle), "self_updates": True,
+    }
+
+    menu_calls: list[dict[str, Any]] = []
+
+    class _PollingMenuSession(_FakeSession):
+        def __init__(self) -> None:
+            super().__init__(trees=[{"ok": True, "bundle_id": "com.tinyspeck.slackmacgap", "menu_bar": [], "windows": []}])
+            self.poll_count = 0
+
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            p = dict(params or {})
+            self.calls.append((verb, p))
+            if verb == "menu":
+                menu_calls.append(p)
+                titles = p.get("titles") or []
+                if "Check for Updates…" in titles:
+                    return {"ok": True}
+                self.poll_count += 1
+                if self.poll_count >= 3 and "Restart to Update" in titles:
+                    _make_app(bundle, bundle_id="com.tinyspeck.slackmacgap", version="4.41.0")
+                    return {"ok": True}
+                return {"ok": False, "error": "menu_item_not_found"}
+            return super().call(verb, params=params, **kw)
+
+    out = inapp.run_tier1(
+        st, tmp_path, item,
+        open_session_fn=lambda *a, **kw: _PollingMenuSession(),
+        run_cmd=_fake_codesign({"default": TEAM_A}),
+        pause=lambda _s: None,
+        restart_wait_s=0.0,
+    )
+    assert out.ok is True
+    assert len(menu_calls) >= 4
+    assert menu_calls[0].get("activate") is True
+    assert all(c.get("activate") is False for c in menu_calls[1:]), menu_calls

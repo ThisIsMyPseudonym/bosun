@@ -16,7 +16,7 @@ from .collectors.mac import App, app_is_newer, read_app
 from .computer_use import guard, helper as cu_helper, policy as cu_policy, staging as cu_staging, store as cu_store
 from .computer_use.plans import (
     DEFAULT_NOT_OFFERED_PHRASES, SPARKLE_PLAN, SQUIRREL_PLAN, MatchResult, Plan, Step,
-    detect_not_offered, match_step, normalize_label, plan_for, sparkle_localized_strings,
+    detect_not_offered, match_step, normalize_label, plan_for, sparkle_localized_map, sparkle_localized_strings,
 )
 from .computer_use.tree import AxTree, prune_tree
 from .store import Store
@@ -142,12 +142,13 @@ def _later_step_ready(ax: AxTree, plan: Plan, idx: int, localized: dict[str, tup
     return False
 
 
-def _try_direct_menu(sess: Any, app_name: str, step: Step, extra: tuple[str, ...]) -> tuple[bool, bool, str]:
-    """Fallback when helper `tree` omits `menu_bar`: press planned menu titles directly via `menu` verb."""
-    for title in (*step.titles, *extra):
-        if not title.strip():
-            continue
-        reply = sess.call("menu", params={"titles": [app_name, title]})
+def _try_direct_menu(
+    sess: Any, app_name: str, step: Step, extra: tuple[str, ...], activated: list[bool],
+) -> tuple[bool, bool, str]:
+    """Fallback when helper `tree` omits `menu_bar`: activate once, then poll menu titles without re-activating."""
+    for title in (t for t in (*step.titles, *extra) if t.strip()):
+        do_activate, activated[0] = not activated[0], True
+        reply = sess.call("menu", params={"titles": [app_name, title], "activate": do_activate})
         if reply.get("ok") is True:
             return True, False, ""
         if reply.get("error") not in ("menu_item_not_found", "menu_not_found"):
@@ -167,7 +168,7 @@ def _execute_matched_action(sess: Any, step: Step, m: MatchResult, app_name: str
 
 def _eval_tree(
     sess: Any, plan: Plan, idx: int, ax: AxTree, *,
-    snap: guard.BeforeSnapshot, localized: dict[str, tuple[str, ...]], mutated: bool,
+    snap: guard.BeforeSnapshot, localized: dict[str, tuple[str, ...]], mutated: bool, activated: list[bool],
 ) -> _StepOutcome | None:
     """Evaluate one pruned tree for `plan.steps[idx]`. Returns `_StepOutcome` if decided, or None to keep polling."""
     step = plan.steps[idx]
@@ -186,7 +187,7 @@ def _eval_tree(
         err = _execute_matched_action(sess, step, m, snap.app_name)
         return _StepOutcome(False, "failed", step.name, mutated, f"Step {step.name} failed: {err}") if err else _StepOutcome(True, "ok", step.name, mutated or step.mutates, "")
     if m.outcome == "missing" and step.action == "menu" and not ax.menu_bar:
-        clicked, fatal, err = _try_direct_menu(sess, snap.app_name, step, extra)
+        clicked, fatal, err = _try_direct_menu(sess, snap.app_name, step, extra, activated)
         if clicked:
             return _StepOutcome(True, "ok", step.name, mutated or step.mutates, "")
         if fatal or (idx == 0 and not mutated):
@@ -199,7 +200,7 @@ def _eval_tree(
 def _run_one_step(
     sess: Any, plan: Plan, idx: int, *,
     snap: guard.BeforeSnapshot, localized: dict[str, tuple[str, ...]],
-    overall_deadline: float, mutated: bool, deps: _RunnerDeps,
+    overall_deadline: float, mutated: bool, activated: list[bool], deps: _RunnerDeps,
 ) -> _StepOutcome:
     step = plan.steps[idx]
     step_deadline = min(overall_deadline, deps.clock() + step.timeout_s)
@@ -210,7 +211,7 @@ def _run_one_step(
                 return _StepOutcome(True, "ok", step.name, mutated, "")
             err = str(raw.get("message") or raw.get("error") or "could not read app UI")
             return _StepOutcome(False, "failed", step.name, mutated, f"Step {step.name} failed: {err}")
-        decided = _eval_tree(sess, plan, idx, prune_tree(raw, app_version=snap.version), snap=snap, localized=localized, mutated=mutated)
+        decided = _eval_tree(sess, plan, idx, prune_tree(raw, app_version=snap.version), snap=snap, localized=localized, mutated=mutated, activated=activated)
         if decided is not None:
             return decided
         if deps.clock() >= step_deadline:
@@ -221,17 +222,15 @@ def _run_one_step(
 def _run_plan_steps(
     store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot, deps: _RunnerDeps,
 ) -> _StepOutcome:
-    localized = {
-        s.name: sparkle_localized_strings(snap.bundle_path, s.sparkle_keys)
-        for s in plan.steps if plan.family == "sparkle" and s.sparkle_keys
-    }
-    deadline, mutated, last_step = deps.clock() + plan.timeout_s, False, plan.steps[0].name
+    step_keys = {s.name: s.sparkle_keys for s in plan.steps if plan.family == "sparkle" and s.sparkle_keys}
+    localized = sparkle_localized_map(snap.bundle_path, step_keys) if step_keys else {}
+    deadline, mutated, last_step, activated = deps.clock() + plan.timeout_s, False, plan.steps[0].name, [False]
     for idx, step in enumerate(plan.steps):
         last_step = step.name
         cu_store.update_run(store, run_id, step=step.name)
         _update_active(step=step.name)
         with trace.span("inapp", step.name, plan=plan.family, bundle_id=snap.bundle_id) as sp:
-            out = _run_one_step(sess, plan, idx, snap=snap, localized=localized, overall_deadline=deadline, mutated=mutated, deps=deps)
+            out = _run_one_step(sess, plan, idx, snap=snap, localized=localized, overall_deadline=deadline, mutated=mutated, activated=activated, deps=deps)
             mutated = out.mutated
             sp.set(outcome=out.status, mutated=mutated)
             if not out.ok:
