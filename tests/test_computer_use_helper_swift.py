@@ -413,7 +413,17 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         })
     )
     bare_app = apps_dir / "BareTool.app"
-    bare_app.mkdir()
+    (bare_app / "Contents").mkdir(parents=True)
+    (bare_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "com.example.bare"})
+    )
+    no_plist_app = apps_dir / "NoPlist.app"
+    no_plist_app.mkdir()
+    no_id_app = apps_dir / "NoBundleId.app"
+    (no_id_app / "Contents").mkdir(parents=True)
+    (no_id_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleDisplayName": "Nameless"})
+    )
 
     sock_dir = Path("/tmp") / f"bosun-swift-confirm-{os.getpid()}"
     sock_dir.mkdir(mode=0o700, exist_ok=True)
@@ -611,23 +621,30 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         bare_dialog = json.loads(d4.read_text(encoding="utf-8"))
         assert "BareTool" in bare_dialog["message"] and "EvilFake" not in bare_dialog["message"]
 
-        # 5. Info.plist CFBundleIdentifier mismatch -> refused before any dialog
-        d5 = tmp_path / "dialog5.json"
-        rc, replies = _run_compiled_session(
-            out,
-            sock_dir / "idmismatch.sock",
-            key,
-            [
-                protocol.sign_request(
-                    key, verb="begin", bundle_id="com.spoofed.id", bundle_path=str(zoom_app),
-                    params={"reason": "in_app_update"},
-                ),
-            ],
-            env=make_env(tmp_path / "st5", "allow", d5),
-        )
-        assert rc == 0 and len(replies) == 1
-        assert replies[0]["ok"] is False and replies[0]["error"] == "target_refused"
-        assert not d5.exists()
+        # 5. Nonexistent bundle, missing Info.plist, missing CFBundleIdentifier, or mismatched CFBundleIdentifier -> refused before any dialog
+        invalid_bundle_cases = [
+            ("nonexistent", "com.example.missing", apps_dir / "DoesNotExist.app"),
+            ("noplist", "com.example.noplist", no_plist_app),
+            ("noid", "com.example.noid", no_id_app),
+            ("idmismatch", "com.spoofed.id", zoom_app),
+        ]
+        for tag, bid, bpath in invalid_bundle_cases:
+            d_inv = tmp_path / f"dialog_{tag}.json"
+            rc, replies = _run_compiled_session(
+                out,
+                sock_dir / f"{tag}.sock",
+                key,
+                [
+                    protocol.sign_request(
+                        key, verb="begin", bundle_id=bid, bundle_path=str(bpath),
+                        params={"reason": "in_app_update"},
+                    ),
+                ],
+                env=make_env(tmp_path / f"st_{tag}", "allow", d_inv),
+            )
+            assert rc == 0 and len(replies) == 1, tag
+            assert replies[0]["ok"] is False and replies[0]["error"] == "target_refused", f"{tag}: {replies[0]}"
+            assert not d_inv.exists(), tag
 
         # 6. Rate limit: immediate second launch is refused without showing a dialog, allowed after cooldown
         rl_state = tmp_path / "rl_state"
@@ -1083,21 +1100,32 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
     if not machine.IS_MAC or not launcher.swiftc():
         pytest.skip("swiftc on macOS not available")
 
+    import plistlib
+
     out = tmp_path / "BosunHelperSlow"
     _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG", "-DBOSUN_TEST_SLOW_PATH"))
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    bid = "com.bosun.test.deadline"
+    fake_app = apps_dir / "DeadlineTest.app"
+    (fake_app / "Contents").mkdir(parents=True)
+    (fake_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": bid, "CFBundleDisplayName": "DeadlineTest"})
+    )
+    bpath = str(fake_app)
 
     sock_dir = Path("/tmp") / f"bosun-swift-deadline-{os.getpid()}"
     sock_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(sock_dir, 0o700)
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "BOSUN_TEST_APPS_DIR": str(apps_dir),
         "BOSUN_TEST_DIALOG_ANSWER": "allow",
         "BOSUN_TEST_COOLDOWN_SECONDS": "0",
         "BOSUN_TEST_STATE_DIR": str(tmp_path / "deadline_state"),
     }
     key = protocol.new_launch_key()
-    bid = "com.bosun.nonexistent.test.bundle"
-    bpath = "/Applications/NonexistentBosunTestApp.app"
     try:
         # 1. Overall deadline kills a stalled dispatch inside a confirmed session
         sock1 = sock_dir / "deadline.sock"

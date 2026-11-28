@@ -75,7 +75,10 @@ func allowedApplicationsParents() -> Set<String> {
 }
 
 func readBundleInfoPlist(bundleURL: URL) -> [String: Any]? {
-    let plistURL = bundleURL.appendingPathComponent("Contents").appendingPathComponent("Info.plist")
+    let contentsURL = bundleURL.appendingPathComponent("Contents")
+    var dirStat = stat()
+    guard lstat(contentsURL.path, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else { return nil }
+    let plistURL = contentsURL.appendingPathComponent("Info.plist")
     var st = stat()
     guard lstat(plistURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
     guard let data = try? Data(contentsOf: plistURL),
@@ -185,20 +188,25 @@ func validateTarget(bundleId: String, bundlePath: String) -> String? {
         return "Target bundle must be directly under /Applications or ~/Applications"
     }
     var st = stat()
-    if lstat(std, &st) == 0 {
-        guard (st.st_mode & S_IFMT) == S_IFDIR else {
-            return "Target bundle must be a real directory, not a symlink"
-        }
-        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-        let resParent = resolved.deletingLastPathComponent().path
-        guard allowedParents.contains(resParent) else {
-            return "Resolved target bundle escapes Applications"
-        }
-        if let info = readBundleInfoPlist(bundleURL: resolved),
-           let diskId = info["CFBundleIdentifier"] as? String,
-           !diskId.isEmpty, diskId != cleanId {
-            return "Target bundle_id does not match Info.plist CFBundleIdentifier"
-        }
+    guard lstat(std, &st) == 0 else {
+        return "Target bundle does not exist on disk"
+    }
+    guard (st.st_mode & S_IFMT) == S_IFDIR else {
+        return "Target bundle must be a real directory, not a symlink"
+    }
+    let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+    let resParent = resolved.deletingLastPathComponent().path
+    guard allowedParents.contains(resParent) else {
+        return "Resolved target bundle escapes Applications"
+    }
+    guard let info = readBundleInfoPlist(bundleURL: resolved) else {
+        return "Target bundle is missing a readable Contents/Info.plist"
+    }
+    guard let diskId = info["CFBundleIdentifier"] as? String, !diskId.isEmpty else {
+        return "Target bundle Info.plist is missing CFBundleIdentifier"
+    }
+    guard diskId == cleanId else {
+        return "Target bundle_id does not match Info.plist CFBundleIdentifier"
     }
     return nil
 }
