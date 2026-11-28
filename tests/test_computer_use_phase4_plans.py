@@ -12,7 +12,7 @@ from typing import Any
 from bosun import appguard, goback, inapp, machine, proc
 from bosun.collectors.mac import read_app
 from bosun.computer_use import store as cu_store
-from bosun.computer_use.plans import CHROMIUM_PLAN, FIREFOX_PLAN, match_step, plan_for
+from bosun.computer_use.plans import CHROMIUM_PLAN, FIREFOX_PLAN, ZOOM_PLAN, match_step, plan_for
 from bosun.computer_use.tree import AxTree
 from bosun.store import Store
 
@@ -371,3 +371,107 @@ def test_firefox_plan_matching_happy_path_new_pid_rollback_password_and_up_to_da
     assert out_bad.status == "restored" and out_bad.restored is True and out_bad.version_after == "133.0.0"
     assert 3030 in killed_bad and 3030 not in live_bad
     assert read_app(ff_bundle) is not None and read_app(ff_bundle).version == "133.0.0"
+
+
+def test_zoom_plan_matching_happy_path_new_pid_password_prompt_rollback_and_up_to_date(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+
+    assert plan_for("us.zoom.xos") == ZOOM_PLAN
+    step_check, step_update = ZOOM_PLAN.steps
+    m_before = match_step(_load("zoom/6.2.6_before.json"), step_check)
+    assert m_before.outcome == "matched" and m_before.menu_titles == ("zoom.us", "Check for Updates…")
+    assert match_step(_load("zoom/6.2.6_offered.json"), step_update).outcome == "matched"
+    assert match_step(_load("zoom/6.2.6_password_prompt.json"), step_update).outcome == "password"
+    assert match_step(_load("zoom/6.2.6_up_to_date.json"), step_update).outcome == "not_offered"
+
+    z_bundle = _make_app(apps_dir / "zoom.us.app", bundle_id="us.zoom.xos", version="6.2.6", name="Zoom")
+    exe = f"{z_bundle}/Contents/MacOS/zoom.us"
+    item = {
+        "key": "mac-app:us.zoom.xos", "source": "mac-app", "package_id": "us.zoom.xos",
+        "name": "Zoom", "installed": "6.2.6", "available": "6.2.10",
+        "location": str(z_bundle), "self_updates": True,
+    }
+
+    # 1. Happy path + self-restart with new PID (1000 -> 2000)
+    live1: dict[int, str] = {1000: exe}
+    run1, kill1, _ = _make_env({"default": TEAM_A}, live1)
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill1)
+
+    def on_zoom_ok(verb: str, params: dict[str, Any]) -> None:
+        if verb == "press" and params.get("title") == "Update":
+            _make_app(z_bundle, bundle_id="us.zoom.xos", version="6.2.10", name="Zoom")
+            live1.pop(1000, None)
+            live1[2000] = exe
+
+    out_ok = inapp.run_tier1(
+        Store(tmp_path / "z1.db"), tmp_path / "zd1", item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            [_fx("zoom/6.2.6_before.json"), _fx("zoom/6.2.6_offered.json"), {"ok": True, "bundle_id": "us.zoom.xos", "windows": []}],
+            on_action=on_zoom_ok,
+        ),
+        run_cmd=run1, pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out_ok.ok is True and out_ok.status == "ok" and out_ok.plan == "zoom" and out_ok.version_after == "6.2.10"
+
+    # 2. Password prompt right after pressing Update -> stops immediately, never types
+    _make_app(z_bundle, bundle_id="us.zoom.xos", version="6.2.6", name="Zoom")
+    sess_pw: list[_FakeSession] = []
+
+    def open_pw(*a, **kw):
+        s = _FakeSession([_fx("zoom/6.2.6_before.json"), _fx("zoom/6.2.6_offered.json"), _fx("zoom/6.2.6_password_prompt.json")])
+        sess_pw.append(s)
+        return s
+
+    out_pw = inapp.run_tier1(
+        Store(tmp_path / "z_pw.db"), tmp_path / "zd_pw", item,
+        open_session_fn=open_pw, run_cmd=run1, pause=lambda _s: None,
+    )
+    assert out_pw.status == "stopped" and "password" in out_pw.reason.lower()
+    assert all(v != "key" for v, _ in sess_pw[0].calls)
+
+    # 3. Up to date -> not_offered + verdict
+    st_utd = Store(tmp_path / "z_utd.db")
+    out_utd = inapp.run_tier1(
+        st_utd, tmp_path / "zd_utd", item,
+        open_session_fn=lambda *a, **kw: _FakeSession([_fx("zoom/6.2.6_before.json"), _fx("zoom/6.2.6_up_to_date.json")]),
+        run_cmd=run1, pause=lambda _s: None,
+    )
+    assert out_utd.status == "not_offered"
+    assert cu_store.is_not_offered(st_utd, "us.zoom.xos", "6.2.6", "6.2.10") is True
+
+    # 4. Unexpected tree -> fails cleanly
+    out_unexp = inapp.run_tier1(
+        Store(tmp_path / "z_unexp.db"), tmp_path / "zd_unexp", item,
+        open_session_fn=lambda *a, **kw: _FakeSession([
+            {"ok": True, "bundle_id": "us.zoom.xos", "menu_bar": [{"id": "e1", "role": "AXMenuBarItem", "title": "zoom.us", "children": []}], "windows": []},
+        ]),
+        run_cmd=run1, pause=lambda _s: None,
+    )
+    assert out_unexp.status == "failed" and out_unexp.step == "open_check"
+
+    # 5. Different signer -> quits new PID and rolls back
+    teams_bad = {str(z_bundle): TEAM_A, "default": TEAM_A}
+    live_bad: dict[int, str] = {1020: exe}
+    run_bad, kill_bad, killed_bad = _make_env(teams_bad, live_bad)
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_bad)
+
+    def on_zoom_bad(verb: str, params: dict[str, Any]) -> None:
+        if verb == "press" and params.get("title") == "Update":
+            _make_app(z_bundle, bundle_id="us.zoom.xos", version="6.2.10", name="Zoom")
+            teams_bad[str(z_bundle)] = TEAM_B
+            live_bad.pop(1020, None)
+            live_bad[3040] = exe
+
+    out_bad = inapp.run_tier1(
+        Store(tmp_path / "z_bad.db"), tmp_path / "zd_bad", item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            [_fx("zoom/6.2.6_before.json"), _fx("zoom/6.2.6_offered.json"), {"ok": True, "bundle_id": "us.zoom.xos", "windows": []}],
+            on_action=on_zoom_bad,
+        ),
+        run_cmd=run_bad, pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out_bad.status == "restored" and out_bad.restored is True and out_bad.version_after == "6.2.6"
+    assert 3040 in killed_bad and 3040 not in live_bad
+    assert read_app(z_bundle) is not None and read_app(z_bundle).version == "6.2.6"

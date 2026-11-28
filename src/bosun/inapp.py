@@ -27,6 +27,7 @@ from .computer_use.plans import (
     FIREFOX_PLAN,
     SPARKLE_PLAN,
     SQUIRREL_PLAN,
+    ZOOM_PLAN,
     MatchResult,
     Plan,
     Step,
@@ -363,7 +364,7 @@ def run_tier1(
 
 
 __all__ = [
-    "CHROMIUM_PLAN", "DEFAULT_NOT_OFFERED_PHRASES", "FIREFOX_PLAN", "SPARKLE_PLAN", "SQUIRREL_PLAN", "MatchResult",
-    "Plan", "RunOutcome", "Step", "active_state", "detect_not_offered", "is_busy", "match_step", "normalize_label",
-    "plan_for", "release_lock", "run_tier1", "sparkle_localized_strings", "try_acquire",
+    "CHROMIUM_PLAN", "DEFAULT_NOT_OFFERED_PHRASES", "FIREFOX_PLAN", "SPARKLE_PLAN", "SQUIRREL_PLAN", "ZOOM_PLAN",
+    "MatchResult", "Plan", "RunOutcome", "Step", "active_state", "detect_not_offered", "is_busy", "match_step",
+    "normalize_label", "plan_for", "release_lock", "run_tier1", "sparkle_localized_strings", "try_acquire",
 ]

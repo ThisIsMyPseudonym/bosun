@@ -163,6 +163,32 @@ FIREFOX_PLAN = Plan(
     ),
 )
 
+ZOOM_PLAN = Plan(
+    family="zoom",
+    timeout_s=600.0,
+    steps=(
+        Step(
+            name="open_check",
+            action="menu",
+            role="AXMenuItem",
+            titles=("Check for Updates…", "Check for Updates...", "Check for Updates"),
+            section="menu_bar",
+            timeout_s=30.0,
+            menu_roots=("zoom.us", "Zoom Workplace", "Zoom"),
+        ),
+        Step(
+            name="click_update",
+            action="press",
+            role="AXButton",
+            titles=("Update", "Install", "Update and Restart"),
+            identifiers=("zoom-update",),
+            section="windows",
+            timeout_s=570.0,
+            mutates=True,
+        ),
+    ),
+)
+
 
 def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Plan | None:
     """Return the Tier 1 scripted update plan for `bundle_id`, or None when unsupported or excluded."""
@@ -177,6 +203,8 @@ def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Pla
         return FIREFOX_PLAN
     if policy.is_browser(bid, kind):
         return None
+    if policy.is_zoom(bid):
+        return ZOOM_PLAN
     if policy.is_squirrel(bid):
         return SQUIRREL_PLAN
     if is_sparkle:
