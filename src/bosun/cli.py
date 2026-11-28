@@ -1044,6 +1044,8 @@ def cmd_dev(args, s) -> int:
                 out_root=out_root,
                 state=args.state or "",
                 run=proc.run,
+                yes=bool(args.yes),
+                replace=bool(args.replace),
             )
         except (helper.HelperError, record.RecordError, ValueError) as exc:
             print(f"bosun dev record-ax: {_printable(exc)}", file=sys.stderr)
@@ -1127,6 +1129,8 @@ def main(argv: list[str] | None = None) -> int:
     rax.add_argument("bundle_id", help="target app bundle identifier (e.g. com.tinyspeck.slackmacgap)")
     rax.add_argument("--out", help="destination fixture root directory (default: tests/fixtures/ax)")
     rax.add_argument("--state", default="", help="optional state label suffix (e.g. before, offered, ready)")
+    rax.add_argument("--yes", action="store_true", help="skip interactive confirmation (required when stdin is not a TTY)")
+    rax.add_argument("--replace", action="store_true", help="allow overwriting an existing fixture file")
     args = p.parse_args(argv)
     if args.cmd == "serve":  # before the settings, the log and the database: any of them may be what broke
         args.on_probation = startguard.guard_serve()

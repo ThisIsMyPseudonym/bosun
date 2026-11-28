@@ -17,9 +17,26 @@ IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".
 REQUIRED_FAMILIES: frozenset[str] = frozenset({"sparkle", "squirrel", "chromium", "firefox", "zoom", "docker", "spotify"})
 
 _HOME_PATH_RE = re.compile(
-    r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)"
+    r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+|(?<![A-Za-z0-9._-])~/[^\s\"']+)"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)\s*|\d{3}[- ])\d{3,4}(?:[- ]\d{4})?(?!\d)"
+)
+_CODE_DIGITS_RE = re.compile(
+    r"(?<![\d.])\d{5,}(?![\d.])|\b(?:code|otp|pin|passcode|verification)\b[^.\n]{0,20}\b\d{4,8}\b",
+    re.I,
+)
+_MAIL_MSG_RE = re.compile(
+    r"\b(?:inbox|mail|email|gmail|outlook|messages?|messaging|chat|dm|thread|subject|drafts?|reply|salary|offer)\b|"
+    r"(?<![A-Za-z])(?:re|fwd|fw):",
+    re.I,
+)
+_PERSON_NAME_RE = re.compile(r"\b[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}\b")
+_MAILBOX_HANDLE_RE = re.compile(
+    r"\b(?:inbox|mail|chat|dm|messages?)\b[^\n]{0,20}[-—–:]\s*[A-Za-z][A-Za-z0-9._-]{1,20}\b",
+    re.I,
+)
 _FORBIDDEN_CATS: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 
 
@@ -53,6 +70,12 @@ def _check_strings(rel_path: str, data: Any) -> list[str]:
             errs.append(f"{rel_path}:{field_path}: contains user home path")
         if _EMAIL_RE.search(text):
             errs.append(f"{rel_path}:{field_path}: contains email pattern")
+        if _PHONE_RE.search(text):
+            errs.append(f"{rel_path}:{field_path}: contains phone-number-like digits")
+        if _CODE_DIGITS_RE.search(text):
+            errs.append(f"{rel_path}:{field_path}: contains code-like digit run")
+        if (_MAIL_MSG_RE.search(text) and _PERSON_NAME_RE.search(text)) or _MAILBOX_HANDLE_RE.search(text):
+            errs.append(f"{rel_path}:{field_path}: contains personal name next to mail or messaging words")
         if "iVBORw0KGgo" in text:
             errs.append(f"{rel_path}:{field_path}: contains base64 PNG screenshot data")
         for uname in user_names:
@@ -205,6 +228,29 @@ def test_ax_fixture_hygiene_rejects_short_usernames_down_to_two_chars(tmp_path: 
     )
     (d_ok / "glib.json").write_text(tree_glib.to_json(indent=2) + "\n", encoding="utf-8")
     assert ax_fixture_hygiene_errors(d_ok) == []
+
+
+def test_ax_fixture_hygiene_rejects_phones_codes_tilde_paths_and_mail_names(tmp_path: Path):
+    samples = [
+        ("mail_name", "Re: salary offer for Jane Smith - Mail", "personal name"),
+        ("otp_code", "Hi, your code is 482913.", "code"),
+        ("phone_num", "Call me at 555-0100", "phone"),
+        ("inbox_user", "Inbox (3) - bob", "personal name"),
+        ("tilde_path", "~/Documents/taxes-2025.pdf", "home path"),
+    ]
+    for tag, text, expect_word in samples:
+        d = tmp_path / tag
+        d.mkdir()
+        t = prune_tree(
+            {
+                "bundle_id": "com.example.app",
+                "windows": [{"role": "AXWindow", "title": "App", "children": [{"role": "AXStaticText", "value": text}]}],
+            },
+            app_version="1.0.0",
+        )
+        (d / "sample.json").write_text(t.to_json(indent=2) + "\n", encoding="utf-8")
+        errs = "\n".join(ax_fixture_hygiene_errors(d)).lower()
+        assert expect_word in errs, f"{tag}: expected {expect_word!r} in {errs!r}"
 
 
 def test_all_ax_fixtures_pass_hygiene_and_cover_every_updater_family_and_state():

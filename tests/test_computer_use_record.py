@@ -92,12 +92,16 @@ def test_dev_record_ax_uses_record_tree_session_prints_target_and_writes_redacte
 
     monkeypatch.setattr(proc, "run", fake_run)
     out_root = tmp_path / "ax"
-    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root), "--state", "before"])
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root), "--state", "before", "--yes"])
     assert rc == 0
 
     captured = capsys.readouterr()
     assert "Slack" in captured.out and "com.tinyspeck.slackmacgap" in captured.out
     assert "Allow" in captured.out
+    # Prints the pruned, scrubbed tree in full before writing
+    assert '"bundle_id": "com.tinyspeck.slackmacgap"' in captured.out
+    assert "[window title]" in captured.out
+    assert "Check for Updates…" in captured.out
 
     # Must go through begin(reason=record_tree) -> tree -> end session protocol
     assert [r["verb"] for r in seen_reqs] == ["begin", "tree", "end"]
@@ -159,7 +163,7 @@ def test_dev_record_ax_propagates_user_decline_without_writing_file(tmp_path, mo
 
     monkeypatch.setattr(proc, "run", fake_run)
     out_root = tmp_path / "ax"
-    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root)])
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root), "--yes"])
     assert rc == 1
     assert "cancelled" in capsys.readouterr().err.lower()
     assert not out_root.exists()
@@ -275,4 +279,220 @@ def test_find_installed_app_and_tree_error_handling(tmp_path, monkeypatch):
         return proc.Result(tuple(argv), 0, "", "")
 
     with pytest.raises(record.RecordError, match="app_not_running"):
-        record.record_ax(tmp_path, "com.tinyspeck.slackmacgap", out_root=tmp_path / "out", run=fake_run)
+        record.record_ax(tmp_path, "com.tinyspeck.slackmacgap", out_root=tmp_path / "out", run=fake_run, yes=True)
+
+
+def test_dev_record_ax_requires_tty_or_yes_confirms_interactively_and_refuses_overwrite_without_replace(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+
+    from bosun.computer_use import record
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    _helper_app, target = _make_helper_and_app(tmp_path, monkeypatch)
+    fake_app = App(str(target), "Slack", "4.40.0", "com.tinyspeck.slackmacgap", False)
+    monkeypatch.setattr("bosun.computer_use.record.find_installed_app", lambda bid: fake_app)
+
+    def fake_run(argv, timeout=300, **kw):
+        def handle(r: dict) -> dict:
+            if r["verb"] == "begin":
+                return {"ok": True, "confirmed": True, "app_name": "Slack", "pids": [42]}
+            if r["verb"] == "tree":
+                return {
+                    "ok": True,
+                    "bundle_id": "com.tinyspeck.slackmacgap",
+                    "windows": [
+                        {
+                            "role": "AXWindow",
+                            "title": "Re: salary offer for Jane Smith - Mail",
+                            "children": [
+                                {"role": "AXButton", "title": "Install Update", "actions": ["AXPress"]},
+                            ],
+                        }
+                    ],
+                    "sheets": [],
+                }
+            return {"ok": True, "ended": True}
+
+        _fake_session_helper(argv[argv.index("--sock") + 1], handle)
+        return proc.Result(tuple(argv), 0, "", "")
+
+    monkeypatch.setattr(proc, "run", fake_run)
+    out_root = tmp_path / "ax"
+
+    # 1. Non-TTY stdin without --yes -> refuses and writes nothing
+    class _NonTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr("sys.stdin", _NonTTY(""))
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root)])
+    assert rc == 1
+    assert "tty" in capsys.readouterr().err.lower()
+    assert not out_root.exists()
+
+    # 2. Interactive TTY answering 'n' -> prints full scrubbed tree, refuses, writes nothing
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", _FakeTTY("n\n"))
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root)])
+    assert rc == 1
+    cap = capsys.readouterr()
+    assert "[window title]" in cap.out and "Install Update" in cap.out
+    assert "Jane Smith" not in cap.out
+    assert "aborted" in cap.err.lower()
+    assert not out_root.exists()
+
+    # 3. Interactive TTY answering 'y' -> prints full scrubbed tree and writes fixture
+    monkeypatch.setattr("sys.stdin", _FakeTTY("y\n"))
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root)])
+    assert rc == 0
+    cap = capsys.readouterr()
+    assert "[window title]" in cap.out and "Install Update" in cap.out
+    dest = out_root / "com.tinyspeck.slackmacgap" / "4.40.0.json"
+    assert dest.is_file()
+    original_content = dest.read_text(encoding="utf-8")
+
+    # 4. Refuses to overwrite existing fixture without --replace
+    dest.write_text('{"sentinel": true}\n', encoding="utf-8")
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root), "--yes"])
+    assert rc == 1
+    assert "replace" in capsys.readouterr().err.lower()
+    assert dest.read_text(encoding="utf-8") == '{"sentinel": true}\n'
+
+    # 5. Overwrites existing fixture when --replace is passed
+    rc = main(["dev", "record-ax", "com.tinyspeck.slackmacgap", "--out", str(out_root), "--yes", "--replace"])
+    assert rc == 0
+    capsys.readouterr()
+    assert dest.read_text(encoding="utf-8") == original_content
+    assert isinstance(record.UPDATER_TEXT_ALLOWLIST, frozenset)
+
+
+def test_fixture_scrub_strips_user_content_keeps_updater_controls_and_leaves_live_pruner_intact(
+    tmp_path, monkeypatch
+):
+    import importlib.util
+
+    from bosun.computer_use import record, tree
+
+    fix_spec = importlib.util.spec_from_file_location(
+        "bosun_ax_fixtures_mod", Path(__file__).parent / "test_computer_use_fixtures.py"
+    )
+    assert fix_spec is not None and fix_spec.loader is not None
+    fix_mod = importlib.util.module_from_spec(fix_spec)
+    fix_spec.loader.exec_module(fix_mod)
+    ax_fixture_hygiene_errors = fix_mod.ax_fixture_hygiene_errors
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    _helper_app, target = _make_helper_and_app(tmp_path, monkeypatch)
+    fake_app = App(str(target), "Slack", "4.40.0", "com.tinyspeck.slackmacgap", False)
+    monkeypatch.setattr("bosun.computer_use.record.find_installed_app", lambda bid: fake_app)
+
+    raw_reply = {
+        "ok": True,
+        "bundle_id": "com.tinyspeck.slackmacgap",
+        "menu_bar": [
+            {
+                "role": "AXMenuBarItem",
+                "title": "Mail",
+                "children": [
+                    {"role": "AXMenuItem", "title": "Check for Updates…", "actions": ["AXPress"]},
+                    {"role": "AXMenuItem", "title": "Inbox (3) - bob", "actions": ["AXPress"]},
+                ],
+            }
+        ],
+        "windows": [
+            {
+                "role": "AXWindow",
+                "title": "Re: salary offer for Jane Smith - Mail",
+                "identifier": "mail-jane-smith-482913",
+                "children": [
+                    {"role": "AXStaticText", "value": "Hi, your code is 482913. Call me at 555-0100"},
+                    {"role": "AXStaticText", "value": "~/Documents/taxes-2025.pdf"},
+                    {"role": "AXStaticText", "value": "Jane Smith is available"},
+                    {"role": "AXStaticText", "value": "2.1.0"},
+                    {"role": "AXStaticText", "value": "Version 2.1.0 is available"},
+                    {"role": "AXButton", "title": "Install Update", "identifier": "install-update", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Install and Relaunch", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Remind Me Later", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Skip This Version", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Restart", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Update Now", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Later", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "Cancel", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "OK", "actions": ["AXPress"]},
+                    {"role": "AXButton", "title": "~/Documents/taxes-2025.pdf", "actions": ["AXPress"]},
+                    {"role": "AXCheckBox", "title": "Automatically install updates", "actions": ["AXPress"]},
+                    {"role": "AXCheckBox", "title": "Forward Jane Smith mail", "actions": ["AXPress"]},
+                ],
+            }
+        ],
+        "sheets": [],
+    }
+
+    # Live pruner MUST keep window titles and short text (fixture scrub is recorder-only)
+    live_json = tree.prune_tree(raw_reply, app_version="4.40.0").to_json()
+    assert "Re: salary offer for Jane Smith - Mail" in live_json
+    assert "Hi, your code is 482913. Call me at 555-0100" in live_json
+
+    def fake_run(argv, timeout=300, **kw):
+        def handle(r: dict) -> dict:
+            if r["verb"] == "begin":
+                return {"ok": True, "confirmed": True, "app_name": "Slack", "pids": [42]}
+            if r["verb"] == "tree":
+                return raw_reply
+            return {"ok": True, "ended": True}
+
+        _fake_session_helper(argv[argv.index("--sock") + 1], handle)
+        return proc.Result(tuple(argv), 0, "", "")
+
+    out_root = tmp_path / "ax"
+    dest = record.record_ax(
+        tmp_path,
+        "com.tinyspeck.slackmacgap",
+        out_root=out_root,
+        run=fake_run,
+        yes=True,
+    )
+    written = dest.read_text(encoding="utf-8")
+
+    # None of the reviewer's user-content examples may survive into the written fixture
+    for forbidden in (
+        "Re: salary offer for Jane Smith - Mail",
+        "salary offer",
+        "Jane Smith",
+        "482913",
+        "555-0100",
+        "Inbox (3) - bob",
+        "bob",
+        "~/Documents/taxes-2025.pdf",
+        "taxes-2025.pdf",
+        "mail-jane-smith",
+    ):
+        assert forbidden not in written, f"leaked {forbidden!r} into fixture"
+
+    # Allowlisted updater vocabulary, version strings, and role placeholders are kept
+    for kept in (
+        "[window title]",
+        "[text]",
+        "Check for Updates…",
+        "Install Update",
+        "Install and Relaunch",
+        "Remind Me Later",
+        "Skip This Version",
+        "Restart",
+        "Update Now",
+        "Later",
+        "Cancel",
+        "OK",
+        "2.1.0",
+        "Version 2.1.0 is available",
+        "Automatically install updates",
+    ):
+        assert kept in written, f"expected {kept!r} in fixture"
+
+    # The written fixture must pass the full hygiene suite cleanly
+    assert ax_fixture_hygiene_errors(out_root) == []
