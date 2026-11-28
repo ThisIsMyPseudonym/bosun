@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+# Keep identical to BosunHelper's `allowedVerbs`; `screenshot` is deferred to phase 6.
 ALLOWED_VERBS: frozenset[str] = frozenset({
     "trusted",
     "state",
@@ -27,7 +28,6 @@ ALLOWED_VERBS: frozenset[str] = frozenset({
     "key",
     "menu",
     "quit",
-    "screenshot",
 })
 
 HELPER_KEY_ENV = "BOSUN_HELPER_KEY"

@@ -73,6 +73,15 @@ def test_browser_denylist_and_helper_request_mac_verification():
     assert verify_request("short", req.to_dict(), now=1005.0) is False
     assert verify_request(key, {**req.to_dict(), "ts": True}, now=1005.0) is False
     assert verify_request(key, {**req.to_dict(), "params": ["bad"]}, now=1005.0) is False
+    assert "screenshot" not in ALLOWED_VERBS
+    with pytest.raises(ValueError):
+        sign_request(
+            key,
+            verb="screenshot",
+            bundle_id="com.tinyspeck.slackmacgap",
+            bundle_path="/Applications/Slack.app",
+            now=1000.0,
+        )
     with pytest.raises(ValueError):
         sign_request(
             key,

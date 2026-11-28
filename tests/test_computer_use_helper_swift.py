@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -42,6 +43,15 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
         assert required in src, f"missing {required} in BosunHelper.swift"
     assert "forceTerminate" not in src
     assert "--stdout" not in src
+
+
+def test_swift_and_python_allowed_verbs_are_identical():
+    src = SWIFT.read_text(encoding="utf-8")
+    m = re.search(r"allowedVerbs\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src)
+    assert m is not None, "allowedVerbs not found in Swift source"
+    swift_verbs = set(re.findall(r'"([^"]+)"', m.group(1)))
+    assert swift_verbs == set(protocol.ALLOWED_VERBS)
+    assert "screenshot" not in swift_verbs
 
 
 def _run_compiled_exchange(
