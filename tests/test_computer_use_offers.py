@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import plistlib
-import threading
 import time
 from pathlib import Path
 
@@ -180,24 +179,81 @@ def test_real_in_app_reader_offer_approve_spends_approval_and_runs_update_in_app
             ActionContext(actor=f"automation:{row['id']}", surface="automation", firing_id=fid, now=now + 10.0),
         )
 
-    # Approve via decide_offer -> spends one Approval -> permit -> update_in_app starts (still needs helper dialog)
-    called: list[tuple[str, str]] = []
-    done = threading.Event()
+    # Approve via decide_offer -> spends one Approval -> permit -> REAL update_in_app + REAL inapp.run_tier1 with fake helper
+    import json
+    import os
+    import shutil
+    from bosun import goback, proc, server as srv_mod
+    from bosun.collectors.mac import read_app
+    from bosun.computer_use import helper as cu_helper
 
-    def fake_run(store, data_dir, item, *, actor="user", trace_id=None, run_id=None, lock_held=False, **kw):
-        called.append((item["key"], actor))
-        if run_id is not None:
-            cu_store.finish_run(store, run_id, status="stopped", step="confirm_dialog", reason="dialog")
-        inapp.release_lock()
-        done.set()
-        return inapp.RunOutcome(False, "stopped", run_id or 1, trace_id or "t" * 32, "squirrel", "confirm_dialog", "4.40.0", "4.40.0", False, "dialog")
+    ax_dir = Path(__file__).parent / "fixtures" / "ax"
+    uid = os.getuid() if hasattr(os, "getuid") else 501
+    seen_reasons: list[str] = []
 
-    monkeypatch.setattr(inapp, "run_tier1", fake_run)
+    def fake_proc(argv, timeout=60, **kw):
+        cmd = argv[0]
+        if cmd == goback.PS:
+            line = f"{1234} {uid} {slack_bundle}/Contents/MacOS/Slack" if "pid=" in argv[-1] else f"{slack_bundle}/Contents/MacOS/Slack"
+            return proc.Result(tuple(argv), 0, line + "\n", "")
+        if cmd == appguard.CP:
+            shutil.copytree(argv[-2], argv[-1])
+            return proc.Result(tuple(argv), 0, "", "")
+        if cmd == appguard.CODESIGN and "-dv" in argv:
+            return proc.Result(tuple(argv), 0, "", "TeamIdentifier=ABCDE12345\nAuthority=Dev (ABCDE12345)\n")
+        if cmd == appguard.CODESIGN and "--verify" in argv:
+            return proc.Result(tuple(argv), 0, "", "")
+        if cmd == appguard.SPCTL:
+            return proc.Result(tuple(argv), 0, "", "")
+        return proc.Result(tuple(argv), 0, "", "")
+
+    class _FakeOfferSession:
+        def __init__(self, reason: str) -> None:
+            self.reason = reason
+            self._trees = [
+                {"ok": True, **json.loads((ax_dir / "squirrel/4.40.0_before.json").read_text(encoding="utf-8"))},
+                {"ok": True, **json.loads((ax_dir / "squirrel/4.40.0_ready.json").read_text(encoding="utf-8"))},
+            ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def call(self, verb: str, *, params=None, **kw):
+            if verb == "tree":
+                return self._trees.pop(0) if len(self._trees) > 1 else self._trees[0]
+            if verb == "menu":
+                if "Restart to Update" in ((params or {}).get("titles") or []):
+                    _make_app(slack_bundle, bundle_id="com.tinyspeck.slackmacgap", version="4.41.0")
+                return {"ok": True}
+            return {"ok": True}
+
+    def fake_open_session(data_dir, *, bundle_id, bundle_path, reason="in_app_update", **kw):
+        seen_reasons.append(reason)
+        return _FakeOfferSession(reason)
+
+    monkeypatch.setattr(cu_helper, "open_session", fake_open_session)
+    monkeypatch.setattr(proc, "run", fake_proc)
+    monkeypatch.setattr(inapp, "BUNDLE_STABLE_S", 0.0)
+    monkeypatch.setattr(srv_mod, "recheck", lambda *_a, **_kw: None)
+
     r_ok = user.post(f"/api/automations/firings/{fid}/decide", json={"approve": True}, headers=H)
     assert r_ok.status_code == 200
-    assert r_ok.json()["status"] == "done" and r_ok.json()["approval_id"]
-    assert done.wait(timeout=3.0)
-    assert called == [(slack.key, f"automation:{row['id']}")]
+    body = r_ok.json()
+    assert body["status"] == "done" and body["approval_id"]
+    run_id = body["result"]["run_id"]
+    for _ in range(100):
+        run_row = cu_store.get_run(st, run_id)
+        if run_row and run_row["status"] != "running":
+            break
+        time.sleep(0.02)
+    run_row = cu_store.get_run(st, run_id)
+    assert run_row is not None and run_row["status"] == "ok" and run_row["version_after"] == "4.41.0"
+    assert run_row["actor"] == f"automation:{row['id']}"
+    assert seen_reasons == ["offer_in_app_update"]
+    assert read_app(slack_bundle).version == "4.41.0"
 
     # Check action_summary directly as well
     summary = offers.action_summary("update_in_app", {"key": slack.key}, offers.offer_items(st, "update_in_app", {"key": slack.key}))

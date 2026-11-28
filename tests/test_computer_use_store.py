@@ -298,3 +298,32 @@ def test_crash_recovery_runs_after_check_on_changed_bundle_and_respects_running_
     row4 = cu_store.get_run(st4, rid4)
     assert row4 is not None and row4["status"] == "interrupted"
     assert not snap4.kept_copy.exists()
+
+    # 5. Interrupted run with permanent appguard.kept copy + bundle ID change + missing bundle + no kept copy
+    bundle5 = make_app(apps_dir / "PermApp.app", "2.0.0", "com.example.perm")
+    st5 = Store(tmp_path / "r5.db")
+    kept5 = tmp_path / "k5"
+    run5 = make_run({"default": TEAM_A})
+    appguard.keep(bundle5, kept5, "com.example.perm", "2.0.0", run5)
+    rid5 = cu_store.create_run(
+        st5, trace_id="5" * 32, item_key="mac-app:com.example.perm", bundle_id="com.example.perm",
+        app_name="PermApp", version_before="2.0.0", version_wanted="2.1.0", now=100.0,
+    )
+    make_app(bundle5, "2.1.0", "com.evil.perm")
+    rid6 = cu_store.create_run(
+        st5, trace_id="6" * 32, item_key="mac-app:com.example.nokept", bundle_id="com.example.nokept",
+        app_name="NoKept", version_before="1.0.0", version_wanted="2.0.0", now=100.0,
+    )
+    bundle7 = make_app(apps_dir / "GoneApp.app", "2.0.0", "com.example.gone")
+    guard.before(bundle7, kept_root=kept5, run=run5)
+    shutil.rmtree(bundle7)
+    rid7 = cu_store.create_run(
+        st5, trace_id="7" * 32, item_key="mac-app:com.example.gone", bundle_id="com.example.gone",
+        app_name="GoneApp", version_before="2.0.0", version_wanted="2.1.0", now=100.0,
+    )
+    assert cu_store.recover_running(
+        st5, now=200.0, kept_root=kept5, run_cmd=run5, is_running_fn=lambda _p: False, pause=lambda _s: None,
+    ) == 3
+    assert cu_store.get_run(st5, rid5)["status"] == "restored" and read_app(bundle5).bundle_id == "com.example.perm"
+    assert cu_store.get_run(st5, rid6)["status"] == "interrupted"
+    assert cu_store.get_run(st5, rid7)["status"] == "restored" and read_app(bundle7).version == "2.0.0"

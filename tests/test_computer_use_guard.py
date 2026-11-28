@@ -377,3 +377,12 @@ def test_noop_and_cancelled_runs_preserve_existing_go_back_copy_and_success_prom
     listed = goback.listing(kept_root)
     assert len(listed) == 1 and listed[0]["kept"] == "2.0.0" and listed[0]["now"] == "2.1.0"
 
+
+def test_bundle_pids_and_quit_bundle_fail_closed_when_ps_fails(tmp_path):
+    bundle = tmp_path / "Applications" / "SparkleApp.app"
+    ps_fail = lambda argv, **kw: proc.Result(tuple(argv), 1, "", "ps error")
+    assert guard.bundle_pids(bundle, run=ps_fail) is None
+    assert guard.quit_bundle(bundle, run=ps_fail) is False
+    assert guard._default_is_running(bundle, run=ps_fail, on_error=True) is True
+    assert guard._default_is_running(bundle, run=ps_fail, on_error=False) is False
+
