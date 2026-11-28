@@ -1,0 +1,83 @@
+{
+  "bundle_id": "com.docker.docker",
+  "app_version": "4.36.0",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "Docker Desktop",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": []
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [
+    {
+      "id": "e2",
+      "role": "AXMenuBarItem",
+      "subrole": "",
+      "title": "Docker Desktop",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [
+        "AXPress"
+      ],
+      "root": "menu_extras",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e3",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "Dashboard",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_extras",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e4",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "Check for Updates",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_extras",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}

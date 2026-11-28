@@ -1,0 +1,63 @@
+{
+  "bundle_id": "com.example.sparkleapp",
+  "app_version": "2.0.0",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXDialog",
+      "title": "You're up to date!",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "SparkleApp 2.0.0 is currently the newest version available.",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e3",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "OK",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": true,
+  "security_agent_active": false,
+  "truncated": false
+}

@@ -1,0 +1,63 @@
+{
+  "bundle_id": "com.google.Chrome",
+  "app_version": "131.0.6778.85",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "About Chrome - Google Chrome",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "Nearly up to date! Relaunch Google Chrome to finish updating.",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e3",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Relaunch",
+          "identifier": "relaunch",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}

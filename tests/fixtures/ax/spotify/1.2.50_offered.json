@@ -1,0 +1,81 @@
+{
+  "bundle_id": "com.spotify.client",
+  "app_version": "1.2.50",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXDialog",
+      "title": "About Spotify",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "A new version of Spotify is available.",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e3",
+          "role": "AXLink",
+          "subrole": "",
+          "title": "Click here to download",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        },
+        {
+          "id": "e4",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Restart Spotify",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            2
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": true,
+  "security_agent_active": false,
+  "truncated": false
+}

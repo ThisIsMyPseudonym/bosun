@@ -1,0 +1,82 @@
+{
+  "bundle_id": "com.google.Chrome",
+  "app_version": "131.0.6778.85",
+  "menu_bar": [
+    {
+      "id": "e1",
+      "role": "AXMenuBarItem",
+      "subrole": "",
+      "title": "Chrome",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [
+        "AXPress"
+      ],
+      "root": "menu_bar",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "About Google Chrome",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_bar",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "id": "e3",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "New Tab - Google Chrome",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e4",
+          "role": "AXWebArea",
+          "subrole": "",
+          "title": "New Tab",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}

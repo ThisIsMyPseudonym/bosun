@@ -1,0 +1,101 @@
+{
+  "bundle_id": "com.example.sparkleapp",
+  "app_version": "2.0.0",
+  "menu_bar": [
+    {
+      "id": "e1",
+      "role": "AXMenuBarItem",
+      "subrole": "",
+      "title": "SparkleApp",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [
+        "AXPress"
+      ],
+      "root": "menu_bar",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "About SparkleApp",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_bar",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e3",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "Check for Updates…",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_bar",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        },
+        {
+          "id": "e4",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "Quit SparkleApp",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_bar",
+          "path": [
+            0,
+            2
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "id": "e5",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "SparkleApp",
+      "identifier": "main-window",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": []
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}
