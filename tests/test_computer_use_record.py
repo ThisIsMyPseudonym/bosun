@@ -209,6 +209,41 @@ def test_scrub_text_scrubs_short_usernames_down_to_two_chars_on_word_boundaries(
     assert record.scrub_text("press x now") == "press x now"
 
 
+def test_fixture_dest_sanitizes_unsafe_versions_with_short_hash_without_collisions(tmp_path):
+    import re
+
+    from bosun.computer_use import record
+
+    assert record._fixture_dest(tmp_path, "com.example.app", "4.40.0", "before") == (
+        tmp_path / "com.example.app" / "4.40.0_before.json"
+    )
+    assert record._fixture_dest(tmp_path, "com.example.app", "", "") == (
+        tmp_path / "com.example.app" / "unknown.json"
+    )
+
+    p1 = record._fixture_dest(tmp_path, "com.example.app", "1.0 (beta)", "")
+    p2 = record._fixture_dest(tmp_path, "com.example.app", "1.0/beta", "")
+    p3 = record._fixture_dest(tmp_path, "com.example.app", "1.0 beta", "")
+    p4 = record._fixture_dest(tmp_path, "com.example.app", "../evil", "offered")
+    p5 = record._fixture_dest(tmp_path, "com.example.app", "???", "")
+    p6 = record._fixture_dest(tmp_path, "com.example.app", "!!!", "")
+    p7 = record._fixture_dest(tmp_path, "com.example.app", "v" * 200, "")
+
+    for p in (p1, p2, p3, p4, p5, p6, p7):
+        assert p.parent == tmp_path / "com.example.app"
+        assert not p.stem.startswith("unknown")
+        stem_ver = p.stem.removesuffix("_offered")
+        assert record._SAFE_SEGMENT_RE.fullmatch(stem_ver), stem_ver
+
+    assert re.fullmatch(r"1-0-beta-[0-9a-f]{6}", p1.stem), p1.stem
+    assert re.fullmatch(r"1-0-beta-[0-9a-f]{6}", p2.stem), p2.stem
+    assert re.fullmatch(r"1-0-beta-[0-9a-f]{6}", p3.stem), p3.stem
+    assert len({p1.name, p2.name, p3.name}) == 3
+    assert p5.name != p6.name
+    # Deterministic for same version input
+    assert p1 == record._fixture_dest(tmp_path, "com.example.app", "1.0 (beta)", "")
+
+
 def test_find_installed_app_and_tree_error_handling(tmp_path, monkeypatch):
     from bosun.computer_use import record
 

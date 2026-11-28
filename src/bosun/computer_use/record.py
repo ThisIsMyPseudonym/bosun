@@ -8,6 +8,7 @@ API, external agents, or the assistant.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -100,8 +101,19 @@ def _validate_inputs(bundle_id: str, state: str) -> tuple[str, str]:
     return clean_id, clean_state
 
 
+def _safe_version_segment(version: str) -> str:
+    raw = version.strip()
+    if not raw:
+        return "unknown"
+    if _SAFE_SEGMENT_RE.fullmatch(raw):
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:6]
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", raw).strip("-")[:100].rstrip("-")
+    return f"{slug}-{digest}" if slug else f"ver-{digest}"
+
+
 def _fixture_dest(out_root: Path, bundle_id: str, version: str, state: str) -> Path:
-    ver = version.strip() if version and _SAFE_SEGMENT_RE.fullmatch(version.strip()) else "unknown"
+    ver = _safe_version_segment(version)
     filename = f"{ver}_{state}.json" if state else f"{ver}.json"
     return out_root / bundle_id / filename
 
