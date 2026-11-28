@@ -903,10 +903,10 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             raise Invalid("Microsoft apps update through Microsoft AutoUpdate (msupdate), not in-app UI automation")
         if cu_policy.is_apple_bundle(bundle_id):
             raise Invalid("Apple platform apps update through macOS Software Update")
-        if cu_policy.is_browser(bundle_id, str(item.get("kind") or "")):
-            raise Invalid("Browser in-app updates are not supported in this phase")
         plan = inapp.plan_for(bundle_id, is_sparkle=is_sparkle, kind=str(item.get("kind") or ""))
         if plan is None:
+            if cu_policy.is_browser(bundle_id, str(item.get("kind") or "")):
+                raise Invalid(f"Browser {item.get('name') or bundle_id} does not have a scripted Tier 1 update plan")
             raise Invalid(f"No scripted in-app update plan for {item.get('name') or bundle_id}")
         bundle = appguard.bundle(item.get("location") or "", home=Path.home())
         if bundle is None or not bundle.is_dir():

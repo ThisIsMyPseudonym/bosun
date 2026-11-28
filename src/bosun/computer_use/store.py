@@ -343,7 +343,7 @@ def resolve_item_bundle(item: Mapping[str, Any]) -> tuple[str, bool]:
 
 
 def item_plan_family(item: Mapping[str, Any]) -> str:
-    """Return the Phase 3 Tier 1 plan family (`'squirrel'` or `'sparkle'`) for an item, or `''` if unsupported."""
+    """Return the Tier 1 plan family for an item, or `''` if unsupported."""
     if not item.get("self_updates") or item.get("source") not in ("mac-app", "brew-cask"):
         return ""
     loc = str(item.get("location") or "")
@@ -352,15 +352,9 @@ def item_plan_family(item: Mapping[str, Any]) -> str:
     bundle_id, is_sparkle = resolve_item_bundle(item)
     if not bundle_id:
         return ""
-    if policy.is_apple_bundle(bundle_id) or policy.is_mau_app(bundle_id):
-        return ""
-    if policy.is_browser(bundle_id, str(item.get("kind") or "")):
-        return ""
-    if policy.is_squirrel(bundle_id):
-        return "squirrel"
-    if is_sparkle:
-        return "sparkle"
-    return ""
+    from .catalog import plan_for
+    plan = plan_for(bundle_id, is_sparkle=is_sparkle, kind=str(item.get("kind") or ""))
+    return plan.family if plan is not None else ""
 
 
 def in_app_reader(store: Store, *, now: float) -> tuple[InAppUpdateEvent, ...]:
@@ -383,7 +377,7 @@ def in_app_reader(store: Store, *, now: float) -> tuple[InAppUpdateEvent, ...]:
         bundle_id, _ = resolve_item_bundle(item)
         if is_not_offered(store, bundle_id, installed, available, now=now):
             continue
-        slug = policy.squirrel_slug(bundle_id) or str(item.get("name") or bundle_id).strip().lower()
+        slug = policy.app_slug(bundle_id) or str(item.get("name") or bundle_id).strip().lower()
         events.append(
             InAppUpdateEvent(
                 app=slug,

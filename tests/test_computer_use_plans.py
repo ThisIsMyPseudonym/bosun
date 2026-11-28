@@ -35,7 +35,9 @@ def test_plan_selection_for_sparkle_squirrel_and_exclusions():
     assert plan_for("com.example.unknown") is None
     assert plan_for("com.microsoft.Word", is_sparkle=True) is None
     assert plan_for("com.apple.Safari", is_sparkle=True) is None
-    assert plan_for("com.google.Chrome", is_sparkle=True) is None
+    assert plan_for("com.vivaldi.Vivaldi", is_sparkle=True) is None
+    assert plan_for("com.google.Chrome", is_sparkle=True) is not None
+    assert plan_for("com.google.Chrome", is_sparkle=True).family == "chromium"
 
     # Plans are frozen data with bounded steps and timeouts
     for plan in (SPARKLE_PLAN, SQUIRREL_PLAN):

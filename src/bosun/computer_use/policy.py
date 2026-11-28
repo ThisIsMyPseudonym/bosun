@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .. import appupdaters
+from . import protocol
 
 MAC_ONLY_MSG = "In-app computer use is only available on macOS"
 
@@ -40,12 +41,46 @@ BROWSER_BUNDLE_IDS: frozenset[str] = frozenset({
 
 _BROWSER_IDS_LOWER: frozenset[str] = frozenset(bid.lower() for bid in BROWSER_BUNDLE_IDS)
 
+# Browsers permitted ONLY for scripted Tier 1 updates (never Tier 2 / record_tree; mirrors Swift `tier1BrowserBundleIds`).
+TIER1_BROWSER_BUNDLE_IDS: frozenset[str] = frozenset({
+    "com.google.Chrome",
+    "com.brave.Browser",
+    "org.mozilla.firefox",
+})
+_TIER1_BROWSER_IDS_LOWER: frozenset[str] = frozenset(bid.lower() for bid in TIER1_BROWSER_BUNDLE_IDS)
+
+CHROMIUM_APPS: dict[str, str] = {
+    "com.google.Chrome": "chrome",
+    "com.brave.Browser": "brave",
+}
+_CHROMIUM_BY_LOWER: dict[str, str] = {bid.lower(): app_id for bid, app_id in CHROMIUM_APPS.items()}
+
 
 def is_browser(bundle_id: str, kind: str = "") -> bool:
     """True when the item is a browser by kind or by bundle identifier (case-insensitive)."""
     if kind.strip().lower() == "browser":
         return True
     return bundle_id.strip().lower() in _BROWSER_IDS_LOWER
+
+
+def is_tier1_browser(bundle_id: str) -> bool:
+    """True when `bundle_id` is a browser supported by a scripted Tier 1 update plan."""
+    return bundle_id.strip().lower() in _TIER1_BROWSER_IDS_LOWER
+
+
+def browser_allowed_for_reason(bundle_id: str, reason: str) -> bool:
+    """True iff `bundle_id` is a Tier 1 browser AND `reason` is a scripted Tier 1 update reason."""
+    return is_tier1_browser(bundle_id) and reason in protocol.TIER1_REASONS
+
+
+def chromium_relaunch_id(bundle_id: str) -> str:
+    """`relaunch.APPS` key for a supported Chromium browser (`'chrome'` or `'brave'`), else empty string."""
+    return _CHROMIUM_BY_LOWER.get(bundle_id.strip().lower(), "")
+
+
+def is_chromium(bundle_id: str) -> bool:
+    """True when `bundle_id` is a Chromium browser handled via `relaunch.staged()` + `relaunch.relaunch()`."""
+    return bool(chromium_relaunch_id(bundle_id))
 
 
 def is_apple_bundle(bundle_id: str) -> bool:
@@ -77,3 +112,8 @@ def squirrel_slug(bundle_id: str) -> str:
 def is_squirrel(bundle_id: str) -> bool:
     """True when `bundle_id` belongs to a known Phase 3 Squirrel/Electron app."""
     return bool(squirrel_slug(bundle_id))
+
+
+def app_slug(bundle_id: str) -> str:
+    """Short app slug for any known Tier 1 app (Squirrel or Chromium), or empty string."""
+    return squirrel_slug(bundle_id) or chromium_relaunch_id(bundle_id)

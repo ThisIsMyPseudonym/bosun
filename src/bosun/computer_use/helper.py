@@ -128,7 +128,7 @@ def _make_call_dir() -> tuple[Path, Path]:
     raise HelperError("could not allocate a unique socket directory")
 
 
-def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) -> tuple[str, str]:
+def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None, *, reason: str = "") -> tuple[str, str]:
     """Validate target bundle identifier and path for non-`trusted` verbs (matches Swift target policy)."""
     if verb == "trusted":
         return "", ""
@@ -137,7 +137,7 @@ def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) 
         raise HelperError(f"verb {verb!r} requires a target bundle_id")
     if policy.is_apple_bundle(clean_id):
         raise HelperError(f"refusing to target Apple platform app: {clean_id!r}")
-    if policy.is_browser(clean_id):
+    if policy.is_browser(clean_id) and not policy.browser_allowed_for_reason(clean_id, reason):
         raise HelperError(f"refusing to target browser: {clean_id!r}")
     resolved = appguard.bundle(str(bundle_path or ""))
     if resolved is None:
@@ -271,7 +271,7 @@ def open_session(
     if reason not in protocol.ALLOWED_REASONS:
         raise ValueError(f"unsupported confirmation reason: {reason!r}")
     app = _resolve_helper_app(data_dir, helper_app)
-    clean_id, clean_path = _validate_target("begin", bundle_id, bundle_path)
+    clean_id, clean_path = _validate_target("begin", bundle_id, bundle_path, reason=reason)
     call_dir, sock_path = _make_call_dir()
     return HelperSession(
         data_dir=data_dir,

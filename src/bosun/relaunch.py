@@ -12,7 +12,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import machine, proc
@@ -173,9 +173,11 @@ def _wait(cond, seconds: float) -> bool:
     return cond()
 
 
-def relaunch(app_id: str) -> tuple[bool, str]:
+def relaunch(app_id: str, *, bundle_path: Path | None = None) -> tuple[bool, str]:
     """-> (ok, message for the user). Raises KeyError for an unknown app."""
     app = APPS[app_id]
+    if bundle_path is not None and machine.IS_MAC:
+        app = replace(app, mac_bundle=str(bundle_path))
     if _running(app):
         _ask_to_quit(app)
         if not _wait(lambda: not _running(app), CLOSE_WAIT_S):

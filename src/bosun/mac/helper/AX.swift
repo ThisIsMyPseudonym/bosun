@@ -112,13 +112,18 @@ func serializeNode(
     maxDepth: Int,
     budget: inout Int,
     deadlineAt: Double,
-    path: [Int]
+    path: [Int],
+    omitWebAreas: Bool = false
 ) -> [String: Any]? {
     guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt,
           elementBelongsToTarget(el, allowedPids: allowedPids) else { return nil }
-    budget -= 1
     let role = axString(el, kAXRoleAttribute)
     let subrole = axString(el, kAXSubroleAttribute)
+    // In browser Tier 1 sessions, never read or return web content nodes at all.
+    if omitWebAreas && isWebAreaNode(role: role, subrole: subrole) {
+        return nil
+    }
+    budget -= 1
     let title = shortTitle(el)
     let enabled = axBool(el, kAXEnabledAttribute)
     // Never read AXIdentifier, AXValue, or descend into content for redacted roles or editable subroles.
@@ -134,7 +139,7 @@ func serializeNode(
             guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt else { break }
             if let serialized = serializeNode(
                 child, allowedPids: allowedPids, depth: depth + 1, maxDepth: maxDepth,
-                budget: &budget, deadlineAt: deadlineAt, path: path + [idx]
+                budget: &budget, deadlineAt: deadlineAt, path: path + [idx], omitWebAreas: omitWebAreas
             ) {
                 childrenOut.append(serialized)
             }
@@ -145,6 +150,85 @@ func serializeNode(
         "value": value, "enabled": enabled, "actions": axActions(el),
         "path": path, "children": childrenOut,
     ]
+}
+
+func filterBrowserNodeDict(
+    _ raw: [String: Any],
+    depth: Int,
+    maxDepth: Int,
+    budget: inout Int
+) -> [String: Any]? {
+    guard budget > 0 else { return nil }
+    let role = (raw["role"] as? String) ?? ""
+    let subrole = (raw["subrole"] as? String) ?? ""
+    if isWebAreaNode(role: role, subrole: subrole) {
+        return nil
+    }
+    budget -= 1
+    let rawTitle = (raw["title"] as? String) ?? ""
+    let title = rawTitle.count > maxTitleChars ? String(rawTitle.prefix(maxTitleChars)) : rawTitle
+    let enabled = (raw["enabled"] as? Bool) ?? true
+    if isRedactedNode(role: role, subrole: subrole) {
+        return ["role": role, "subrole": subrole, "title": title, "enabled": enabled]
+    }
+    let rawIdent = (raw["identifier"] as? String) ?? ""
+    let identifier = rawIdent.count > maxTitleChars ? String(rawIdent.prefix(maxTitleChars)) : rawIdent
+    let rawVal = (raw["value"] as? String) ?? ""
+    let value = rawVal.count > maxValueChars ? String(rawVal.prefix(maxValueChars)) : rawVal
+    let actions = (raw["actions"] as? [String]) ?? []
+    let path = (raw["path"] as? [Int]) ?? []
+    var childrenOut: [[String: Any]] = []
+    if depth < maxDepth && budget > 0, let rawChildren = raw["children"] as? [[String: Any]] {
+        for child in rawChildren {
+            guard budget > 0 else { break }
+            if let kept = filterBrowserNodeDict(child, depth: depth + 1, maxDepth: maxDepth, budget: &budget) {
+                childrenOut.append(kept)
+            }
+        }
+    }
+    return [
+        "role": role, "subrole": subrole, "title": title, "identifier": identifier,
+        "value": value, "enabled": enabled, "actions": actions,
+        "path": path, "children": childrenOut,
+    ]
+}
+
+func filterBrowserTreePayload(
+    windows rawWindows: [[String: Any]],
+    sheets rawSheets: [[String: Any]],
+    bundleId: String,
+    maxDepth: Int,
+    maxNodes: Int
+) -> (windows: [[String: Any]], sheets: [[String: Any]], truncated: Bool) {
+    let cappedDepth = min(browserTreeMaxDepth, max(1, maxDepth))
+    var budget = min(browserTreeMaxNodes, max(1, maxNodes))
+    var outWindows: [[String: Any]] = []
+    var outSheets: [[String: Any]] = []
+    for win in rawWindows {
+        guard budget > 0 else { break }
+        let role = (win["role"] as? String) ?? ""
+        let subrole = (win["subrole"] as? String) ?? ""
+        let title = (win["title"] as? String) ?? ""
+        guard isAllowedBrowserUpdateWindow(title: title, role: role, subrole: subrole, bundleId: bundleId) else {
+            continue
+        }
+        if let node = filterBrowserNodeDict(win, depth: 0, maxDepth: cappedDepth, budget: &budget) {
+            outWindows.append(node)
+        }
+    }
+    for sh in rawSheets {
+        guard budget > 0 else { break }
+        let role = (sh["role"] as? String) ?? ""
+        let subrole = (sh["subrole"] as? String) ?? ""
+        let title = (sh["title"] as? String) ?? ""
+        guard isAllowedBrowserUpdateWindow(title: title, role: role, subrole: subrole, bundleId: bundleId) else {
+            continue
+        }
+        if let node = filterBrowserNodeDict(sh, depth: 0, maxDepth: cappedDepth, budget: &budget) {
+            outSheets.append(node)
+        }
+    }
+    return (outWindows, outSheets, budget <= 0)
 }
 
 func handleTrusted(_ params: [String: Any]) -> [String: Any] {
@@ -160,10 +244,11 @@ func handleTrusted(_ params: [String: Any]) -> [String: Any] {
     return ["ok": true, "trusted": AXIsProcessTrustedWithOptions(opts)]
 }
 
-func handleState(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
+func handleState(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let pids = apps.map { Int($0.processIdentifier) }
+    let browserMode = isBrowserBundle(req.bundleId)
     var windowsOut: [[String: Any]] = []
     var hasModal = false
     for app in apps {
@@ -173,10 +258,14 @@ func handleState(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any
         for win in asAXUIElementArray(rawWins) where elementBelongsToTarget(win, allowedPids: allowedPids) {
             let role = axString(win, kAXRoleAttribute)
             let subrole = axString(win, kAXSubroleAttribute)
+            let title = shortTitle(win)
             if role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSheet" {
                 hasModal = true
             }
-            windowsOut.append(["title": shortTitle(win), "role": role,
+            if browserMode && !isAllowedBrowserUpdateWindow(title: title, role: role, subrole: subrole, bundleId: req.bundleId) {
+                continue
+            }
+            windowsOut.append(["title": title, "role": role,
                                "subrole": subrole, "size": axSize(win)])
         }
     }
@@ -184,13 +273,36 @@ func handleState(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any
             "has_modal": hasModal, "security_agent_active": isSecurityAgentActive()]
 }
 
-func handleTree(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, deadlineAt: Double) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
+func handleTree(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason, deadlineAt: Double) -> [String: Any] {
+    let browserMode = isBrowserBundle(req.bundleId)
+    let reqDepth = min(14, max(2, (req.params["max_depth"] as? Int) ?? 10))
+    let reqNodes = min(600, max(50, (req.params["max_nodes"] as? Int) ?? 400))
+    let maxDepth = browserMode ? min(browserTreeMaxDepth, reqDepth) : reqDepth
+    var budget = browserMode ? min(browserTreeMaxNodes, reqNodes) : reqNodes
+
+    #if BOSUN_TEST_DIALOG
+    if let rawJSON = ProcessInfo.processInfo.environment["BOSUN_TEST_SYNTHETIC_TREE_JSON"],
+       !rawJSON.isEmpty,
+       let obj = try? JSONSerialization.jsonObject(with: Data(rawJSON.utf8), options: []),
+       let dict = obj as? [String: Any] {
+        let rawWins = (dict["windows"] as? [[String: Any]]) ?? []
+        let rawSheets = (dict["sheets"] as? [[String: Any]]) ?? []
+        if browserMode {
+            let filtered = filterBrowserTreePayload(
+                windows: rawWins, sheets: rawSheets, bundleId: req.bundleId, maxDepth: maxDepth, maxNodes: budget
+            )
+            return ["ok": true, "bundle_id": req.bundleId, "windows": filtered.windows, "sheets": filtered.sheets,
+                    "truncated": filtered.truncated, "security_agent_active": (dict["security_agent_active"] as? Bool) ?? false]
+        }
+        return ["ok": true, "bundle_id": req.bundleId, "windows": rawWins, "sheets": rawSheets,
+                "truncated": false, "security_agent_active": (dict["security_agent_active"] as? Bool) ?? false]
+    }
+    #endif
+
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let axApp = makeAxApp(pid: app.processIdentifier, bundlePath: req.bundlePath)
-    let maxDepth = min(14, max(2, (req.params["max_depth"] as? Int) ?? 10))
-    var budget = min(600, max(50, (req.params["max_nodes"] as? Int) ?? 400))
     let (wErr, rawWins) = axCopy(axApp, kAXWindowsAttribute)
     if wErr == .cannotComplete { return ["ok": false, "error": "timeout", "message": "App did not respond"] }
     let roots = asAXUIElementArray(rawWins)
@@ -201,16 +313,29 @@ func handleTree(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, deadlineAt: Doub
               elementBelongsToTarget(r, allowedPids: allowedPids) else { continue }
         let role = axString(r, kAXRoleAttribute)
         guard allowedTreeRootRoles.contains(role) else { continue }
+        let subrole = axString(r, kAXSubroleAttribute)
+        let title = shortTitle(r)
+        if browserMode && !isAllowedBrowserUpdateWindow(title: title, role: role, subrole: subrole, bundleId: req.bundleId) {
+            continue
+        }
         if let node = serializeNode(r, allowedPids: allowedPids, depth: 0, maxDepth: maxDepth,
-                                    budget: &budget, deadlineAt: deadlineAt, path: [i]) {
+                                    budget: &budget, deadlineAt: deadlineAt, path: [i], omitWebAreas: browserMode) {
             if role == "AXSheet" { sheets.append(node) } else { windows.append(node) }
         }
         let (_, rawSheets) = axCopy(r, "AXSheets")
         for (si, sh) in asAXUIElementArray(rawSheets).enumerated() {
             guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt,
                   elementBelongsToTarget(sh, allowedPids: allowedPids) else { break }
+            if browserMode {
+                let sRole = axString(sh, kAXRoleAttribute)
+                let sSubrole = axString(sh, kAXSubroleAttribute)
+                let sTitle = shortTitle(sh)
+                guard isAllowedBrowserUpdateWindow(title: sTitle, role: sRole, subrole: sSubrole, bundleId: req.bundleId) else {
+                    continue
+                }
+            }
             if let sNode = serializeNode(sh, allowedPids: allowedPids, depth: 0, maxDepth: maxDepth,
-                                         budget: &budget, deadlineAt: deadlineAt, path: [i, si]) {
+                                         budget: &budget, deadlineAt: deadlineAt, path: [i, si], omitWebAreas: browserMode) {
                 sheets.append(sNode)
             }
         }
@@ -236,8 +361,8 @@ func resolveElement(_ axApp: AXUIElement, allowedPids: Set<pid_t>, rootName: Str
     return cur
 }
 
-func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
+func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     guard let root = req.params["root"] as? String,
@@ -253,6 +378,19 @@ func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any
     guard elementBelongsToTarget(el, allowedPids: allowedPids) else {
         return ["ok": false, "error": "pid_mismatch"]
     }
+    if isBrowserBundle(req.bundleId) {
+        let (_, rawWin) = axCopy(el, kAXWindowAttribute)
+        guard let win = asAXUIElement(rawWin),
+              elementBelongsToTarget(win, allowedPids: allowedPids),
+              isAllowedBrowserUpdateWindow(
+                  title: shortTitle(win),
+                  role: axString(win, kAXRoleAttribute),
+                  subrole: axString(win, kAXSubroleAttribute),
+                  bundleId: req.bundleId
+              ) else {
+            return ["ok": false, "error": "target_refused", "message": "Press in a browser is limited to its About/Update window"]
+        }
+    }
     let curRole = axString(el, kAXRoleAttribute)
     let curTitle = shortTitle(el)
     guard curRole == wantRole && curTitle == wantTitle else {
@@ -263,7 +401,7 @@ func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any
     return err == .success ? ["ok": true] : ["ok": false, "error": "ax_error", "code": Int(err.rawValue)]
 }
 
-func handleKey(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
+func handleKey(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
     let keyTable: [String: (CGKeyCode, CGEventFlags)] = [
         "Return": (36, []), "Escape": (53, []), "Tab": (48, []), "Shift-Tab": (48, .maskShift),
         "Space": (49, []), "Left": (123, []), "Right": (124, []), "Down": (125, []), "Up": (126, []),
@@ -271,7 +409,7 @@ func handleKey(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] 
     guard let name = req.params["key"] as? String, let (code, flags) = keyTable[name] else {
         return ["ok": false, "error": "disallowed_key"]
     }
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     guard let app = apps.first, !app.isTerminated, app.processIdentifier > 0 else {
         return ["ok": false, "error": "app_not_running"]
     }
@@ -293,11 +431,11 @@ func handleKey(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] 
     return ["ok": true]
 }
 
-func handleMenu(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
+func handleMenu(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
     guard let titles = req.params["titles"] as? [String], !titles.isEmpty else {
         return ["ok": false, "error": "invalid_params"]
     }
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let useExtras = (req.params["extras"] as? Bool) == true
@@ -330,8 +468,8 @@ func handleMenu(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any]
     return err == .success ? ["ok": true] : ["ok": false, "error": "ax_error", "code": Int(err.rawValue)]
 }
 
-func handleQuit(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
+func handleQuit(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     var count = 0
     for app in apps where app.terminate() { count += 1 }
     return ["ok": true, "terminated": count]

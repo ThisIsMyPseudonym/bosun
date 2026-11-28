@@ -13,6 +13,15 @@ enum SessionReason: String {
     case offerInAppUpdate = "offer_in_app_update"
     case aiInAppUpdate = "ai_in_app_update"
     case recordTree = "record_tree"
+
+    var isTier1Update: Bool {
+        switch self {
+        case .inAppUpdate, .agentInAppUpdate, .assistantInAppUpdate, .offerInAppUpdate:
+            return true
+        case .aiInAppUpdate, .recordTree:
+            return false
+        }
+    }
 }
 
 // Keep identical to `policy.BROWSER_BUNDLE_IDS` in Python (lowercased for case-insensitive matching).
@@ -46,6 +55,64 @@ let browserBundleIds: Set<String> = [
     "com.duckduckgo.macos.browser",
     "net.waterfox.waterfox",
 ]
+
+// Browsers permitted ONLY for scripted Tier 1 update reasons (never record_tree or ai_in_app_update).
+// Keep identical to `policy.TIER1_BROWSER_BUNDLE_IDS` in Python (lowercased).
+let tier1BrowserBundleIds: Set<String> = [
+    "com.google.chrome",
+    "com.brave.browser",
+    "org.mozilla.firefox",
+]
+
+let browserTreeMaxDepth = 6
+let browserTreeMaxNodes = 80
+
+func isBrowserBundle(_ bundleId: String) -> Bool {
+    browserBundleIds.contains(bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
+
+func isWebAreaNode(role: String, subrole: String) -> Bool {
+    role == "AXWebArea" || subrole == "AXWebArea"
+}
+
+func isAllowedBrowserUpdateWindow(title: String, role: String, subrole: String, bundleId: String) -> Bool {
+    guard role == "AXWindow" || role == "AXSheet" || role == "AXDialog" else { return false }
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !t.isEmpty else { return false }
+    let lowerId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let allowedTitles: Set<String>
+    switch lowerId {
+    case "com.google.chrome":
+        allowedTitles = [
+            "about google chrome",
+            "about chrome",
+            "about chrome - google chrome",
+            "settings - about chrome",
+            "settings - about chrome - google chrome",
+            "software update",
+        ]
+    case "com.brave.browser":
+        allowedTitles = [
+            "about brave",
+            "about brave browser",
+            "about brave - brave",
+            "about brave - brave browser",
+            "settings - about brave",
+            "settings - about brave - brave",
+            "settings - about brave - brave browser",
+            "software update",
+        ]
+    case "org.mozilla.firefox":
+        allowedTitles = [
+            "about firefox",
+            "about mozilla firefox",
+            "software update",
+        ]
+    default:
+        return false
+    }
+    return allowedTitles.contains(t)
+}
 
 // Roles whose AXValue must never be read or returned (mirrors Python tree.REDACTED_VALUE_ROLES).
 let redactedValueRoles: Set<String> = [
@@ -176,7 +243,7 @@ func resolveAppDisplayName(bundlePath: String, bundleId: String) -> String {
     return cleanId.isEmpty ? "this app" : cleanId
 }
 
-func validateTarget(bundleId: String, bundlePath: String) -> String? {
+func validateTarget(bundleId: String, bundlePath: String, reason: SessionReason? = nil) -> String? {
     let cleanId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanId.isEmpty, cleanId == bundleId else {
         return "Target bundle_id is empty or invalid"
@@ -186,7 +253,9 @@ func validateTarget(bundleId: String, bundlePath: String) -> String? {
         return "Refusing to target Apple platform app: \(cleanId)"
     }
     if browserBundleIds.contains(lowerId) {
-        return "Refusing to target browser: \(cleanId)"
+        guard let r = reason, r.isTier1Update, tier1BrowserBundleIds.contains(lowerId) else {
+            return "Refusing to target browser: \(cleanId)"
+        }
     }
     guard bundlePath.hasPrefix("/"),
           !bundlePath.contains("/../"),
@@ -232,8 +301,8 @@ func validateTarget(bundleId: String, bundlePath: String) -> String? {
     return nil
 }
 
-func targetApps(bundleId: String, bundlePath: String, pinnedPids: Set<pid_t> = []) -> [NSRunningApplication] {
-    guard validateTarget(bundleId: bundleId, bundlePath: bundlePath) == nil else { return [] }
+func targetApps(bundleId: String, bundlePath: String, pinnedPids: Set<pid_t> = [], reason: SessionReason? = nil) -> [NSRunningApplication] {
+    guard validateTarget(bundleId: bundleId, bundlePath: bundlePath, reason: reason) == nil else { return [] }
     let resolvedBundle = URL(fileURLWithPath: bundlePath).resolvingSymlinksInPath().standardizedFileURL.path
     let prefix = resolvedBundle.hasSuffix("/") ? resolvedBundle : resolvedBundle + "/"
     return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).filter { app in
@@ -279,9 +348,10 @@ func resolveRepinnedPids(
     currentPinnedPids: Set<pid_t>,
     pinnedExecutablePath: String?,
     pidAlive: (pid_t) -> Bool,
-    candidates: [CandidateProcess]
+    candidates: [CandidateProcess],
+    reason: SessionReason? = nil
 ) -> (pids: Set<pid_t>, executablePath: String?) {
-    guard validateTarget(bundleId: sessionBundleId, bundlePath: sessionBundlePath) == nil else {
+    guard validateTarget(bundleId: sessionBundleId, bundlePath: sessionBundlePath, reason: reason) == nil else {
         return ([], pinnedExecutablePath)
     }
     if !currentPinnedPids.filter(pidAlive).isEmpty {

@@ -7,11 +7,11 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import machine, proc, registry, trace
+from . import machine, proc, registry, relaunch, trace
 from .collectors.mac import App, app_is_newer, read_app
 from .computer_use import (
     guard,
@@ -22,6 +22,7 @@ from .computer_use import (
     store as cu_store,
 )
 from .computer_use.plans import (
+    CHROMIUM_PLAN,
     DEFAULT_NOT_OFFERED_PHRASES,
     SPARKLE_PLAN,
     SQUIRREL_PLAN,
@@ -77,6 +78,8 @@ class _RunnerDeps:
     now: Callable[[], float]
     home: Path | None = None
     restart_wait_s: float | None = None
+    staged_fn: cu_steps.StagedFn | None = None
+    relaunch_fn: cu_steps.RelaunchFn | None = None
 
 
 def is_busy() -> bool:
@@ -112,6 +115,17 @@ def release_lock() -> None:
     global _ACTIVE
     with _RUN_LOCK:
         _ACTIVE = None
+
+
+def _default_staged(app_id: str, bundle_path: Path) -> str | None:
+    app = relaunch.APPS.get(app_id)
+    if app is None:
+        return None
+    return relaunch.staged(replace(app, mac_bundle=str(bundle_path)))
+
+
+def _default_relaunch(app_id: str, bundle_path: Path) -> tuple[bool, str]:
+    return relaunch.relaunch(app_id, bundle_path=bundle_path)
 
 
 def _default_launch_bg(bundle_path: Path) -> None:
@@ -272,6 +286,7 @@ def _execute_in_session(
                 overall_deadline=overall_deadline,
                 on_step=lambda name: _update_active(step=name),
                 pause=deps.pause, clock=deps.clock,
+                staged_fn=deps.staged_fn, relaunch_fn=deps.relaunch_fn,
             )
     except cu_helper.HelperDeclined as exc:
         cu_staging.discard_copy(snap.kept_copy)
@@ -303,12 +318,14 @@ def run_tier1(
     actor: str = "user", trace_id: str | None = None, run_id: int | None = None, lock_held: bool = False,
     open_session_fn: OpenSessionFn | None = None, run_cmd: Callable[..., proc.Result] | None = None,
     read_app_fn: Callable[[Path], App | None] | None = None, launch_bg_fn: LaunchFn | None = None,
+    staged_fn: cu_steps.StagedFn | None = None, relaunch_fn: cu_steps.RelaunchFn | None = None,
     pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
     now_fn: Callable[[], float] = time.time, home: Path | None = None, restart_wait_s: float | None = None,
 ) -> RunOutcome:
     """Execute a Tier 1 scripted in-app update with single-run lock, before/after guard, and tracing."""
     deps = _RunnerDeps(open_session_fn or cu_helper.open_session, run_cmd or proc.run, read_app_fn or read_app,
-                       launch_bg_fn or _default_launch_bg, pause, clock, now_fn, home, restart_wait_s)
+                       launch_bg_fn or _default_launch_bg, pause, clock, now_fn, home, restart_wait_s,
+                       staged_fn or _default_staged, relaunch_fn or _default_relaunch)
     item_key, app_name = str(item.get("key") or ""), str(item.get("name") or "")
     v_before, v_wanted = str(item.get("installed") or ""), str(item.get("available") or "")
     bundle_id, is_sparkle = cu_store.resolve_item_bundle(item)
@@ -345,7 +362,7 @@ def run_tier1(
 
 
 __all__ = [
-    "DEFAULT_NOT_OFFERED_PHRASES", "SPARKLE_PLAN", "SQUIRREL_PLAN", "MatchResult", "Plan", "RunOutcome", "Step",
-    "active_state", "detect_not_offered", "is_busy", "match_step", "normalize_label", "plan_for",
-    "release_lock", "run_tier1", "sparkle_localized_strings", "try_acquire",
+    "CHROMIUM_PLAN", "DEFAULT_NOT_OFFERED_PHRASES", "SPARKLE_PLAN", "SQUIRREL_PLAN", "MatchResult", "Plan",
+    "RunOutcome", "Step", "active_state", "detect_not_offered", "is_busy", "match_step", "normalize_label",
+    "plan_for", "release_lock", "run_tier1", "sparkle_localized_strings", "try_acquire",
 ]

@@ -500,12 +500,20 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
 
     chrome = tmp_path / "Applications" / "Google Chrome.app"
     chrome.mkdir(parents=True)
+    vivaldi = tmp_path / "Applications" / "Vivaldi.app"
+    vivaldi.mkdir(parents=True)
     apple_app = tmp_path / "Applications" / "TextEdit.app"
     apple_app.mkdir(parents=True)
     never_run = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("helper must not run for refused target"))
     with pytest.raises(helper.HelperError, match="browser"):
-        helper.call(tmp_path, "state", bundle_id="com.google.Chrome",
+        helper.call(tmp_path, "state", bundle_id="com.google.Chrome", reason="record_tree",
                     bundle_path=chrome, helper_app=app_bundle, run=never_run)
+    with pytest.raises(helper.HelperError, match="browser"):
+        helper.call(tmp_path, "state", bundle_id="com.google.Chrome", reason="ai_in_app_update",
+                    bundle_path=chrome, helper_app=app_bundle, run=never_run)
+    with pytest.raises(helper.HelperError, match="browser"):
+        helper.call(tmp_path, "state", bundle_id="com.vivaldi.Vivaldi", reason="in_app_update",
+                    bundle_path=vivaldi, helper_app=app_bundle, run=never_run)
     with pytest.raises(helper.HelperError, match="Apple"):
         helper.call(tmp_path, "state", bundle_id="com.apple.TextEdit",
                     bundle_path=apple_app, helper_app=app_bundle, run=never_run)

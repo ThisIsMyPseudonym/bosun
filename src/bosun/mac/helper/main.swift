@@ -60,8 +60,8 @@ func isProcessAlive(_ pid: pid_t) -> Bool {
     return errno == EPERM
 }
 
-func runningCandidates(bundleId: String, bundlePath: String) -> [CandidateProcess] {
-    targetApps(bundleId: bundleId, bundlePath: bundlePath).compactMap { app in
+func runningCandidates(bundleId: String, bundlePath: String, reason: SessionReason) -> [CandidateProcess] {
+    targetApps(bundleId: bundleId, bundlePath: bundlePath, reason: reason).compactMap { app in
         guard let exe = app.executableURL?.path,
               let bUrl = app.bundleURL?.path,
               let bid = app.bundleIdentifier else { return nil }
@@ -80,7 +80,8 @@ func checkSessionTarget(_ req: VerifiedRequest, session: inout ActiveSession) ->
         currentPinnedPids: session.pinnedPids,
         pinnedExecutablePath: session.pinnedExecutablePath,
         pidAlive: isProcessAlive,
-        candidates: runningCandidates(bundleId: session.bundleId, bundlePath: session.bundlePath)
+        candidates: runningCandidates(bundleId: session.bundleId, bundlePath: session.bundlePath, reason: session.reason),
+        reason: session.reason
     )
     session.pinnedPids = repinned.pids
     session.pinnedExecutablePath = repinned.executablePath
@@ -97,7 +98,7 @@ func dispatchSessionVerb(_ req: VerifiedRequest, session: inout ActiveSession, d
     if let mismatch = checkSessionTarget(req, session: &session) {
         return ["ok": false, "error": "target_mismatch", "message": mismatch]
     }
-    if let refusal = validateTarget(bundleId: session.bundleId, bundlePath: session.bundlePath) {
+    if let refusal = validateTarget(bundleId: session.bundleId, bundlePath: session.bundlePath, reason: session.reason) {
         return ["ok": false, "error": "target_refused", "message": refusal]
     }
     if session.reason == .recordTree && req.verb != "tree" && req.verb != "state" {
@@ -109,16 +110,24 @@ func dispatchSessionVerb(_ req: VerifiedRequest, session: inout ActiveSession, d
     }
     #endif
     let pids = session.pinnedPids
-    if req.verb == "quit" { return handleQuit(req, pinnedPids: pids) }
+    if req.verb == "quit" { return handleQuit(req, pinnedPids: pids, reason: session.reason) }
     if isScreenLocked() { return ["ok": false, "error": "screen_locked", "message": "Unlock your Mac and try again"] }
+    #if BOSUN_TEST_DIALOG
+    let syntheticTreeActive = req.verb == "tree"
+        && !(ProcessInfo.processInfo.environment["BOSUN_TEST_SYNTHETIC_TREE_JSON"] ?? "").isEmpty
+    if !syntheticTreeActive && !AXIsProcessTrusted() {
+        return ["ok": false, "error": "untrusted", "message": "Accessibility permission is not granted"]
+    }
+    #else
     if !AXIsProcessTrusted() { return ["ok": false, "error": "untrusted", "message": "Accessibility permission is not granted"] }
+    #endif
     let stepDeadline = min(deadlineAt, ProcessInfo.processInfo.systemUptime + perStepDeadlineSeconds)
     switch req.verb {
-    case "state": return handleState(req, pinnedPids: pids)
-    case "tree": return handleTree(req, pinnedPids: pids, deadlineAt: stepDeadline)
-    case "press": return handlePress(req, pinnedPids: pids)
-    case "key": return handleKey(req, pinnedPids: pids)
-    case "menu": return handleMenu(req, pinnedPids: pids)
+    case "state": return handleState(req, pinnedPids: pids, reason: session.reason)
+    case "tree": return handleTree(req, pinnedPids: pids, reason: session.reason, deadlineAt: stepDeadline)
+    case "press": return handlePress(req, pinnedPids: pids, reason: session.reason)
+    case "key": return handleKey(req, pinnedPids: pids, reason: session.reason)
+    case "menu": return handleMenu(req, pinnedPids: pids, reason: session.reason)
     default: return ["ok": false, "error": "unsupported_verb"]
     }
 }
@@ -128,7 +137,7 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32, sessionDeadlineSeconds: Doub
           let reason = SessionReason(rawValue: rawReason) else {
         return (nil, ["ok": false, "error": "invalid_reason", "message": "Unsupported confirmation reason"])
     }
-    if let refusal = validateTarget(bundleId: req.bundleId, bundlePath: req.bundlePath) {
+    if let refusal = validateTarget(bundleId: req.bundleId, bundlePath: req.bundlePath, reason: reason) {
         return (nil, ["ok": false, "error": "target_refused", "message": refusal])
     }
     if otherHelperInstanceRunning() {
@@ -170,7 +179,7 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32, sessionDeadlineSeconds: Doub
     case .timedOut:
         return (nil, ["ok": false, "error": "declined", "reason": "timeout", "message": "Confirmation dialog timed out"])
     case .allowed:
-        let initialApps = targetApps(bundleId: req.bundleId, bundlePath: stdPath)
+        let initialApps = targetApps(bundleId: req.bundleId, bundlePath: stdPath, reason: reason)
         let initialPids = Set(initialApps.map { $0.processIdentifier })
         let initialExec = initialApps.first?.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path
             ?? expectedExecutablePath(bundlePath: stdPath)

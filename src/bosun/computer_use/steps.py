@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .. import trace
 from ..store import Store
-from . import guard, helper as cu_helper, store as cu_store
-from .plans import MatchResult, Plan, Step, match_step, sparkle_localized_map
+from . import guard, helper as cu_helper, policy as cu_policy, store as cu_store
+from .plans import MatchResult, Plan, Step, detect_not_offered, match_step, sparkle_localized_map
 from .tree import AxTree, prune_tree
 
 POLL_SLEEP_S = 1.0
+StagedFn = Callable[[str, Path], str | None]
+RelaunchFn = Callable[[str, Path], tuple[bool, str]]
 
 
 @dataclass(frozen=True)
@@ -35,24 +38,43 @@ def _later_step_ready(ax: AxTree, plan: Plan, idx: int, localized: dict[str, tup
     return False
 
 
+def _menu_root_candidates(app_name: str, step: Step) -> tuple[str, ...]:
+    out: list[str] = []
+    for root in (app_name, *step.menu_roots):
+        if root and root not in out:
+            out.append(root)
+    return tuple(out)
+
+
 def _try_direct_menu(
     sess: Any, app_name: str, step: Step, extra: tuple[str, ...], activated: list[bool],
 ) -> tuple[bool, bool, str]:
-    """Fallback when helper `tree` omits `menu_bar`: activate once, then poll menu titles without re-activating."""
+    """Fallback when helper `tree` omits menu roots: activate once, then poll menu titles without re-activating."""
+    use_extras = step.section == "menu_extras"
+    roots = _menu_root_candidates(app_name, step)
     for title in (t for t in (*step.titles, *extra) if t.strip()):
-        do_activate, activated[0] = not activated[0], True
-        reply = sess.call("menu", params={"titles": [app_name, title], "activate": do_activate})
-        if reply.get("ok") is True:
-            return True, False, ""
-        if reply.get("error") not in ("menu_item_not_found", "menu_not_found"):
-            return False, True, str(reply.get("message") or reply.get("error") or "menu action failed")
+        for root in roots:
+            do_activate = (not use_extras) and (not activated[0])
+            if not use_extras:
+                activated[0] = True
+            params: dict[str, Any] = {"titles": [root, title], "activate": do_activate}
+            if use_extras:
+                params["extras"] = True
+            reply = sess.call("menu", params=params)
+            if reply.get("ok") is True:
+                return True, False, ""
+            if reply.get("error") not in ("menu_item_not_found", "menu_not_found"):
+                return False, True, str(reply.get("message") or reply.get("error") or "menu action failed")
     return False, False, f"Menu item not found at step {step.name}."
 
 
 def _execute_matched_action(sess: Any, step: Step, m: MatchResult, app_name: str) -> str:
     if step.action == "menu":
         titles = list(m.menu_titles) if m.menu_titles else [app_name, m.node.title if m.node else step.titles[0]]
-        reply = sess.call("menu", params={"titles": titles})
+        params: dict[str, Any] = {"titles": titles}
+        if step.section == "menu_extras":
+            params["extras"] = True
+        reply = sess.call("menu", params=params)
     else:
         assert m.node is not None
         reply = sess.call("press", params={"root": m.node.root, "path": list(m.node.path), "role": m.node.role, "title": m.node.title})
@@ -81,7 +103,8 @@ def _eval_tree(
             state["mutated"] = True
         err = _execute_matched_action(sess, step, m, snap.app_name)
         return StepOutcome(False, "failed", step.name, bool(state["mutated"]), f"Step {step.name} failed: {err}") if err else StepOutcome(True, "ok", step.name, bool(state["mutated"]), "")
-    if m.outcome == "missing" and step.action == "menu" and not ax.menu_bar:
+    menu_empty = (not ax.menu_extras) if step.section == "menu_extras" else (not ax.menu_bar)
+    if m.outcome == "missing" and step.action == "menu" and menu_empty:
         if step.mutates:
             state["mutated"] = True
         clicked, fatal, err = _try_direct_menu(sess, snap.app_name, step, extra, state["activated"])
@@ -136,6 +159,72 @@ def _check_post_press_password(sess: Any, snap: guard.BeforeSnapshot) -> StepOut
     return None
 
 
+def _poll_chromium_staged(
+    sess: Any, plan: Plan, snap: guard.BeforeSnapshot, app_id: str, *,
+    overall_deadline: float, staged_fn: StagedFn,
+    pause: Callable[[float], None], clock: Callable[[], float],
+) -> tuple[str | None, StepOutcome | None]:
+    """Poll the browser tree (for password / up-to-date) and `relaunch.staged()` until ready or deadline."""
+    while True:
+        raw = sess.call("tree")
+        if raw.get("ok") is False:
+            err = str(raw.get("message") or raw.get("error") or "could not read app UI")
+            return None, StepOutcome(False, "failed", "wait_staged", False, f"Step wait_staged failed: {err}")
+        ax = prune_tree(raw, app_version=snap.version)
+        if ax.has_password_field or ax.security_agent_active:
+            return None, StepOutcome(
+                False, "stopped", "wait_staged", False,
+                f"{snap.app_name} is asking for your password; finish in {snap.app_name}.",
+            )
+        up_to_date = detect_not_offered(ax, plan.not_offered_phrases)
+        if up_to_date:
+            return None, StepOutcome(False, "not_offered", "wait_staged", False, f"{snap.app_name} is up to date ({up_to_date}).")
+        staged_ver = staged_fn(app_id, snap.bundle_path)
+        if staged_ver:
+            return staged_ver, None
+        if clock() >= overall_deadline:
+            return None, StepOutcome(False, "failed", "wait_staged", False, f"Timed out waiting for {snap.app_name} to download its update.")
+        pause(min(POLL_SLEEP_S, max(0.05, overall_deadline - clock())))
+
+
+def _run_chromium_relaunch(
+    store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot,
+    state: dict[str, Any], *,
+    overall_deadline: float,
+    on_step: Callable[[str], None],
+    staged_fn: StagedFn | None,
+    relaunch_fn: RelaunchFn | None,
+    pause: Callable[[float], None],
+    clock: Callable[[], float],
+) -> StepOutcome:
+    """Wait for Chromium's update to stage via `relaunch.staged()`, then tab-safely call `relaunch.relaunch()`."""
+    app_id = cu_policy.chromium_relaunch_id(snap.bundle_id)
+    if not app_id or staged_fn is None or relaunch_fn is None:
+        return StepOutcome(False, "failed", "wait_staged", False, f"No relaunch handler for {snap.app_name}.")
+    state["last_step"] = "wait_staged"
+    cu_store.update_run(store, run_id, step="wait_staged")
+    on_step("wait_staged")
+    with trace.span("inapp", "wait_staged", plan=plan.family, bundle_id=snap.bundle_id) as sp:
+        staged_ver, stop_out = _poll_chromium_staged(
+            sess, plan, snap, app_id, overall_deadline=overall_deadline, staged_fn=staged_fn, pause=pause, clock=clock,
+        )
+        if stop_out is not None:
+            if stop_out.status == "failed":
+                sp.fail(stop_out.reason)
+            else:
+                sp.set(outcome=stop_out.status)
+            return stop_out
+        sp.set(outcome="staged", staged_version=staged_ver or "")
+    state["last_step"] = "relaunch"
+    state["mutated"] = True
+    cu_store.update_run(store, run_id, step="relaunch")
+    on_step("relaunch")
+    with trace.span("inapp", "relaunch", plan=plan.family, bundle_id=snap.bundle_id) as sp:
+        ok_rel, msg_rel = relaunch_fn(app_id, snap.bundle_path)
+        sp.set(ok=ok_rel)
+        return StepOutcome(ok_rel, "ok" if ok_rel else "stopped", "relaunch", True, msg_rel)
+
+
 def run_plan_steps(
     store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot,
     state: dict[str, Any], *,
@@ -143,6 +232,8 @@ def run_plan_steps(
     on_step: Callable[[str], None],
     pause: Callable[[float], None],
     clock: Callable[[], float],
+    staged_fn: StagedFn | None = None,
+    relaunch_fn: RelaunchFn | None = None,
 ) -> StepOutcome:
     """Execute all steps in `plan` inside an active confirmed helper session."""
     step_keys = {s.name: s.sparkle_keys for s in plan.steps if plan.family == "sparkle" and s.sparkle_keys}
@@ -161,6 +252,12 @@ def run_plan_steps(
                 if out.status == "failed":
                     sp.fail(out.reason)
                 return out
+    if plan.post_action == "chromium_relaunch":
+        return _run_chromium_relaunch(
+            store, run_id, sess, plan, snap, state,
+            overall_deadline=overall_deadline, on_step=on_step,
+            staged_fn=staged_fn, relaunch_fn=relaunch_fn, pause=pause, clock=clock,
+        )
     if state["mutated"]:
         pw_stop = _check_post_press_password(sess, snap)
         if pw_stop is not None:

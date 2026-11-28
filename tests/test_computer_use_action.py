@@ -120,14 +120,14 @@ def test_update_in_app_server_guards_non_mac_mau_browser_conflict_and_demo(tmp_p
     apps_dir = tmp_path / "Applications"
     slack_bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap")
     word_bundle = _make_app(apps_dir / "Microsoft Word.app", bundle_id="com.microsoft.Word")
-    chrome_bundle = _make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome")
+    vivaldi_bundle = _make_app(apps_dir / "Vivaldi.app", bundle_id="com.vivaldi.Vivaldi")
     manual_bundle = _make_app(apps_dir / "Manual.app", bundle_id="com.example.manual")
     monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
 
     items = [
         Item(Source.MAC_APP, "com.tinyspeck.slackmacgap", "Slack", "4.40.0", "4.41.0", location=str(slack_bundle), self_updates=True),
         Item(Source.MAC_APP, "com.microsoft.Word", "Word", "16.80", "16.81", location=str(word_bundle), self_updates=True),
-        Item(Source.MAC_APP, "com.google.Chrome", "Chrome", "130.0", "131.0", location=str(chrome_bundle), self_updates=True, kind="browser"),
+        Item(Source.MAC_APP, "com.vivaldi.Vivaldi", "Vivaldi", "7.0", "7.1", location=str(vivaldi_bundle), self_updates=True, kind="browser"),
         Item(Source.MAC_APP, "com.example.manual", "Manual", "1.0", "2.0", location=str(manual_bundle), self_updates=False),
     ]
     st.save_snapshot([item_to_dict(i) for i in items], [])

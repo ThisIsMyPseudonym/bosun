@@ -123,6 +123,13 @@ def test_swift_and_python_browser_denylists_are_identical():
     python_browsers = {b.lower() for b in policy.BROWSER_BUNDLE_IDS}
     assert swift_browsers == python_browsers
 
+    m_t1 = re.search(r"tier1BrowserBundleIds\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
+    assert m_t1 is not None, "tier1BrowserBundleIds not found in Swift source"
+    swift_t1 = {b.lower() for b in re.findall(r'"([^"]+)"', m_t1.group(1))}
+    python_t1 = {b.lower() for b in policy.TIER1_BROWSER_BUNDLE_IDS}
+    assert swift_t1 == python_t1
+    assert swift_t1 < swift_browsers
+
 
 def test_swift_and_python_redacted_roles_and_editable_subrole_parity(tmp_path):
     src = _all_swift_source()
@@ -434,7 +441,9 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_pre_begin_ipc_on_m
 
         # 7. Target policy and reason enum enforced on `begin` before any dialog
         refused_cases = [
-            ("browser", "com.google.Chrome", "/Applications/Google Chrome.app", {"reason": "in_app_update"}, "target_refused"),
+            ("browser-record", "com.google.Chrome", "/Applications/Google Chrome.app", {"reason": "record_tree"}, "target_refused"),
+            ("browser-ai", "com.google.Chrome", "/Applications/Google Chrome.app", {"reason": "ai_in_app_update"}, "target_refused"),
+            ("browser-other", "com.vivaldi.Vivaldi", "/Applications/Vivaldi.app", {"reason": "in_app_update"}, "target_refused"),
             ("system", "com.example.App", "/System/Applications/Calculator.app", {"reason": "in_app_update"}, "target_refused"),
             ("libapple", "com.example.App", "/Library/Apple/Something.app", {"reason": "in_app_update"}, "target_refused"),
             ("appleid", "com.apple.TextEdit", "/Applications/TextEdit.app", {"reason": "in_app_update"}, "target_refused"),
@@ -1557,3 +1566,148 @@ print("ok")
     )
     assert run_res.returncode == 0, run_res.stderr
     assert run_res.stdout.strip() == "ok"
+
+
+def test_helper_swift_browser_tier1_allowance_refusals_and_web_area_redaction(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import plistlib
+
+    out = tmp_path / "BosunHelperBrowserTest"
+    _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG",))
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+
+    def make_app(dir_name: str, bid: str, display: str) -> Path:
+        app = apps_dir / dir_name
+        (app / "Contents").mkdir(parents=True)
+        (app / "Contents" / "Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleIdentifier": bid, "CFBundleDisplayName": display})
+        )
+        return app
+
+    chrome = make_app("Google Chrome.app", "com.google.Chrome", "Google Chrome")
+    brave = make_app("Brave Browser.app", "com.brave.Browser", "Brave Browser")
+    firefox = make_app("Firefox.app", "org.mozilla.firefox", "Firefox")
+    vivaldi = make_app("Vivaldi.app", "com.vivaldi.Vivaldi", "Vivaldi")
+
+    sock_dir = Path("/tmp") / f"bosun-swift-browser-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    key = protocol.new_launch_key()
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+
+    def make_env(tag: str, **extra: str) -> dict[str, str]:
+        return {
+            "PATH": base_path,
+            "BOSUN_TEST_APPS_DIR": str(apps_dir),
+            "BOSUN_TEST_STATE_DIR": str(tmp_path / f"st_{tag}"),
+            "BOSUN_TEST_DIALOG_ANSWER": "allow",
+            "BOSUN_TEST_COOLDOWN_SECONDS": "0",
+            **extra,
+        }
+
+    try:
+        # 1. Tier 1 browsers allowed for all 4 Tier 1 update reasons
+        for idx, (bid, bpath, reason) in enumerate([
+            ("com.google.Chrome", chrome, "in_app_update"),
+            ("com.brave.Browser", brave, "agent_in_app_update"),
+            ("org.mozilla.firefox", firefox, "assistant_in_app_update"),
+            ("com.google.Chrome", chrome, "offer_in_app_update"),
+        ]):
+            rc, replies = _run_compiled_session(
+                out,
+                sock_dir / f"allow_{idx}.sock",
+                key,
+                [
+                    protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=str(bpath), params={"reason": reason}),
+                    protocol.sign_request(key, verb="end", bundle_id=bid, bundle_path=str(bpath)),
+                ],
+                env=make_env(f"allow_{idx}"),
+            )
+            assert rc == 0 and len(replies) == 2
+            assert replies[0]["ok"] is True and replies[0]["confirmed"] is True, (bid, reason, replies[0])
+            assert replies[1] == {"ok": True, "ended": True}
+
+        # 2. Browsers ALWAYS refused for record_tree and ai_in_app_update (no dialog shown)
+        for bid, bpath in (("com.google.Chrome", chrome), ("com.brave.Browser", brave), ("org.mozilla.firefox", firefox)):
+            for bad_reason in ("record_tree", "ai_in_app_update"):
+                d_out = tmp_path / f"d_{bid}_{bad_reason}.json"
+                rc, replies = _run_compiled_session(
+                    out,
+                    sock_dir / f"refuse_{bid}_{bad_reason}.sock",
+                    key,
+                    [protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=str(bpath), params={"reason": bad_reason})],
+                    env=make_env(f"ref_{bid}_{bad_reason}", BOSUN_TEST_DIALOG_OUT=str(d_out)),
+                )
+                assert rc == 0 and len(replies) == 1
+                assert replies[0]["ok"] is False and replies[0]["error"] == "target_refused", (bid, bad_reason, replies[0])
+                assert not d_out.exists()
+
+        # 3. Non-Tier-1 browser (Vivaldi) refused even for in_app_update
+        d_viv = tmp_path / "d_vivaldi.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "refuse_vivaldi.sock",
+            key,
+            [protocol.sign_request(key, verb="begin", bundle_id="com.vivaldi.Vivaldi", bundle_path=str(vivaldi), params={"reason": "in_app_update"})],
+            env=make_env("ref_vivaldi", BOSUN_TEST_DIALOG_OUT=str(d_viv)),
+        )
+        assert rc == 0 and replies[0]["ok"] is False and replies[0]["error"] == "target_refused"
+        assert not d_viv.exists()
+
+        # 4. Inside a browser Tier 1 session, AXWebArea is NEVER returned and non-About windows are stripped
+        synthetic_tree = {
+            "windows": [
+                {
+                    "role": "AXWindow", "subrole": "AXStandardWindow", "title": "Private Bank - Mozilla Firefox",
+                    "enabled": True, "path": [0],
+                    "children": [
+                        {"role": "AXWebArea", "subrole": "", "title": "Bank Balance", "value": "secret", "enabled": True, "path": [0, 0], "children": [
+                            {"role": "AXStaticText", "subrole": "", "title": "", "value": "$999,999", "enabled": True, "path": [0, 0, 0], "children": []},
+                        ]},
+                    ],
+                },
+                {
+                    "role": "AXWindow", "subrole": "AXDialog", "title": "About Mozilla Firefox",
+                    "enabled": True, "path": [1],
+                    "children": [
+                        {"role": "AXWebArea", "subrole": "", "title": "Embedded Web", "value": "never-return", "enabled": True, "path": [1, 0], "children": []},
+                        {"role": "AXStaticText", "subrole": "", "title": "", "value": "133.0.0", "enabled": True, "path": [1, 1], "children": []},
+                        {"role": "AXButton", "subrole": "", "title": "Restart to Update Firefox", "identifier": "restart-update", "enabled": True, "actions": ["AXPress"], "path": [1, 2], "children": []},
+                    ],
+                },
+            ],
+            "sheets": [],
+        }
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "browser_tree.sock",
+            key,
+            [
+                protocol.sign_request(key, verb="begin", bundle_id="org.mozilla.firefox", bundle_path=str(firefox), params={"reason": "in_app_update"}),
+                protocol.sign_request(key, verb="tree", bundle_id="org.mozilla.firefox", bundle_path=str(firefox)),
+                protocol.sign_request(key, verb="end", bundle_id="org.mozilla.firefox", bundle_path=str(firefox)),
+            ],
+            env=make_env("browser_tree", BOSUN_TEST_SYNTHETIC_TREE_JSON=json.dumps(synthetic_tree)),
+        )
+        assert rc == 0 and len(replies) == 3
+        assert replies[0]["ok"] is True
+        tree_reply = replies[1]
+        assert tree_reply["ok"] is True
+        blob = json.dumps(tree_reply)
+        assert "AXWebArea" not in blob
+        assert "Private Bank" not in blob
+        assert "Bank Balance" not in blob
+        assert "never-return" not in blob
+        assert len(tree_reply["windows"]) == 1
+        assert tree_reply["windows"][0]["title"] == "About Mozilla Firefox"
+        child_roles = [c["role"] for c in tree_reply["windows"][0]["children"]]
+        assert "AXWebArea" not in child_roles
+        assert "AXButton" in child_roles
+    finally:
+        for p in sock_dir.iterdir():
+            p.unlink(missing_ok=True)
+        sock_dir.rmdir()

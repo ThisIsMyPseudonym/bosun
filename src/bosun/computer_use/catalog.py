@@ -1,0 +1,156 @@
+"""Frozen data definitions for Tier 1 scripted in-app update plans per app family."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from . import policy
+
+DEFAULT_NOT_OFFERED_PHRASES: tuple[str, ...] = (
+    "you're up to date",
+    "you are up to date",
+    "already up to date",
+    "is up to date",
+    "newest version available",
+    "latest version",
+    "no updates available",
+    "no update available",
+    "up-to-date",
+)
+
+
+@dataclass(frozen=True)
+class Step:
+    """One bounded scripted UI step matched strictly by role, title, or identifier against a pruned tree."""
+
+    name: str
+    action: Literal["menu", "press"]
+    role: str
+    titles: tuple[str, ...]
+    identifiers: tuple[str, ...] = ()
+    section: Literal["menu_bar", "windows", "sheets", "menu_extras", ""] = "windows"
+    timeout_s: float = 30.0
+    optional: bool = False
+    mutates: bool = False
+    sparkle_keys: tuple[str, ...] = ()
+    menu_roots: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Plan:
+    """A fixed Tier 1 update sequence for one app family."""
+
+    family: str
+    steps: tuple[Step, ...]
+    timeout_s: float = 600.0
+    not_offered_phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES
+    post_action: Literal["", "chromium_relaunch"] = ""
+
+
+SPARKLE_PLAN = Plan(
+    family="sparkle",
+    timeout_s=600.0,
+    steps=(
+        Step(
+            name="open_check",
+            action="menu",
+            role="AXMenuItem",
+            titles=("Check for Updates…", "Check for Updates...", "Check for Updates"),
+            section="menu_bar",
+            timeout_s=30.0,
+            sparkle_keys=("Check for Updates…", "Check for Updates..."),
+        ),
+        Step(
+            name="install_update",
+            action="press",
+            role="AXButton",
+            titles=("Install Update", "Download and Install", "Update"),
+            identifiers=("install-update",),
+            section="windows",
+            timeout_s=60.0,
+            optional=True,
+            mutates=True,
+            sparkle_keys=("Install Update",),
+        ),
+        Step(
+            name="install_and_relaunch",
+            action="press",
+            role="AXButton",
+            titles=("Install and Relaunch", "Restart and Install", "Relaunch"),
+            identifiers=("install-relaunch",),
+            section="windows",
+            timeout_s=540.0,
+            mutates=True,
+            sparkle_keys=("Install and Relaunch",),
+        ),
+    ),
+)
+
+SQUIRREL_PLAN = Plan(
+    family="squirrel",
+    timeout_s=600.0,
+    steps=(
+        Step(
+            name="open_check",
+            action="menu",
+            role="AXMenuItem",
+            titles=("Check for Updates…", "Check for Updates...", "Check for Updates"),
+            section="menu_bar",
+            timeout_s=30.0,
+            optional=True,
+            menu_roots=("Code",),
+        ),
+        Step(
+            name="restart_to_update",
+            action="menu",
+            role="AXMenuItem",
+            titles=(
+                "Restart to Update",
+                "Restart to Update…",
+                "Restart to Update...",
+                "Restart to Install Update",
+                "Install Update",
+            ),
+            section="menu_bar",
+            timeout_s=570.0,
+            mutates=True,
+            menu_roots=("Code",),
+        ),
+    ),
+)
+
+CHROMIUM_PLAN = Plan(
+    family="chromium",
+    timeout_s=600.0,
+    post_action="chromium_relaunch",
+    steps=(
+        Step(
+            name="open_about",
+            action="menu",
+            role="AXMenuItem",
+            titles=("About Google Chrome", "About Brave", "About Brave Browser"),
+            section="menu_bar",
+            timeout_s=30.0,
+            menu_roots=("Chrome", "Google Chrome", "Brave", "Brave Browser"),
+        ),
+    ),
+)
+
+
+def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Plan | None:
+    """Return the Tier 1 scripted update plan for `bundle_id`, or None when unsupported or excluded."""
+    bid = bundle_id.strip()
+    if not bid:
+        return None
+    if policy.is_apple_bundle(bid) or policy.is_mau_app(bid):
+        return None
+    if policy.is_chromium(bid):
+        return CHROMIUM_PLAN
+    if policy.is_browser(bid, kind):
+        return None
+    if policy.is_squirrel(bid):
+        return SQUIRREL_PLAN
+    if is_sparkle:
+        return SPARKLE_PLAN
+    return None
