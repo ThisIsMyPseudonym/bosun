@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import plistlib
+import stat
+from pathlib import Path
+
+import pytest
 
 from bosun import launcher, machine, proc
 
@@ -30,8 +35,9 @@ def test_helper_rebuilds_only_when_source_hash_changes_and_skips_off_mac(tmp_pat
     monkeypatch.setattr(launcher, "swiftc", lambda: "/usr/bin/swiftc")
     monkeypatch.setattr(proc, "run", fake_run)
 
-    # First build creates Bosun Helper.app, ad-hoc signs it, and records helper.sha256 + binary.sha256
-    assert launcher.ensure_helper(app) == ""
+    # First build creates Bosun Helper.app, ad-hoc signs it, and records markers outside the bundle in a 0700 dir
+    data_dir = tmp_path / "data"
+    assert launcher.ensure_helper(app, data_dir=data_dir) == ""
     helper_app = app / "Contents" / "Helpers" / "Bosun Helper.app"
     binary = helper_app / "Contents" / "MacOS" / "bosun-helper"
     plist_path = helper_app / "Contents" / "Info.plist"
@@ -42,20 +48,27 @@ def test_helper_rebuilds_only_when_source_hash_changes_and_skips_off_mac(tmp_pat
     assert info["LSUIElement"] is True
     assert len(compiles) == 1 and len(signs) == 1
     assert "--sign" in signs[0] and "-" in signs[0] and "com.bosun.helper" in signs[0]
+    # Markers must live outside the signed bundle in a 0700 state directory (never in Contents/Resources)
+    assert not (helper_app / "Contents" / "Resources" / "helper.sha256").exists()
+    assert not (helper_app / "Contents" / "Resources" / "binary.sha256").exists()
+    state_dir = launcher.helper_state_dir(data_dir)
+    assert stat.S_IMODE(os.lstat(state_dir).st_mode) == 0o700
+    assert (state_dir / "helper.sha256").is_file()
+    assert (state_dir / "binary.sha256").is_file()
 
     # Second call with same source hash skips rebuild so TCC code-hash grant survives
-    assert launcher.ensure_helper(app) == ""
+    assert launcher.ensure_helper(app, data_dir=data_dir) == ""
     assert len(compiles) == 1 and len(signs) == 1
 
     # Tampering with the binary on disk triggers a rebuild from repo source
     binary.write_bytes(b"tampered-macho")
-    assert launcher.ensure_helper(app) == ""
+    assert launcher.ensure_helper(app, data_dir=data_dir) == ""
     assert len(compiles) == 2 and len(signs) == 2
     assert binary.read_bytes() == b"fake-macho"
 
     # Changed source hash triggers rebuild
     monkeypatch.setattr(launcher, "helper_source_hash", lambda: "new-hash")
-    assert launcher.ensure_helper(app) == ""
+    assert launcher.ensure_helper(app, data_dir=data_dir) == ""
     assert len(compiles) == 3 and len(signs) == 3
 
 
@@ -132,3 +145,25 @@ def test_helper_client_refuses_stale_or_tampered_installed_helper(tmp_path, monk
 
     with pytest.raises(helper.HelperUnavailable, match="does not match"):
         helper.call(tmp_path, "trusted", run=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ran stale helper")))
+
+
+def test_built_helper_bundle_passes_codesign_verify_strict_deep_on_mac(tmp_path, monkeypatch):
+    if not machine.IS_MAC or not launcher.swiftc() or not Path("/usr/bin/codesign").exists():
+        pytest.skip("swiftc and codesign on macOS not available")
+
+    app = tmp_path / "Bosun.app"
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(launcher, "MAC_APP", app)
+    err = launcher.ensure_helper(app, data_dir=data_dir)
+    assert err == ""
+
+    bundle = launcher.helper_app(app)
+    res_dir = bundle / "Contents" / "Resources"
+    assert not list(res_dir.glob("*.sha256")) if res_dir.exists() else True
+    state_dir = launcher.helper_state_dir(data_dir)
+    assert stat.S_IMODE(os.lstat(state_dir).st_mode) == 0o700
+    assert (state_dir / "helper.sha256").is_file()
+    assert (state_dir / "binary.sha256").is_file()
+
+    verify = proc.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", str(bundle)], timeout=60)
+    assert verify.ok, f"codesign verify failed: {verify.stderr}"

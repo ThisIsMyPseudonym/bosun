@@ -75,10 +75,13 @@ def test_real_probe_helper_trust_is_read_only_never_prompts_and_detects_hash_mis
     assert not never_dir.exists()
 
     # Matching hash: calls helper with prompt=False ONLY (never prompts TCC!)
-    (hbundle / "Contents" / "Resources" / "helper.sha256").write_text(launcher.helper_source_hash(), encoding="utf-8")
-    (hbundle / "Contents" / "Resources" / "binary.sha256").write_text(
+    state_dir = launcher.helper_state_dir(tmp_path / "existing-data")
+    state_dir.mkdir(parents=True, mode=0o700)
+    (state_dir / "helper.sha256").write_text(launcher.helper_source_hash(), encoding="utf-8")
+    (state_dir / "binary.sha256").write_text(
         hashlib.sha256(binary.read_bytes()).hexdigest(), encoding="utf-8"
     )
+    s_with_data = type(s)(**{**s.__dict__, "data_dir": tmp_path / "existing-data"})
     seen: list[tuple] = []
 
     def fake_call(data_dir, verb, **kw):
@@ -86,7 +89,7 @@ def test_real_probe_helper_trust_is_read_only_never_prompts_and_detects_hash_mis
         return {"ok": True, "trusted": True}
 
     monkeypatch.setattr(helper, "call", fake_call)
-    assert probe.helper_trust(s) == {"installed": True, "trusted": True, "hash_changed": False}
+    assert probe.helper_trust(s_with_data) == {"installed": True, "trusted": True, "hash_changed": False}
     assert seen == [("trusted", {"params": {"prompt": False}})]
     assert not never_dir.exists()
 
@@ -95,5 +98,5 @@ def test_real_probe_helper_trust_is_read_only_never_prompts_and_detects_hash_mis
         raise helper.HelperTimeout("timed out")
 
     monkeypatch.setattr(helper, "call", fail_call)
-    res = probe.helper_trust(s)
+    res = probe.helper_trust(s_with_data)
     assert res["installed"] is True and res["trusted"] is False and "timed out" in res["error"]

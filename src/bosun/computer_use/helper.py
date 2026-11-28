@@ -303,7 +303,7 @@ def call(
     binary = app / "Contents" / "MacOS" / "bosun-helper"
     if not app.is_dir() or not binary.is_file() or binary.is_symlink():
         raise HelperUnavailable("Bosun Helper.app is not installed; run `uv run bosun install-launcher`")
-    if helper_app is None and not launcher.helper_up_to_date(launcher.MAC_APP):
+    if helper_app is None and not launcher.helper_up_to_date(launcher.MAC_APP, data_dir=data_dir):
         raise HelperUnavailable("Bosun Helper.app does not match this Bosun version; run `uv run bosun install-launcher`")
     attempts = max(1, retries)
     for attempt in range(attempts):

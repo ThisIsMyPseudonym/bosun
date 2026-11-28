@@ -124,7 +124,7 @@ class Probe:
         binary = bundle / "Contents" / "MacOS" / "bosun-helper"
         if binary.is_symlink() or not binary.is_file() or not (bundle / "Contents" / "Info.plist").is_file():
             return {"installed": False, "trusted": False, "hash_changed": False}
-        if not launcher.helper_up_to_date():
+        if not launcher.helper_up_to_date(data_dir=s.data_dir):
             return {"installed": True, "trusted": False, "hash_changed": True}
         try:
             res = helper.call(s.data_dir, "trusted", params={"prompt": False})
