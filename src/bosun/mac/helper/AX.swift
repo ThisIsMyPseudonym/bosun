@@ -120,12 +120,12 @@ func serializeNode(
     let role = axString(el, kAXRoleAttribute)
     let subrole = axString(el, kAXSubroleAttribute)
     let title = shortTitle(el)
-    let identifier = shortIdentifier(el)
     let enabled = axBool(el, kAXEnabledAttribute)
-    // Never read AXValue (or descend into content) for redacted roles or editable subroles.
+    // Never read AXIdentifier, AXValue, or descend into content for redacted roles or editable subroles.
     if isRedactedNode(role: role, subrole: subrole) {
-        return ["role": role, "subrole": subrole, "title": title, "identifier": identifier, "enabled": enabled]
+        return ["role": role, "subrole": subrole, "title": title, "enabled": enabled]
     }
+    let identifier = shortIdentifier(el)
     let rawVal = axString(el, kAXValueAttribute)
     let value = rawVal.count > maxValueChars ? String(rawVal.prefix(maxValueChars)) : rawVal
     var childrenOut: [[String: Any]] = []

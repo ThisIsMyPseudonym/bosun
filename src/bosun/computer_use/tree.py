@@ -280,7 +280,6 @@ def _prune_node(
     role = _clean_text(raw.get("role"), max_chars=MAX_ROLE_CHARS)
     subrole = _clean_text(raw.get("subrole"), max_chars=MAX_ROLE_CHARS)
     title = _clean_text(raw.get("title"), max_chars=state.max_title_chars)
-    identifier = _clean_text(raw.get("identifier"), max_chars=MAX_IDENTIFIER_CHARS)
     raw_enabled = raw.get("enabled")
     enabled = raw_enabled if isinstance(raw_enabled, bool) else True
     actions = _clean_actions(raw.get("actions"))
@@ -293,10 +292,11 @@ def _prune_node(
 
     if is_redacted_role(role, subrole):
         return AxNode(
-            id=eid, role=role, subrole=subrole, title=title, identifier=identifier,
+            id=eid, role=role, subrole=subrole, title=title, identifier="",
             value="", enabled=enabled, actions=actions, root=root, path=path, children=(),
         )
 
+    identifier = _clean_text(raw.get("identifier"), max_chars=MAX_IDENTIFIER_CHARS)
     value = _clean_text(raw.get("value"), max_chars=state.max_value_chars, drop_over_cap=True)
     children = _prune_children(raw.get("children"), root=root, depth=depth, parent_path=path, state=state)
     return AxNode(

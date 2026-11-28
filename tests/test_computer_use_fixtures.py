@@ -67,6 +67,8 @@ def _check_redacted_roles(rel_path: str, tree: AxTree) -> list[str]:
     errs: list[str] = []
     for node in tree.flat():
         if is_redacted_role(node.role, node.subrole):
+            if node.identifier:
+                errs.append(f"{rel_path}:{node.id}: non-empty identifier on sensitive role {node.role}")
             if node.value:
                 errs.append(f"{rel_path}:{node.id}: non-empty value on sensitive role {node.role}")
             if node.children:
@@ -150,7 +152,7 @@ def test_ax_fixture_hygiene_rejects_paths_usernames_tokens_emails_screenshots_an
                             "role": "AXSecureTextField",
                             "subrole": "",
                             "title": "Password",
-                            "identifier": "",
+                            "identifier": "leaked-pw-id",
                             "value": "leaked-pw",
                             "enabled": True,
                             "actions": [],
@@ -178,6 +180,7 @@ def test_ax_fixture_hygiene_rejects_paths_usernames_tokens_emails_screenshots_an
     assert "base64 png" in joined
     assert "control or bidi" in joined
     assert "sensitive role" in joined
+    assert "identifier on sensitive role" in joined
 
 
 def test_all_ax_fixtures_pass_hygiene_and_cover_every_updater_family_and_state():

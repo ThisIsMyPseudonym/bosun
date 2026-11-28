@@ -144,7 +144,7 @@ def test_prune_assigns_short_ids_drops_long_free_text_strips_sensitive_roles_and
     assert pruned.truncated is False
 
     rendered = pruned.to_json()
-    for secret in ("supersecret123", "leak-child", "private search query", "draft message content",
+    for secret in ("supersecret123", "pw-input", "leak-child", "private search query", "draft message content",
                    "page body", "web-child-secret", "combo-secret-entry", "combo-child-secret", "ghp_"):
         assert secret not in rendered
 
@@ -159,6 +159,7 @@ def test_prune_assigns_short_ids_drops_long_free_text_strips_sensitive_roles_and
     assert "[redacted]" in by_role["AXWindow"].title
     assert by_role["AXWindow"].identifier == "main-win"
     for sensitive in REDACTED_VALUE_ROLES:
+        assert by_role[sensitive].identifier == ""
         assert by_role[sensitive].value == ""
         assert by_role[sensitive].children == ()
 
@@ -192,6 +193,7 @@ def test_prune_redacts_combobox_and_editable_subroles():
                     {
                         "role": "AXComboBox",
                         "title": "Address",
+                        "identifier": "combo-secret-id",
                         "value": "secret-combo-text",
                         "children": [{"role": "AXStaticText", "value": "combo-nested"}],
                     },
@@ -199,6 +201,7 @@ def test_prune_redacts_combobox_and_editable_subroles():
                         "role": "AXGroup",
                         "subrole": "AXEditableText",
                         "title": "Editable Group",
+                        "identifier": "editable-secret-id",
                         "value": "secret-editable-text",
                         "children": [{"role": "AXStaticText", "value": "editable-nested"}],
                     },
@@ -223,8 +226,10 @@ def test_prune_redacts_combobox_and_editable_subroles():
     rendered = pruned.to_json()
     for leaked in (
         "secret-combo-text",
+        "combo-secret-id",
         "combo-nested",
         "secret-editable-text",
+        "editable-secret-id",
         "editable-nested",
         "secret-rich-text",
         "rich-nested",
@@ -232,6 +237,7 @@ def test_prune_redacts_combobox_and_editable_subroles():
     ):
         assert leaked not in rendered
     for child in pruned.windows[0].children:
+        assert child.identifier == ""
         assert child.value == ""
         assert child.children == ()
 
