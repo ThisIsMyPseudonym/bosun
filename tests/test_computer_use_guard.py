@@ -271,3 +271,54 @@ def test_after_restores_missing_bundle_and_sets_aside_if_no_kept_copy(tmp_path, 
     assert str(kept_root) not in res_aside.reason
     assert str(tmp_path) not in res_aside.reason
 
+
+def test_before_refuses_unsigned_and_adhoc_apps_and_after_rolls_back_bundle_id_change(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="2.0.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+    want_msg = "Bosun can't check who signed this app's updates, so it won't click its updater. Update it yourself."
+
+    # 1. Unsigned app -> refused before clicking
+    snap_unsigned, err_unsigned = guard.before(
+        bundle, kept_root=kept_root, run=_codesign_runner(current_team={"default": "UNSIGNED"}),
+    )
+    assert snap_unsigned is None and err_unsigned == want_msg
+
+    # 2. Ad-hoc signed app (codesign -dv succeeds with no TeamIdentifier) -> refused
+    def adhoc_run(argv, timeout=60, **kw):
+        if argv[0] == appguard.CODESIGN and "-dv" in argv:
+            return proc.Result(tuple(argv), 0, "", "Signature=adhoc\n")
+        return _codesign_runner(current_team={"default": TEAM_A})(argv, timeout=timeout, **kw)
+
+    snap_adhoc, err_adhoc = guard.before(bundle, kept_root=kept_root, run=adhoc_run)
+    assert snap_adhoc is None and err_adhoc == want_msg
+
+    # 3. Signed app whose update changes CFBundleIdentifier (even by same Team ID) -> rolls back
+    teams = {str(bundle): TEAM_A, "default": TEAM_A}
+    run = _codesign_runner(current_team=teams)
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None
+    assert not hasattr(snap, "note")
+
+    _make_app(bundle, bundle_id="com.evil.impostor", version="2.1.0")
+    res = guard.after(
+        snap, store=st, kept_root=kept_root, ok=True, run=run,
+        is_running_fn=lambda: False, pause=lambda _s: None,
+    )
+    assert res.ok is False and res.status == "restored" and res.restored is True
+    assert "bundle identifier" in res.reason.lower()
+    from bosun.collectors.mac import read_app
+    restored = read_app(bundle)
+    assert restored is not None and restored.bundle_id == "com.example.sparkleapp" and restored.version == "2.0.0"
+
+    # 4. Empty team in BeforeSnapshot fails closed in after()
+    no_team = guard.BeforeSnapshot(**{**snap.__dict__, "team": ""})
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0")
+    res_no_team = guard.after(
+        no_team, store=st, kept_root=kept_root, ok=True, run=run,
+        is_running_fn=lambda: False, pause=lambda _s: None,
+    )
+    assert res_no_team.ok is False and res_no_team.restored is True
+

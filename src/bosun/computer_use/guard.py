@@ -33,6 +33,7 @@ GATEKEEPER_RETRY_S = 8
 DEFAULT_QUIT_WAIT_S = 15.0
 DEFAULT_LAUNCH_WAIT_S = 20.0
 POLL_INTERVAL_S = 0.5
+NO_SIGNER_MSG = "Bosun can't check who signed this app's updates, so it won't click its updater. Update it yourself."
 
 RunFn = Callable[..., proc.Result]
 ReadFn = Callable[[Path], App | None]
@@ -54,7 +55,6 @@ class BeforeSnapshot:
     authority: str
     deep_passed: bool
     kept_copy: Path | None
-    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,23 +127,17 @@ def _validate_before_bundle(bundle_path: Path | str, app_name: str, home: Path |
     return path, ""
 
 
-def _resolve_before_signer(path: Path, name: str, run: RunFn) -> tuple[appguard.Signer | None, str, str]:
-    """Return `(verified_signer, note, error)`. Error is non-empty only when `codesign` itself failed."""
+def _resolve_before_signer(path: Path, name: str, run: RunFn) -> tuple[appguard.Signer | None, str]:
+    """Return `(verified_signer, error)`. Refuses unsigned, ad-hoc, or unverifiable bundles (fail-closed)."""
     who, known = appguard.described(path, run)
     if not known:
-        return None, "", (
+        return None, (
             f"Not run: Bosun could not read who signed {name}, so it could not check the update against it. "
             "Nothing was changed."
         )
-    if who is None:
-        return None, f"Updating without developer check: {name} had no developer signature to compare with.", ""
-    if not appguard.signed_by(path, who.team, run):
-        note = (
-            f"Updating without developer check: the signature of {name} could not be tied to a developer "
-            "(an App Store app, or a damaged signature)."
-        )
-        return None, note, ""
-    return who, "", ""
+    if who is None or not who.team or not appguard.signed_by(path, who.team, run):
+        return None, NO_SIGNER_MSG
+    return who, ""
 
 
 def before(
@@ -159,10 +153,10 @@ def before(
     if was is None or not was.bundle_id:
         return None, f"Not run: could not read Info.plist for {app_name or path.stem}."
     name = app_name or was.name or path.stem
-    who, note, sig_err = _resolve_before_signer(path, name, run_fn)
-    if sig_err:
-        return None, sig_err
-    deep_passed = who is not None and appguard.assess(path, run_fn) == ""
+    who, sig_err = _resolve_before_signer(path, name, run_fn)
+    if sig_err or who is None:
+        return None, sig_err or NO_SIGNER_MSG
+    deep_passed = appguard.assess(path, run_fn) == ""
     copy: Path | None = None
     try:
         appguard.prune(kept_root)
@@ -171,8 +165,7 @@ def before(
         log.warning("could not keep a copy of %s %s before in-app update: %s", name, was.version, exc)
     return BeforeSnapshot(
         bundle_path=path, bundle_id=was.bundle_id, app_name=name, version=was.version, build=was.build,
-        team=who.team if who else "", authority=who.authority if who else "",
-        deep_passed=deep_passed, kept_copy=copy, note=note,
+        team=who.team, authority=who.authority, deep_passed=deep_passed, kept_copy=copy,
     ), ""
 
 
@@ -233,7 +226,7 @@ def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx)
 
 def _verify_signature_and_gatekeeper(snap: BeforeSnapshot, run: RunFn, pause: Callable[[float], None]) -> str:
     if not snap.team:
-        return ""
+        return f"Stopped: Bosun has no reference developer signature for {snap.app_name}."
     if not appguard.signed_by(snap.bundle_path, snap.team, run, deep=snap.deep_passed):
         claims = appguard.signer(snap.bundle_path, run)
         return (
@@ -267,6 +260,14 @@ def _judge_after(snap: BeforeSnapshot, ctx: _AfterCtx, *, ok: bool, mutated: boo
     now_app = ctx.read(snap.bundle_path)
     if now_app is None:
         return _rollback(snap, f"Stopped: the updated {snap.app_name} bundle could not be read.", "", ctx)
+    if now_app.bundle_id != snap.bundle_id:
+        return _rollback(
+            snap,
+            f"Stopped: the updated {snap.app_name} changed bundle identifier from {snap.bundle_id} "
+            f"to {now_app.bundle_id or 'none'}.",
+            now_app.version,
+            ctx,
+        )
     sig_err = _verify_signature_and_gatekeeper(snap, ctx.run, ctx.pause)
     if sig_err:
         return _rollback(snap, sig_err, now_app.version, ctx)
