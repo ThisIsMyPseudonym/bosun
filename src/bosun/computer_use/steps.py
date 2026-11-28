@@ -8,7 +8,7 @@ from typing import Any
 
 from .. import trace
 from ..store import Store
-from . import guard, store as cu_store
+from . import guard, helper as cu_helper, store as cu_store
 from .plans import MatchResult, Plan, Step, match_step, sparkle_localized_map
 from .tree import AxTree, prune_tree
 
@@ -71,7 +71,7 @@ def _eval_tree(
     install_steps = tuple((s, localized.get(s.name, ())) for s in plan.steps if s.mutates)
     m = match_step(ax, step, extra_titles=extra, not_offered_phrases=plan.not_offered_phrases, install_steps=install_steps)
     if m.outcome == "password":
-        return StepOutcome(False, "stopped", step.name, mutated, f"{snap.app_name} is asking for your password: finish in {snap.app_name}.")
+        return StepOutcome(False, "stopped", step.name, mutated, f"{snap.app_name} is asking for your password; finish in {snap.app_name}.")
     if m.outcome == "not_offered" and not mutated:
         return StepOutcome(False, "not_offered", step.name, mutated, f"{snap.app_name} is up to date ({m.reason}).")
     if m.outcome == "modal_blocked":
@@ -119,6 +119,23 @@ def _run_one_step(
         pause(min(POLL_SLEEP_S, max(0.05, step_deadline - clock())))
 
 
+def _check_post_press_password(sess: Any, snap: guard.BeforeSnapshot) -> StepOutcome | None:
+    """Read the tree once more after the final mutating press to detect a password prompt before closing."""
+    try:
+        raw = sess.call("tree")
+    except cu_helper.HelperError:
+        return None
+    if not isinstance(raw, dict) or raw.get("ok") is False:
+        return None
+    ax = prune_tree(raw, app_version=snap.version)
+    if ax.has_password_field or ax.security_agent_active:
+        return StepOutcome(
+            False, "stopped", "post_press", True,
+            f"{snap.app_name} is asking for your password; finish this update yourself.",
+        )
+    return None
+
+
 def run_plan_steps(
     store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot,
     state: dict[str, Any], *,
@@ -144,4 +161,8 @@ def run_plan_steps(
                 if out.status == "failed":
                     sp.fail(out.reason)
                 return out
+    if state["mutated"]:
+        pw_stop = _check_post_press_password(sess, snap)
+        if pw_stop is not None:
+            return pw_stop
     return StepOutcome(True, "ok", str(state["last_step"]), bool(state["mutated"]), "")

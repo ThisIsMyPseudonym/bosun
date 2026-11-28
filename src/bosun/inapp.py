@@ -41,6 +41,7 @@ log = logging.getLogger(__name__)
 POLL_SLEEP_S = cu_steps.POLL_SLEEP_S
 LAUNCH_WAIT_S = 15.0
 RESTART_WAIT_S = 20.0
+BUNDLE_STABLE_S = 3.0
 
 _RUN_LOCK = threading.Lock()
 _ACTIVE: dict[str, Any] | None = None
@@ -75,7 +76,7 @@ class _RunnerDeps:
     clock: Callable[[], float]
     now: Callable[[], float]
     home: Path | None = None
-    restart_wait_s: float = RESTART_WAIT_S
+    restart_wait_s: float | None = None
 
 
 def is_busy() -> bool:
@@ -137,14 +138,42 @@ def _ensure_running(bundle_path: Path, deps: _RunnerDeps) -> tuple[bool, bool, s
     return alive, True, "" if alive else f"{bundle_path.stem} did not start in time."
 
 
-def _wait_for_version_change(snap: guard.BeforeSnapshot, deps: _RunnerDeps) -> None:
-    end = deps.clock() + deps.restart_wait_s
+def _plist_mtime_ns(bundle_path: Path) -> int:
+    try:
+        return (bundle_path / "Contents" / "Info.plist").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _wait_for_install_completion(
+    snap: guard.BeforeSnapshot, overall_deadline: float, deps: _RunnerDeps,
+) -> str:
+    """Poll up to the plan deadline until a changed bundle exists and stays stable; wait through missing/mid-swap."""
+    now_t = deps.clock()
+    end = overall_deadline if deps.restart_wait_s is None else min(overall_deadline, now_t + deps.restart_wait_s)
+    need_stable = BUNDLE_STABLE_S if end > now_t else 0.0
+    last_sig: tuple[str, str, str, int] | None = None
+    stable_since: float | None = None
     while True:
-        cur = deps.read_app(snap.bundle_path)
-        if cur is not None and app_is_newer(cur.version, snap.version, snap.build):
-            return
-        if deps.clock() >= end:
-            return
+        exists = snap.bundle_path.exists() or snap.bundle_path.is_symlink()
+        cur = deps.read_app(snap.bundle_path) if exists else None
+        if cur is None:
+            last_sig, stable_since = None, None
+            if deps.clock() >= end:
+                return "mid_swap"
+        else:
+            changed = (cur.bundle_id != snap.bundle_id) or app_is_newer(cur.version, snap.version, snap.build)
+            if changed:
+                sig = (cur.bundle_id, cur.version, cur.build, _plist_mtime_ns(snap.bundle_path))
+                now_t = deps.clock()
+                if sig != last_sig:
+                    last_sig, stable_since = sig, now_t
+                if need_stable <= 0.0 or (stable_since is not None and now_t - stable_since >= need_stable) or now_t >= end:
+                    return "changed"
+            else:
+                last_sig, stable_since = None, None
+                if deps.clock() >= end:
+                    return "timeout_unchanged"
         deps.pause(min(POLL_SLEEP_S, max(0.05, end - deps.clock())))
 
 
@@ -168,7 +197,8 @@ def _finalize(
 
 def _after_steps(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
-    step_out: cu_steps.StepOutcome, *, version_wanted: str, launched_by_bosun: bool, deps: _RunnerDeps,
+    step_out: cu_steps.StepOutcome, *,
+    version_wanted: str, launched_by_bosun: bool, overall_deadline: float, deps: _RunnerDeps,
 ) -> RunOutcome:
     if step_out.status in ("not_offered", "stopped"):
         if step_out.status == "not_offered" and version_wanted and not step_out.mutated:
@@ -182,8 +212,15 @@ def _after_steps(
         )
     cu_store.update_run(store, run_id, step="after_check")
     _update_active(step="after_check")
-    if step_out.ok or step_out.helper_died:
-        _wait_for_version_change(snap, deps)
+    wait_state = "changed"
+    if step_out.mutated and (step_out.ok or step_out.helper_died):
+        wait_state = _wait_for_install_completion(snap, overall_deadline, deps)
+    if wait_state == "mid_swap":
+        return _finalize(
+            store, tr, run_id, plan_name=plan.family, step="after_check", version_before=snap.version,
+            version_after="", status="partial", restored=False,
+            reason=f"{snap.app_name} is still installing; check back after it finishes.", now_fn=deps.now,
+        )
     with trace.span("inapp", "after_check", plan=plan.family, bundle_id=snap.bundle_id) as sp:
         res = guard.after(
             snap, store=store, kept_root=guard.kept_root_for(data_dir), ok=step_out.ok, mutated=step_out.mutated,
@@ -256,7 +293,8 @@ def _execute_in_session(
         )
     return _after_steps(
         store, data_dir, run_id, tr, plan, snap, step_out,
-        version_wanted=version_wanted, launched_by_bosun=launched_by_bosun, deps=deps,
+        version_wanted=version_wanted, launched_by_bosun=launched_by_bosun,
+        overall_deadline=overall_deadline, deps=deps,
     )
 
 
@@ -266,7 +304,7 @@ def run_tier1(
     open_session_fn: OpenSessionFn | None = None, run_cmd: Callable[..., proc.Result] | None = None,
     read_app_fn: Callable[[Path], App | None] | None = None, launch_bg_fn: LaunchFn | None = None,
     pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-    now_fn: Callable[[], float] = time.time, home: Path | None = None, restart_wait_s: float = RESTART_WAIT_S,
+    now_fn: Callable[[], float] = time.time, home: Path | None = None, restart_wait_s: float | None = None,
 ) -> RunOutcome:
     """Execute a Tier 1 scripted in-app update with single-run lock, before/after guard, and tracing."""
     deps = _RunnerDeps(open_session_fn or cu_helper.open_session, run_cmd or proc.run, read_app_fn or read_app,

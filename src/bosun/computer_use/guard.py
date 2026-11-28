@@ -346,6 +346,11 @@ def _judge_after(
         return AfterResult(ok=False, status=status, version_after=now_app.version, restored=False, reason=why)
     if not newer:
         staging.discard_copy(snap.kept_copy)
+        if mutated:
+            return AfterResult(
+                ok=False, status="partial", version_after=now_app.version, restored=False,
+                reason=f"{snap.app_name} is still installing (still {now_app.version}); check back after it finishes.",
+            )
         return AfterResult(
             ok=False, status="not_offered", version_after=now_app.version, restored=False,
             reason=f"{snap.app_name} is still {now_app.version}. Its updater may not offer the newer version yet.",

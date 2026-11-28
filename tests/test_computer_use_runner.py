@@ -185,6 +185,7 @@ def test_sparkle_tier1_happy_path_single_session_and_background_launch(tmp_path,
             run_cmd=_fake_codesign({"default": TEAM_A}, running=running_apps),
             launch_bg_fn=fake_launch,
             pause=lambda _s: None,
+            restart_wait_s=0.0,
         )
     finally:
         trace.configure(None)
@@ -752,3 +753,115 @@ def test_helper_error_after_mutating_press_still_runs_after_check_and_rollback(t
     )
     assert out3.ok is True and out3.status == "ok" and out3.version_after == "2.1.0"
     assert sessions3[0].exited is True
+
+
+def test_slow_install_mid_swap_wait_timeout_partial_and_post_press_password_prompt(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    bundle = _make_app(
+        apps_dir / "SparkleApp.app",
+        bundle_id="com.example.sparkleapp",
+        version="2.0.0",
+        feed="https://example.com/appcast.xml",
+    )
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    item = {
+        "key": "mac-app:com.example.sparkleapp", "source": "mac-app", "package_id": "com.example.sparkleapp",
+        "name": "SparkleApp", "installed": "2.0.0", "available": "2.1.0", "location": str(bundle),
+        "self_updates": True, "updater_name": "the app's own update feed",
+    }
+
+    # 1. Slow install (>20 s) with bundle missing mid-swap (t=10..35), then v2.1.0 appears at t=35 and stays stable
+    st1 = Store(tmp_path / "slow1.db")
+    t_box = [0.0]
+    pressed_at: list[float] = []
+
+    def clk1() -> float:
+        return t_box[0]
+
+    def pause1(dt: float) -> None:
+        t_box[0] += max(dt, 1.0)
+        if pressed_at:
+            elapsed = t_box[0] - pressed_at[0]
+            if 10.0 <= elapsed < 35.0 and bundle.exists():
+                shutil.rmtree(bundle)
+            elif elapsed >= 35.0 and not bundle.exists():
+                _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+
+    def on_press1(verb, params):
+        if verb == "press" and params.get("title") == "Install and Relaunch":
+            pressed_at.append(t_box[0])
+
+    out_slow = inapp.run_tier1(
+        st1, tmp_path / "sd1", item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+            on_action=on_press1,
+        ),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
+        pause=pause1, clock=clk1,
+    )
+    assert out_slow.ok is True and out_slow.status == "ok" and out_slow.version_after == "2.1.0"
+    assert t_box[0] - pressed_at[0] >= 38.0  # waited past 20 s, through mid-swap, plus stability window
+    assert cu_store.is_not_offered(st1, "com.example.sparkleapp", "2.0.0", "2.1.0") is False
+
+    # 2. Timeout passes while still unchanged after mutating press -> partial ("still installing, check back"), NEVER not_offered
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    st2 = Store(tmp_path / "slow2.db")
+    t2 = [0.0]
+
+    def pause2(dt: float) -> None:
+        t2[0] += max(dt, 50.0)
+
+    out_to = inapp.run_tier1(
+        st2, tmp_path / "sd2", item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+        ),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
+        pause=pause2, clock=lambda: t2[0],
+    )
+    assert out_to.ok is False and out_to.status == "partial" and out_to.restored is False
+    assert "still installing" in out_to.reason.lower() and "check back" in out_to.reason.lower()
+    assert cu_store.is_not_offered(st2, "com.example.sparkleapp", "2.0.0", "2.1.0") is False
+
+    # 3. Timeout passes while bundle is missing mid-swap -> partial (do NOT roll back!), NEVER not_offered
+    st3 = Store(tmp_path / "slow3.db")
+    t3 = [0.0]
+
+    def on_press3(verb, params):
+        if verb == "press" and params.get("title") == "Install and Relaunch":
+            shutil.rmtree(bundle)
+
+    out_swap = inapp.run_tier1(
+        st3, tmp_path / "sd3", item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+            on_action=on_press3,
+        ),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
+        pause=lambda dt: t3.__setitem__(0, t3[0] + max(dt, 100.0)),
+        clock=lambda: t3[0],
+    )
+    assert out_swap.ok is False and out_swap.status == "partial" and out_swap.restored is False
+    assert "still installing" in out_swap.reason.lower() and "check back" in out_swap.reason.lower()
+    assert cu_store.is_not_offered(st3, "com.example.sparkleapp", "2.0.0", "2.1.0") is False
+
+    # 4. Password prompt right after the last press -> stopped with "finish this update yourself", NOT not_offered
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    st4 = Store(tmp_path / "slow4.db")
+    out_pw = inapp.run_tier1(
+        st4, tmp_path / "sd4", item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[
+                _fixture("sparkle/2.0.0_before.json"),
+                _fixture("sparkle/2.0.0_offered.json"),
+                _fixture("sparkle/2.0.0_ready.json"),
+                _fixture("sparkle/2.0.0_password_prompt.json"),
+            ],
+        ),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=[bundle]),
+        pause=lambda _s: None,
+    )
+    assert out_pw.status == "stopped" and "finish this update yourself" in out_pw.reason.lower()
+    assert cu_store.is_not_offered(st4, "com.example.sparkleapp", "2.0.0", "2.1.0") is False

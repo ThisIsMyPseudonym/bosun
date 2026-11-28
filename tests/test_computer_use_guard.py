@@ -216,8 +216,16 @@ def test_after_returns_not_offered_when_version_unchanged(tmp_path, monkeypatch)
     snap, err = guard.before(bundle, kept_root=kept_root, run=run)
     assert err == "" and snap is not None
 
-    res = guard.after(snap, store=st, kept_root=kept_root, ok=True, run=run, is_running_fn=lambda: True)
+    # No mutating press -> unchanged version is not_offered
+    res = guard.after(snap, store=st, kept_root=kept_root, ok=True, mutated=False, run=run, is_running_fn=lambda: True)
     assert res.ok is False and res.status == "not_offered" and res.restored is False
+
+    # After a mutating press -> unchanged version is NEVER not_offered; reports partial ("still installing")
+    snap2, err2 = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err2 == "" and snap2 is not None
+    res2 = guard.after(snap2, store=st, kept_root=kept_root, ok=True, mutated=True, run=run, is_running_fn=lambda: True)
+    assert res2.ok is False and res2.status == "partial" and res2.restored is False
+    assert "still installing" in res2.reason.lower() and "check back" in res2.reason.lower()
 
 
 def test_before_stops_when_codesign_unknown_and_after_leaves_untouched_if_not_mutated(tmp_path, monkeypatch):
