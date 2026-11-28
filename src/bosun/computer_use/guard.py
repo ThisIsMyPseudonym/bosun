@@ -26,6 +26,7 @@ from typing import Any, Literal
 from .. import appguard, goback, proc
 from ..collectors.mac import App, app_is_newer, read_app
 from ..store import Store
+from . import staging
 
 log = logging.getLogger(__name__)
 
@@ -159,8 +160,10 @@ def before(
     deep_passed = appguard.assess(path, run_fn) == ""
     copy: Path | None = None
     try:
-        appguard.prune(kept_root)
-        copy = appguard.keep(path, kept_root, was.bundle_id, was.version, run_fn)
+        copy = staging.stage_before_copy(
+            path, kept_root, bundle_id=was.bundle_id, app_name=name, version=was.version,
+            build=was.build, team=who.team, authority=who.authority, deep_passed=deep_passed, run=run_fn,
+        )
     except (appguard.GuardError, OSError) as exc:
         log.warning("could not keep a copy of %s %s before in-app update: %s", name, was.version, exc)
     return BeforeSnapshot(
@@ -202,6 +205,10 @@ def _set_aside_fallback(snap: BeforeSnapshot, why: str, problem: str, rejected_v
 def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx) -> AfterResult:
     """Quit the target app, put the kept copy back with before-signer verification, and record in `goback`."""
     if not _quit_for_rollback(snap, ctx):
+        staging.promote_copy(
+            snap.kept_copy, ctx.kept_root,
+            bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
+        )
         return AfterResult(
             ok=False, status="failed", version_after=rejected_ver, restored=False,
             reason=(
@@ -213,6 +220,7 @@ def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx)
     if snap.kept_copy is not None:
         try:
             appguard.restore(snap.kept_copy, snap.bundle_path, ctx.run, team=snap.team, deep=snap.deep_passed)
+            staging.discard_copy(snap.kept_copy)
             if ctx.store is not None:
                 goback.remember(ctx.store, str(snap.bundle_path), rejected_ver or snap.version, snap.version)
             return AfterResult(
@@ -220,7 +228,8 @@ def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx)
                 reason=f"{why} Bosun put {snap.app_name} {snap.version} back.",
             )
         except (appguard.GuardError, OSError) as exc:
-            problem = f"Bosun could not put {snap.version} back ({exc})"
+            problem = f"Bosun could not put {snap.version} back ({exc.__class__.__name__})"
+    staging.discard_copy(snap.kept_copy)
     return _set_aside_fallback(snap, why, problem, rejected_ver, ctx.kept_root)
 
 
@@ -275,14 +284,20 @@ def _judge_after(snap: BeforeSnapshot, ctx: _AfterCtx, *, ok: bool, mutated: boo
         why = failure_reason or f"Updating {snap.app_name} failed."
         if mutated:
             return _rollback(snap, why, now_app.version, ctx)
+        staging.discard_copy(snap.kept_copy)
         return AfterResult(ok=False, status="failed", version_after=now_app.version, restored=False, reason=why)
     if not app_is_newer(now_app.version, snap.version, snap.build):
+        staging.discard_copy(snap.kept_copy)
         return AfterResult(
             ok=False, status="not_offered", version_after=now_app.version, restored=False,
             reason=f"{snap.app_name} is still {now_app.version}. Its updater may not offer the newer version yet.",
         )
     if not _check_launch_health(snap, ctx):
         return _rollback(snap, f"Stopped: {snap.app_name} {now_app.version} failed to start after updating.", now_app.version, ctx)
+    staging.promote_copy(
+        snap.kept_copy, ctx.kept_root,
+        bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
+    )
     return AfterResult(
         ok=True, status="ok", version_after=now_app.version, restored=False,
         reason=f"Updated {snap.app_name} from {snap.version} to {now_app.version}.",

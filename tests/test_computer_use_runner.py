@@ -306,3 +306,43 @@ def test_runner_maps_actor_to_helper_confirmation_reason(tmp_path, monkeypatch):
             run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None,
         )
         assert seen == [want_reason], (actor, seen)
+
+
+def test_declined_and_not_offered_runner_preserves_existing_go_back_copy(tmp_path, monkeypatch):
+    from bosun import goback
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "Slack.app", bundle_id="com.tinyspeck.slackmacgap", version="4.39.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+    run_cmd = _fake_codesign({"default": TEAM_A})
+
+    prior = appguard.keep(bundle, kept_root, "com.tinyspeck.slackmacgap", "4.39.0", run_cmd)
+    _make_app(bundle, bundle_id="com.tinyspeck.slackmacgap", version="4.40.0")
+    item = {
+        "key": "mac-app:com.tinyspeck.slackmacgap", "source": "mac-app", "package_id": "com.tinyspeck.slackmacgap",
+        "name": "Slack", "installed": "4.40.0", "available": "4.41.0", "location": str(bundle), "self_updates": True,
+    }
+
+    # Declined run discards staged copy and keeps 4.39.0 Go back copy
+    out_cancel = inapp.run_tier1(
+        st, tmp_path, item, open_session_fn=lambda *a, **kw: _FakeSession(trees=[], decline=True),
+        run_cmd=run_cmd, pause=lambda _s: None,
+    )
+    assert out_cancel.status == "cancelled"
+    assert prior.is_dir() and goback.listing(kept_root)[0]["kept"] == "4.39.0"
+
+    # not_offered run discards staged copy and keeps 4.39.0 Go back copy
+    out_no = inapp.run_tier1(
+        st, tmp_path, item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[_fixture("squirrel/4.40.0_before.json"), _fixture("squirrel/4.40.0_up_to_date.json")],
+        ),
+        run_cmd=run_cmd, pause=lambda _s: None,
+    )
+    assert out_no.status == "not_offered"
+    assert prior.is_dir() and goback.listing(kept_root)[0]["kept"] == "4.39.0"
+    staging_dir = kept_root / ".in-app-staging"
+    assert not staging_dir.exists() or list(staging_dir.iterdir()) == []

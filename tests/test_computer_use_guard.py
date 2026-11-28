@@ -314,11 +314,50 @@ def test_before_refuses_unsigned_and_adhoc_apps_and_after_rolls_back_bundle_id_c
     assert restored is not None and restored.bundle_id == "com.example.sparkleapp" and restored.version == "2.0.0"
 
     # 4. Empty team in BeforeSnapshot fails closed in after()
-    no_team = guard.BeforeSnapshot(**{**snap.__dict__, "team": ""})
+    snap_nt, err_nt = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err_nt == "" and snap_nt is not None
+    no_team = guard.BeforeSnapshot(**{**snap_nt.__dict__, "team": ""})
     _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0")
     res_no_team = guard.after(
         no_team, store=st, kept_root=kept_root, ok=True, run=run,
         is_running_fn=lambda: False, pause=lambda _s: None,
     )
     assert res_no_team.ok is False and res_no_team.restored is True
+
+
+def test_noop_and_cancelled_runs_preserve_existing_go_back_copy_and_success_promotes(tmp_path, monkeypatch):
+    apps_dir = tmp_path / "Applications"
+    kept_root = tmp_path / "kept-apps"
+    bundle = _make_app(apps_dir / "SparkleApp.app", version="1.9.0")
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+    run = _codesign_runner(current_team={"default": TEAM_A})
+
+    # Seed an earlier Go back copy of 1.9.0, then upgrade app on disk to 2.0.0
+    prior = appguard.keep(bundle, kept_root, "com.example.sparkleapp", "1.9.0", run)
+    assert prior.is_dir()
+    _make_app(bundle, version="2.0.0")
+    assert goback.listing(kept_root)[0]["kept"] == "1.9.0"
+
+    # guard.before stages 2.0.0 separately without clobbering 1.9.0
+    snap, err = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err == "" and snap is not None and snap.kept_copy is not None
+    assert prior.is_dir()
+    assert goback.listing(kept_root)[0]["kept"] == "1.9.0"
+
+    # A no-op (not_offered) discards the temporary copy and leaves 1.9.0 Go back copy intact
+    res_noop = guard.after(snap, store=st, kept_root=kept_root, ok=True, mutated=False, run=run, is_running_fn=lambda: True)
+    assert res_noop.status == "not_offered"
+    assert not snap.kept_copy.exists()
+    assert prior.is_dir()
+    assert goback.listing(kept_root)[0]["kept"] == "1.9.0"
+
+    # A successful update promotes 2.0.0 into the Go back slot
+    snap2, err2 = guard.before(bundle, kept_root=kept_root, run=run)
+    assert err2 == "" and snap2 is not None
+    _make_app(bundle, version="2.1.0")
+    res_ok = guard.after(snap2, store=st, kept_root=kept_root, ok=True, mutated=True, run=run, is_running_fn=lambda: True)
+    assert res_ok.ok is True and res_ok.status == "ok"
+    listed = goback.listing(kept_root)
+    assert len(listed) == 1 and listed[0]["kept"] == "2.0.0" and listed[0]["now"] == "2.1.0"
 

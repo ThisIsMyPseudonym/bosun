@@ -13,7 +13,7 @@ from typing import Any
 
 from . import machine, proc, registry, trace
 from .collectors.mac import App, app_is_newer, read_app
-from .computer_use import guard, helper as cu_helper, policy as cu_policy, store as cu_store
+from .computer_use import guard, helper as cu_helper, policy as cu_policy, staging as cu_staging, store as cu_store
 from .computer_use.plans import (
     DEFAULT_NOT_OFFERED_PHRASES, SPARKLE_PLAN, SQUIRREL_PLAN, MatchResult, Plan, Step,
     detect_not_offered, match_step, normalize_label, plan_for, sparkle_localized_strings,
@@ -77,12 +77,10 @@ def is_busy() -> bool:
     with _RUN_LOCK:
         return _ACTIVE is not None
 
-
 def active_state() -> dict[str, Any] | None:
     """Current active in-app run metadata (for `/api/state`), or None."""
     with _RUN_LOCK:
         return dict(_ACTIVE) if _ACTIVE is not None else None
-
 
 def try_acquire(meta: Mapping[str, Any]) -> bool:
     """Acquire the single machine-wide in-app update lock without blocking."""
@@ -93,12 +91,10 @@ def try_acquire(meta: Mapping[str, Any]) -> bool:
         _ACTIVE = dict(meta)
         return True
 
-
 def _update_active(**fields: Any) -> None:
     with _RUN_LOCK:
         if _ACTIVE is not None:
             _ACTIVE.update(fields)
-
 
 def release_lock() -> None:
     """Release the single machine-wide in-app update lock."""
@@ -277,6 +273,7 @@ def _after_steps(
             cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
         if launched_by_bosun and step_out.status == "not_offered":
             sess.call("quit")
+        cu_staging.discard_copy(snap.kept_copy)
         return _finalize(
             store, tr, run_id, plan_name=plan.family, step=step_out.step, version_before=snap.version,
             version_after=snap.version, status=step_out.status, restored=False, reason=step_out.reason, now_fn=deps.now,
@@ -308,9 +305,7 @@ def _reason_for_actor(actor: str) -> str:
         return "agent_in_app_update"
     if actor == registry.ASSISTANT:
         return "assistant_in_app_update"
-    if registry.is_automation(actor):
-        return "offer_in_app_update"
-    return "in_app_update"
+    return "offer_in_app_update" if registry.is_automation(actor) else "in_app_update"
 
 
 def _execute_in_session(
@@ -325,6 +320,7 @@ def _execute_in_session(
         ) as sess:
             ok_start, launched_by_bosun, start_err = _ensure_running(sess, snap.bundle_path, deps)
             if not ok_start:
+                cu_staging.discard_copy(snap.kept_copy)
                 return _finalize(
                     store, tr, run_id, plan_name=plan.family, step="launch", version_before=snap.version,
                     version_after=snap.version, status="failed", restored=False, reason=start_err, now_fn=deps.now,
@@ -335,12 +331,14 @@ def _execute_in_session(
                 version_wanted=version_wanted, launched_by_bosun=launched_by_bosun, deps=deps,
             )
     except cu_helper.HelperDeclined as exc:
+        cu_staging.discard_copy(snap.kept_copy)
         return _finalize(
             store, tr, run_id, plan_name=plan.family, step="confirm_dialog", version_before=snap.version,
             version_after=snap.version, status="cancelled", restored=False,
             reason=str(exc) or "Cancelled by user", now_fn=deps.now,
         )
     except cu_helper.HelperError as exc:
+        cu_staging.discard_copy(snap.kept_copy)
         return _finalize(
             store, tr, run_id, plan_name=plan.family, step="helper", version_before=snap.version,
             version_after=snap.version, status="failed", restored=False, reason=str(exc), now_fn=deps.now,
