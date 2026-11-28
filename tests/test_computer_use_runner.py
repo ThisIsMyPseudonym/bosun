@@ -346,3 +346,80 @@ def test_declined_and_not_offered_runner_preserves_existing_go_back_copy(tmp_pat
     assert prior.is_dir() and goback.listing(kept_root)[0]["kept"] == "4.39.0"
     staging_dir = kept_root / ".in-app-staging"
     assert not staging_dir.exists() or list(staging_dir.iterdir()) == []
+
+
+def test_runner_proceeds_when_release_notes_say_latest_version_and_never_skips_after_check_once_mutated(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    bundle = _make_app(
+        apps_dir / "SparkleApp.app",
+        bundle_id="com.example.sparkleapp",
+        version="2.0.0",
+        feed="https://example.com/appcast.xml",
+    )
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    st = Store(tmp_path / "bosun.db")
+    item = {
+        "key": "mac-app:com.example.sparkleapp", "source": "mac-app", "package_id": "com.example.sparkleapp",
+        "name": "SparkleApp", "installed": "2.0.0", "available": "2.1.0", "location": str(bundle),
+        "self_updates": True, "updater_name": "the app's own update feed",
+    }
+
+    # 1. Release notes mention "latest version" with Install Update button present -> proceeds to install!
+    offered_with_notes = {
+        "ok": True,
+        "bundle_id": "com.example.sparkleapp",
+        "windows": [{
+            "id": "e1", "role": "AXWindow", "title": "Software Update", "root": "windows", "path": [0],
+            "children": [
+                {"id": "e2", "role": "AXStaticText", "title": "", "value": "This is the latest version.", "root": "windows", "path": [0, 0]},
+                {"id": "e3", "role": "AXButton", "title": "Install Update", "enabled": True, "actions": ["AXPress"], "root": "windows", "path": [0, 1]},
+            ],
+        }],
+    }
+
+    def on_action(verb, params):
+        if verb == "press" and params.get("title") == "Install and Relaunch":
+            _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+
+    out = inapp.run_tier1(
+        st, tmp_path, item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[_fixture("sparkle/2.0.0_before.json"), offered_with_notes, _fixture("sparkle/2.0.0_ready.json")],
+            on_action=on_action,
+        ),
+        run_cmd=_fake_codesign({"default": TEAM_A}), pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out.ok is True and out.status == "ok" and out.version_after == "2.1.0"
+
+    # 2. Once Install Update (mutating step) has run, a later "up to date" window must NOT skip guard.after!
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    teams = {str(bundle): TEAM_A, "default": TEAM_A}
+
+    def swap_bad_on_install(verb, params):
+        if verb == "press" and params.get("title") == "Install Update":
+            _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+            teams[str(bundle)] = TEAM_B
+
+    now_box = [100.0]
+
+    def clk() -> float:
+        return now_box[0]
+
+    def pause(dt: float) -> None:
+        now_box[0] += max(dt, 60.0)
+
+    out_mut = inapp.run_tier1(
+        st, tmp_path, item,
+        open_session_fn=lambda *a, **kw: _FakeSession(
+            trees=[
+                _fixture("sparkle/2.0.0_before.json"),
+                _fixture("sparkle/2.0.0_offered.json"),
+                _fixture("sparkle/2.0.0_up_to_date.json"),
+            ],
+            on_action=swap_bad_on_install,
+        ),
+        run_cmd=_fake_codesign(teams), pause=pause, clock=clk, restart_wait_s=0.0,
+    )
+    assert out_mut.status == "restored" and out_mut.restored is True
+    assert cu_store.is_not_offered(st, "com.example.sparkleapp", "2.0.0", "2.1.0") is False

@@ -174,20 +174,21 @@ def _eval_tree(
     extra = localized.get(step.name, ())
     if step.optional and _later_step_ready(ax, plan, idx, localized):
         return _StepOutcome(True, "ok", step.name, mutated, "")
-    m = match_step(ax, step, extra_titles=extra, not_offered_phrases=plan.not_offered_phrases)
+    install_steps = tuple((s, localized.get(s.name, ())) for s in plan.steps if s.mutates)
+    m = match_step(ax, step, extra_titles=extra, not_offered_phrases=plan.not_offered_phrases, install_steps=install_steps)
     if m.outcome == "password":
         return _StepOutcome(False, "stopped", step.name, mutated, f"{snap.app_name} is asking for your password: finish in {snap.app_name}.")
-    if m.outcome == "not_offered":
+    if m.outcome == "not_offered" and not mutated:
         return _StepOutcome(False, "not_offered", step.name, mutated, f"{snap.app_name} is up to date ({m.reason}).")
     if m.outcome == "modal_blocked":
         return _StepOutcome(False, "stopped", step.name, mutated, f"{snap.app_name} has a window open that needs you; close it and try again.")
     if m.outcome == "matched":
         err = _execute_matched_action(sess, step, m, snap.app_name)
-        return _StepOutcome(False, "failed", step.name, mutated, f"Step {step.name} failed: {err}") if err else _StepOutcome(True, "ok", step.name, True, "")
+        return _StepOutcome(False, "failed", step.name, mutated, f"Step {step.name} failed: {err}") if err else _StepOutcome(True, "ok", step.name, mutated or step.mutates, "")
     if m.outcome == "missing" and step.action == "menu" and not ax.menu_bar:
         clicked, fatal, err = _try_direct_menu(sess, snap.app_name, step, extra)
         if clicked:
-            return _StepOutcome(True, "ok", step.name, True, "")
+            return _StepOutcome(True, "ok", step.name, mutated or step.mutates, "")
         if fatal or (idx == 0 and not mutated):
             return _StepOutcome(False, "failed", step.name, mutated, err)
     elif idx == 0 and not mutated:

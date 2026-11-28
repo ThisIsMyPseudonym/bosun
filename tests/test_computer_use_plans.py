@@ -132,3 +132,59 @@ def test_sparkle_localized_strings_from_bundle_lproj(tmp_path):
     })
     res = match_step(fr_tree, SPARKLE_PLAN.steps[1], extra_titles=found_install)
     assert res.outcome == "matched" and res.node is not None and res.node.title == "Installer la mise à jour"
+
+
+def test_release_notes_with_latest_version_do_not_trigger_false_not_offered():
+    # Release notes containing "latest version" alongside an Install Update button must match Install Update
+    tree_with_notes = AxTree.from_dict({
+        "bundle_id": "com.example.sparkleapp",
+        "windows": [{
+            "id": "e1", "role": "AXWindow", "title": "Software Update", "root": "windows", "path": [0],
+            "children": [
+                {
+                    "id": "e2", "role": "AXStaticText", "title": "",
+                    "value": "Release notes: upgrade to the latest version for critical security fixes and improvements across macOS.",
+                    "root": "windows", "path": [0, 0],
+                },
+                {
+                    "id": "e3", "role": "AXScrollArea", "title": "", "root": "windows", "path": [0, 1],
+                    "children": [{
+                        "id": "e4", "role": "AXStaticText", "title": "",
+                        "value": "You are getting the latest version of SparkleApp.",
+                        "root": "windows", "path": [0, 1, 0],
+                    }],
+                },
+                {
+                    "id": "e5", "role": "AXButton", "title": "Install Update",
+                    "enabled": True, "actions": ["AXPress"], "root": "windows", "path": [0, 2],
+                },
+            ],
+        }],
+    })
+    res = match_step(tree_with_notes, SPARKLE_PLAN.steps[1])
+    assert res.outcome == "matched" and res.node is not None and res.node.title == "Install Update"
+
+    # Even without the Install button yet, long text or text inside AXScrollArea must NOT trigger not_offered
+    notes_only = AxTree.from_dict({
+        "bundle_id": "com.example.sparkleapp",
+        "windows": [{
+            "id": "e1", "role": "AXWindow", "title": "Downloading Update", "root": "windows", "path": [0],
+            "children": [
+                {
+                    "id": "e2", "role": "AXStaticText", "title": "",
+                    "value": "What's new in 2.1.0: this latest version includes performance improvements, bug fixes, and faster startup on Apple Silicon Macs.",
+                    "root": "windows", "path": [0, 0],
+                },
+                {
+                    "id": "e3", "role": "AXScrollArea", "title": "", "root": "windows", "path": [0, 1],
+                    "children": [{
+                        "id": "e4", "role": "AXStaticText", "title": "",
+                        "value": "Latest version highlights.",
+                        "root": "windows", "path": [0, 1, 0],
+                    }],
+                },
+            ],
+        }],
+    })
+    res_notes = match_step(notes_only, SPARKLE_PLAN.steps[1])
+    assert res_notes.outcome == "missing"

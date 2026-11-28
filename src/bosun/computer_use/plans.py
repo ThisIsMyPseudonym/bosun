@@ -12,8 +12,11 @@ from . import policy
 from .tree import AxNode, AxTree
 
 MAX_STRINGS_BYTES = 2 * 1024 * 1024
+MAX_NOT_OFFERED_CHARS = 100
 _STRINGS_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
 _SPACE_RE = re.compile(r"\s+")
+_SKIP_NOT_OFFERED_ROLES: frozenset[str] = frozenset({"AXScrollArea", "AXWebArea", "AXTextArea", "AXTextField"})
+_TITLE_NOT_OFFERED_ROLES: frozenset[str] = frozenset({"AXWindow", "AXSheet", "AXDialog"})
 
 DEFAULT_NOT_OFFERED_PHRASES: tuple[str, ...] = (
     "you're up to date",
@@ -40,6 +43,7 @@ class Step:
     section: Literal["menu_bar", "windows", "sheets", "menu_extras", ""] = "windows"
     timeout_s: float = 30.0
     optional: bool = False
+    mutates: bool = False
     sparkle_keys: tuple[str, ...] = ()
 
 
@@ -85,6 +89,7 @@ SPARKLE_PLAN = Plan(
             section="windows",
             timeout_s=60.0,
             optional=True,
+            mutates=True,
             sparkle_keys=("Install Update",),
         ),
         Step(
@@ -95,6 +100,7 @@ SPARKLE_PLAN = Plan(
             identifiers=("install-relaunch",),
             section="windows",
             timeout_s=540.0,
+            mutates=True,
             sparkle_keys=("Install and Relaunch",),
         ),
     ),
@@ -126,6 +132,7 @@ SQUIRREL_PLAN = Plan(
             ),
             section="menu_bar",
             timeout_s=570.0,
+            mutates=True,
         ),
     ),
 )
@@ -226,20 +233,30 @@ def sparkle_localized_strings(bundle_path: Path | str | None, keys: tuple[str, .
     return tuple(found)
 
 
+def _collect_not_offered_texts(node: AxNode, out: list[str]) -> None:
+    if node.role in _SKIP_NOT_OFFERED_ROLES:
+        return
+    if node.role in _TITLE_NOT_OFFERED_ROLES and node.title and len(node.title) <= MAX_NOT_OFFERED_CHARS:
+        out.append(node.title)
+    elif node.role == "AXStaticText":
+        if node.title and len(node.title) <= MAX_NOT_OFFERED_CHARS:
+            out.append(node.title)
+        if node.value and len(node.value) <= MAX_NOT_OFFERED_CHARS:
+            out.append(node.value)
+    for child in node.children:
+        _collect_not_offered_texts(child, out)
+
+
 def _tree_texts(tree: AxTree) -> tuple[str, ...]:
     out: list[str] = []
     for section in (tree.windows, tree.sheets):
         for root in section:
-            for node in root.flat():
-                if node.title:
-                    out.append(node.title)
-                if node.value:
-                    out.append(node.value)
+            _collect_not_offered_texts(root, out)
     return tuple(out)
 
 
 def detect_not_offered(tree: AxTree, phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES) -> str:
-    """Return the matched 'up to date' phrase when the tree indicates no update is offered, else empty string."""
+    """Return the matched 'up to date' phrase from short static text or dialog titles, else empty string."""
     norm_phrases = tuple(normalize_label(p) for p in phrases if p.strip())
     for text in _tree_texts(tree):
         norm = normalize_label(text)
@@ -284,20 +301,9 @@ def _node_matches(node: AxNode, step: Step, allowed_titles: set[str]) -> bool:
     return bool(node.title) and normalize_label(node.title) in allowed_titles
 
 
-def match_step(
-    tree: AxTree,
-    step: Step,
-    *,
-    extra_titles: tuple[str, ...] = (),
-    not_offered_phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES,
-) -> MatchResult:
-    """Match a pruned `AxTree` against one planned `Step` with password, up-to-date, and modal checks."""
-    if tree.has_password_field or tree.security_agent_active:
-        return MatchResult("password", reason="Asking for your password: finish the update in the app.")
-    up_to_date = detect_not_offered(tree, not_offered_phrases)
-    if up_to_date:
-        return MatchResult("not_offered", reason=up_to_date)
-
+def _find_step_node(
+    tree: AxTree, step: Step, extra_titles: tuple[str, ...] = (),
+) -> tuple[MatchResult | None, tuple[AxNode, tuple[AxNode, ...]] | None]:
     allowed_titles = {normalize_label(t) for t in (*step.titles, *extra_titles) if t.strip()}
     disabled_hit: tuple[AxNode, tuple[AxNode, ...]] | None = None
     for root in _roots_for_section(tree, step.section):
@@ -306,30 +312,43 @@ def match_step(
                 continue
             if node.enabled:
                 menu_titles = _menu_path(node, parents) if step.action == "menu" else ()
-                return MatchResult("matched", node=node, menu_titles=menu_titles)
+                return MatchResult("matched", node=node, menu_titles=menu_titles), None
             if disabled_hit is None:
                 disabled_hit = (node, parents)
+    return None, disabled_hit
 
+
+def match_step(
+    tree: AxTree,
+    step: Step,
+    *,
+    extra_titles: tuple[str, ...] = (),
+    not_offered_phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES,
+    install_steps: tuple[tuple[Step, tuple[str, ...]], ...] = (),
+) -> MatchResult:
+    """Match a pruned `AxTree` against one planned `Step` with password, install-first, and up-to-date checks."""
+    if tree.has_password_field or tree.security_agent_active:
+        return MatchResult("password", reason="Asking for your password: finish the update in the app.")
+    matched, disabled_hit = _find_step_node(tree, step, extra_titles)
+    if matched is not None:
+        return matched
+    has_install = any(_find_step_node(tree, st, ex)[0] is not None for st, ex in install_steps)
+    if not has_install:
+        up_to_date = detect_not_offered(tree, not_offered_phrases)
+        if up_to_date:
+            return MatchResult("not_offered", reason=up_to_date)
     if disabled_hit is not None:
         node, parents = disabled_hit
         menu_titles = _menu_path(node, parents) if step.action == "menu" else ()
         if tree.has_modal:
             return MatchResult(
-                "modal_blocked",
-                node=node,
-                menu_titles=menu_titles,
+                "modal_blocked", node=node, menu_titles=menu_titles,
                 reason="A dialog or sheet is open and blocking the updater menu; close it and try again.",
             )
         return MatchResult(
-            "disabled",
-            node=node,
-            menu_titles=menu_titles,
+            "disabled", node=node, menu_titles=menu_titles,
             reason=f"Expected element {node.title!r} is disabled at step {step.name}.",
         )
-
     if step.section == "menu_bar" and tree.has_modal and not tree.menu_bar:
-        return MatchResult(
-            "modal_blocked",
-            reason="A dialog or sheet is open that needs you; close it and try again.",
-        )
+        return MatchResult("modal_blocked", reason="A dialog or sheet is open that needs you; close it and try again.")
     return MatchResult("missing", reason=f"Expected {step.role} not found at step {step.name}.")
