@@ -285,8 +285,80 @@ def test_dialog_waiting_state_in_ui_and_trace_and_declined_cancels_without_retry
                 retries=3,
             )
         assert rl_launches == 1
+
+        # Timeout decline also cancels without retry
+        def timeout_decline_run(argv, timeout=300, env=None, **kw):
+            _fake_session_helper(
+                argv[argv.index("--sock") + 1],
+                lambda r: {"ok": False, "error": "declined", "reason": "timeout", "message": "Timed out"},
+            )
+            return proc.Result(tuple(argv), 0, "", "")
+
+        with pytest.raises(helper.HelperDeclined) as exc_info:
+            helper.call(
+                tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap",
+                bundle_path=target, helper_app=app_bundle, run=timeout_decline_run, retries=3,
+            )
+        assert exc_info.value.reason == "timeout" and exc_info.value.cancelled_by_user is True
     finally:
         trace.configure(None)
+
+
+def test_session_error_paths_no_connection_target_refused_and_closed_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle, target = _make_fake_app_and_target(tmp_path, monkeypatch)
+
+    # Helper exits without connecting (rc 124 -> HelperTimeout, rc 1 -> HelperError, exc -> HelperError)
+    with pytest.raises(helper.HelperTimeout):
+        helper.call(
+            tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap", bundle_path=target,
+            helper_app=app_bundle, run=lambda argv, **kw: proc.Result(tuple(argv), 124, "", "timed out"),
+        )
+    with pytest.raises(helper.HelperError, match="did not answer"):
+        helper.call(
+            tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap", bundle_path=target,
+            helper_app=app_bundle, run=lambda argv, **kw: proc.Result(tuple(argv), 1, "", "boom"),
+        )
+    with pytest.raises(helper.HelperError, match="launch failed"):
+        helper.call(
+            tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap", bundle_path=target,
+            helper_app=app_bundle, run=lambda argv, **kw: (_ for _ in ()).throw(RuntimeError("spawn err")),
+        )
+
+    # Helper returns target_refused on begin -> HelperError
+    def refused_begin(argv, timeout=300, env=None, **kw):
+        _fake_session_helper(
+            argv[argv.index("--sock") + 1],
+            lambda r: {"ok": False, "error": "target_refused", "message": "policy blocked"},
+        )
+        return proc.Result(tuple(argv), 0, "", "")
+
+    with pytest.raises(helper.HelperError, match="policy blocked"):
+        helper.call(
+            tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap", bundle_path=target,
+            helper_app=app_bundle, run=refused_begin,
+        )
+
+    # Session closed -> subsequent sess.call raises HelperError; abrupt close during `end` is handled cleanly
+    def abrupt_end_run(argv, timeout=300, env=None, **kw):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(argv[argv.index("--sock") + 1])
+            key = protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES).decode("utf-8")
+            req = json.loads(protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES).decode("utf-8"))
+            reply = protocol.sign_reply(key, req["nonce"], {"ok": True, "confirmed": True, "app_name": "Slack"})
+            protocol.write_frame(s, reply.to_bytes(), max_bytes=protocol.MAX_REPLY_BYTES)
+            # Read `end` and close immediately without replying
+            protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES)
+        return proc.Result(tuple(argv), 0, "", "")
+
+    sess = helper.open_session(
+        tmp_path, bundle_id="com.tinyspeck.slackmacgap", bundle_path=target,
+        helper_app=app_bundle, run=abrupt_end_run,
+    )
+    with sess:
+        assert sess.app_name == "Slack"
+    with pytest.raises(helper.HelperError, match="not open"):
+        sess.call("state")
 
 
 def test_helper_client_handles_exhausted_timeouts_screen_locked_and_untrusted(tmp_path, monkeypatch):
