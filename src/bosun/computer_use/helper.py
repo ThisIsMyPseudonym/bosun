@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import appguard, launcher, machine, proc
-from . import policy, protocol
+from . import bundle as helper_bundle, policy, protocol
 
 RunFn = Callable[..., proc.Result]
 PeerCheck = Callable[[socket.socket], bool]
@@ -317,10 +317,15 @@ def call(
             if err == "screen_locked":
                 raise ScreenLockedError(str(reply.get("message") or "Unlock your Mac and try again"))
             if err == "untrusted":
+                helper_bundle.record_trust_state(data_dir, False)
                 raise HelperUntrusted(str(reply.get("message") or "Accessibility permission is not granted"))
             if err == "auth_failed":
                 raise HelperAuthError(str(reply.get("message") or "Helper authentication failed"))
             if err == "target_refused":
                 raise HelperError(str(reply.get("message") or "Target refused by helper policy"))
+        if verb == "trusted" and isinstance(reply.get("trusted"), bool):
+            helper_bundle.record_trust_state(data_dir, bool(reply["trusted"]))
+        elif verb in ("state", "tree", "press", "key", "menu") and reply.get("ok") is True:
+            helper_bundle.record_trust_state(data_dir, True)
         return reply
     raise HelperTimeout("Accessibility call timed out")

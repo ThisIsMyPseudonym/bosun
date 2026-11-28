@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import plistlib
 import re
 import stat
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -246,3 +248,41 @@ def ensure_helper(
     _write_marker(state_dir / "binary.sha256", hashlib.sha256(binary.read_bytes()).hexdigest())
     _write_marker(state_dir / "bundle.cdhash", cdhash)
     return ""
+
+
+def record_trust_state(data_dir: Path, trusted: bool, *, cdhash: str = "") -> None:
+    """Persist the last observed Accessibility grant state (bound to bundle CDHash) for read-only doctor checks."""
+    if not data_dir.is_dir():
+        return
+    try:
+        state_dir = _ensure_private_state_dir(helper_state_dir(data_dir))
+        recorded_cdhash = (cdhash or _read_text(state_dir / "bundle.cdhash") or "").strip().lower()
+        payload = json.dumps(
+            {"trusted": bool(trusted), "cdhash": recorded_cdhash, "checked_at": int(time.time())},
+            sort_keys=True,
+        )
+        _write_marker(state_dir / "trust.json", payload)
+    except OSError:
+        pass
+
+
+def read_trust_state(data_dir: Path, *, expected_cdhash: str = "") -> bool | None:
+    """Read-only lookup of the last real helper run's Accessibility state; None when unknown or stale."""
+    state_dir = helper_state_dir(data_dir)
+    if state_dir.is_symlink() or not state_dir.is_dir():
+        return None
+    raw = _read_text(state_dir / "trust.json")
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("trusted"), bool):
+        return None
+    want = expected_cdhash.strip().lower()
+    if want:
+        got = str(parsed.get("cdhash") or "").strip().lower()
+        if not got or not hmac.compare_digest(got, want):
+            return None
+    return bool(parsed["trusted"])

@@ -115,22 +115,20 @@ class Probe:
         return check_providers(s)
 
     def helper_trust(self, s: Settings) -> dict:
-        """Read-only check of Bosun Helper.app installation, source hash, and Accessibility grant (never prompts)."""
+        """Read-only check of Bosun Helper.app presence, hashes, signature/CDHash, and cached Accessibility state."""
         if not machine.IS_MAC:
-            return {"installed": False, "trusted": False, "hash_changed": False}
-        from .computer_use import helper
+            return {"installed": False, "trusted": None, "hash_changed": False, "signature_ok": False}
+        from .computer_use import bundle as helper_bundle
 
-        bundle = launcher.helper_app()
-        binary = bundle / "Contents" / "MacOS" / "bosun-helper"
-        if binary.is_symlink() or not binary.is_file() or not (bundle / "Contents" / "Info.plist").is_file():
-            return {"installed": False, "trusted": False, "hash_changed": False}
-        if not launcher.helper_up_to_date(data_dir=s.data_dir):
-            return {"installed": True, "trusted": False, "hash_changed": True}
-        try:
-            res = helper.call(s.data_dir, "trusted", params={"prompt": False})
-            return {"installed": True, "trusted": bool(res.get("trusted")), "hash_changed": False}
-        except helper.HelperError as exc:
-            return {"installed": True, "trusted": False, "hash_changed": False, "error": str(exc)}
+        st = launcher.helper_status(data_dir=s.data_dir)
+        if not st["installed"]:
+            return {"installed": False, "trusted": None, "hash_changed": False, "signature_ok": False}
+        if st["hash_changed"]:
+            return {"installed": True, "trusted": None, "hash_changed": True, "signature_ok": False}
+        if not st["signature_ok"]:
+            return {"installed": True, "trusted": None, "hash_changed": False, "signature_ok": False}
+        cached = helper_bundle.read_trust_state(s.data_dir, expected_cdhash=st["cdhash"])
+        return {"installed": True, "trusted": cached, "hash_changed": False, "signature_ok": True}
 
     def signing(self, root: Path) -> list[str]:
         """What stops self-update from verifying a commit here; empty when nothing does."""
@@ -209,7 +207,7 @@ def _retired_budget_env() -> list[Line]:
 
 
 def _helper_lines(probe: Probe, s: Settings) -> list[Line]:
-    """On macOS, report whether Bosun Helper.app is built, hash-matched, and granted Accessibility."""
+    """On macOS, report Bosun Helper.app presence, hash/signature status, and last-known Accessibility state."""
     if not machine.IS_MAC:
         return []
     st = probe.helper_trust(s)
@@ -217,17 +215,24 @@ def _helper_lines(probe: Probe, s: Settings) -> list[Line]:
         return [Line(OPTIONAL, "Bosun Helper: not installed",
                      "run `uv run bosun install-launcher` to build Bosun Helper.app for in-app updates")]
     if st.get("hash_changed"):
-        return [Line(OPTIONAL, "Bosun Helper: installed, source hash mismatch (rebuild needed)",
+        return [Line(OPTIONAL, "Bosun Helper: installed, hash mismatch (rebuild needed)",
                      "run `uv run bosun install-launcher` to rebuild Bosun Helper.app; if System Settings still "
                      "shows it on, remove Bosun Helper from the list and add it again")]
+    if st.get("signature_ok") is False:
+        return [Line(OPTIONAL, "Bosun Helper: installed, code signature verification failed",
+                     "run `uv run bosun install-launcher` to rebuild and re-sign Bosun Helper.app")]
     if st.get("error"):
         return [Line(OPTIONAL, f"Bosun Helper: installed, could not check Accessibility ({st['error']})",
                      "run `uv run bosun install-launcher` or check System Settings > Privacy & Security > Accessibility")]
-    if st.get("trusted"):
-        return [Line(OK, "Bosun Helper: installed, hash matches, Accessibility granted")]
-    return [Line(OPTIONAL, "Bosun Helper: installed, hash matches, Accessibility not granted",
-                 "grant Accessibility to Bosun Helper in System Settings > Privacy & Security > Accessibility "
-                 "(if it is already listed and on, remove Bosun Helper from the list and add it again)")]
+    trusted = st.get("trusted")
+    if trusted is True:
+        return [Line(OK, "Bosun Helper: installed, hash and signature match, Accessibility granted (last run)")]
+    if trusted is False:
+        return [Line(OPTIONAL, "Bosun Helper: installed, hash and signature match, Accessibility not granted (last run)",
+                     "grant Accessibility to Bosun Helper in System Settings > Privacy & Security > Accessibility "
+                     "(if it is already listed and on, remove Bosun Helper from the list and add it again)")]
+    return [Line(OPTIONAL, "Bosun Helper: installed, hash and signature match, Accessibility unknown (not yet checked)",
+                 "use 'Allow Bosun to update apps' in the dashboard to check or grant Accessibility")]
 
 
 def _reading_summary(readings: tuple[windows.Reading, ...]) -> str:
