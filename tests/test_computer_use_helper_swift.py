@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from bosun import launcher, machine, proc
-from bosun.computer_use import policy, protocol
+from bosun.computer_use import policy, protocol, tree
 
 
 def _swift_files() -> tuple[Path, ...]:
@@ -61,6 +61,8 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_dialog_and_peer_cr
         "AXTextField",
         "AXTextArea",
         "AXWebArea",
+        "AXComboBox",
+        "isRedactedNode",
         "AXUIElementGetPid",
         "CGEvent",
         "postToPid",
@@ -120,6 +122,89 @@ def test_swift_and_python_browser_denylists_are_identical():
     swift_browsers = {b.lower() for b in re.findall(r'"([^"]+)"', m.group(1))}
     python_browsers = {b.lower() for b in policy.BROWSER_BUNDLE_IDS}
     assert swift_browsers == python_browsers
+
+
+def test_swift_and_python_redacted_roles_and_editable_subrole_parity(tmp_path):
+    src = _all_swift_source()
+    m = re.search(r"redactedValueRoles\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
+    assert m is not None, "redactedValueRoles not found in Swift source"
+    swift_roles = set(re.findall(r'"([^"]+)"', m.group(1)))
+    assert "AXComboBox" in swift_roles
+    assert swift_roles == set(tree.REDACTED_VALUE_ROLES)
+
+    ms = re.search(r"redactedSubroles\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
+    assert ms is not None, "redactedSubroles not found in Swift source"
+    swift_subroles = set(re.findall(r'"([^"]+)"', ms.group(1)))
+    assert swift_subroles == set(tree.REDACTED_SUBROLES)
+
+    # AX.swift must check isRedactedNode before reading AXIdentifier or AXValue, and omit identifier on redacted nodes
+    ax_swift = next(p for p in _swift_files() if p.name == "AX.swift").read_text(encoding="utf-8")
+    m_ser = re.search(r"func serializeNode\([^)]*\)[^{]*\{(.*?)\n\}", ax_swift, re.DOTALL)
+    assert m_ser is not None, "serializeNode not found in AX.swift"
+    body = m_ser.group(1)
+    idx_check = body.find("if isRedactedNode(")
+    idx_ident = body.find("shortIdentifier(")
+    idx_val = body.find("kAXValueAttribute")
+    assert idx_check != -1 and idx_ident != -1 and idx_val != -1
+    assert idx_check < idx_ident, "AX.swift must not read AXIdentifier for redacted roles"
+    assert idx_check < idx_val, "AX.swift must not read AXValue for redacted roles"
+    m_early = re.search(r"if isRedactedNode\([^)]*\)\s*\{([^}]*)\}", body, re.DOTALL)
+    assert m_early is not None
+    assert '"identifier"' not in m_early.group(1)
+    assert '"value"' not in m_early.group(1)
+
+    if not machine.IS_MAC or not launcher.swiftc():
+        return
+    # Compile Policy.swift with a small synthetic Swift driver to test isRedactedNode directly
+    driver = tmp_path / "main.swift"
+    driver.write_text(
+        """
+import Foundation
+let cases: [(String, String, Bool)] = [
+    ("AXComboBox", "", true),
+    ("AXTextField", "", true),
+    ("AXTextArea", "", true),
+    ("AXWebArea", "", true),
+    ("AXSecureTextField", "", true),
+    ("AXGroup", "AXSecureTextField", true),
+    ("AXGroup", "AXSearchField", true),
+    ("AXGroup", "AXEditableText", true),
+    ("AXGroup", "AXContentEditable", true),
+    ("AXButton", "", false),
+    ("AXWindow", "AXStandardWindow", false),
+]
+for (role, subrole, want) in cases {
+    let got = isRedactedNode(role: role, subrole: subrole)
+    if got != want {
+        fputs("mismatch for \\(role)/\\(subrole): got \\(got) want \\(want)\\n", stderr)
+        exit(1)
+    }
+}
+print("ok")
+""",
+        encoding="utf-8",
+    )
+    policy_swift = next(p for p in _swift_files() if p.name == "Policy.swift")
+    probe = tmp_path / "RedactionProbe"
+    r = proc.run(
+        [
+            "xcrun",
+            launcher.swiftc(),
+            "-swift-version",
+            "5",
+            "-o",
+            str(probe),
+            str(policy_swift),
+            str(driver),
+            "-framework",
+            "Cocoa",
+        ],
+        timeout=120,
+    )
+    assert r.ok, r.stderr
+    run_res = subprocess.run([str(probe)], capture_output=True, text=True, timeout=15, check=False)
+    assert run_res.returncode == 0, run_res.stderr
+    assert run_res.stdout.strip() == "ok"
 
 
 def _run_compiled_exchange(
@@ -561,6 +646,48 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         d_short_data = json.loads(d_short.read_text(encoding="utf-8"))
         assert d_short_data["session_seconds"] == 90
         assert "for up to 1 minute 30 seconds" in d_short_data["message"]
+
+        # 2d. `record_tree` reason uses read-only dialog text and refuses mutating verbs (`quit`, `press`, `key`, `menu`)
+        d_rec = tmp_path / "dialog_record.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "record_tree.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "record_tree"},
+                ),
+                protocol.sign_request(key, verb="quit", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+                protocol.sign_request(
+                    key, verb="press", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"root": "windows", "path": [0], "role": "AXButton", "title": "OK"},
+                ),
+                protocol.sign_request(
+                    key, verb="key", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"key": "Return"},
+                ),
+                protocol.sign_request(
+                    key, verb="menu", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"titles": ["zoom.us", "Check for Updates…"]},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_rec", "allow", d_rec),
+            extra_args=("--deadline", "300"),
+        )
+        assert rc == 0 and len(replies) == 6
+        assert replies[0]["ok"] is True and replies[0]["confirmed"] is True
+        for idx in (1, 2, 3, 4):
+            assert replies[idx]["ok"] is False and replies[idx]["error"] == "verb_not_allowed"
+        assert replies[5] == {"ok": True, "ended": True}
+        d_rec_data = json.loads(d_rec.read_text(encoding="utf-8"))
+        assert (
+            d_rec_data["message"]
+            == "Allow Bosun Helper to read Zoom Workplace's windows for up to 5 minutes and save their text to a file, to record a test example?"
+        )
+        assert "press its buttons" not in d_rec_data["message"]
+        assert "only read Zoom Workplace" in d_rec_data["informative"]
 
         # 3. `begin` with Allow -> serves matching target verbs, refuses different targets & second `begin`, ends cleanly
         d3 = tmp_path / "dialog3.json"

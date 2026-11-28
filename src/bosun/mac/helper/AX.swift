@@ -100,6 +100,11 @@ func shortTitle(_ el: AXUIElement) -> String {
     return raw.count > maxTitleChars ? String(raw.prefix(maxTitleChars)) : raw
 }
 
+func shortIdentifier(_ el: AXUIElement) -> String {
+    let raw = axString(el, "AXIdentifier")
+    return raw.count > maxTitleChars ? String(raw.prefix(maxTitleChars)) : raw
+}
+
 func serializeNode(
     _ el: AXUIElement,
     allowedPids: Set<pid_t>,
@@ -113,12 +118,14 @@ func serializeNode(
           elementBelongsToTarget(el, allowedPids: allowedPids) else { return nil }
     budget -= 1
     let role = axString(el, kAXRoleAttribute)
-    let title = shortTitle(el)
-    // Never read AXValue (or descend into content) for text fields, text areas, web areas, or secure fields.
-    if redactedValueRoles.contains(role) {
-        return ["role": role, "title": title]
-    }
     let subrole = axString(el, kAXSubroleAttribute)
+    let title = shortTitle(el)
+    let enabled = axBool(el, kAXEnabledAttribute)
+    // Never read AXIdentifier, AXValue, or descend into content for redacted roles or editable subroles.
+    if isRedactedNode(role: role, subrole: subrole) {
+        return ["role": role, "subrole": subrole, "title": title, "enabled": enabled]
+    }
+    let identifier = shortIdentifier(el)
     let rawVal = axString(el, kAXValueAttribute)
     let value = rawVal.count > maxValueChars ? String(rawVal.prefix(maxValueChars)) : rawVal
     var childrenOut: [[String: Any]] = []
@@ -134,8 +141,8 @@ func serializeNode(
         }
     }
     return [
-        "role": role, "subrole": subrole, "title": title,
-        "value": value, "enabled": axBool(el, kAXEnabledAttribute), "actions": axActions(el),
+        "role": role, "subrole": subrole, "title": title, "identifier": identifier,
+        "value": value, "enabled": enabled, "actions": axActions(el),
         "path": path, "children": childrenOut,
     ]
 }

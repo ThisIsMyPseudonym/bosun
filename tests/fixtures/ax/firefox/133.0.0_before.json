@@ -1,0 +1,82 @@
+{
+  "bundle_id": "org.mozilla.firefox",
+  "app_version": "133.0.0",
+  "menu_bar": [
+    {
+      "id": "e1",
+      "role": "AXMenuBarItem",
+      "subrole": "",
+      "title": "Firefox",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [
+        "AXPress"
+      ],
+      "root": "menu_bar",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "About Firefox",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_bar",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "id": "e3",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "Mozilla Firefox",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e4",
+          "role": "AXWebArea",
+          "subrole": "",
+          "title": "Start Page",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}

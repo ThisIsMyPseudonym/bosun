@@ -42,12 +42,13 @@ packages = ["src/bosun"]
 testpaths = ["tests"]
 # the contract tests ask real services; the normal run stays offline: `pytest -m contract tests/contract` runs them
 # the upgrade test installs the previous release's dependencies (network, about a minute): `pytest -m upgrade`, as CI does
-addopts = "-m 'not contract and not upgrade'"
+addopts = "-m 'not contract and not upgrade and not macos_ui'"
 markers = [
     "contract: asks a real outside service whether it still answers the way Bosun reads it (not run by default)",
     "upgrade: upgrades from the previous release to this code, with its data and its updater (not run by default; CI runs `-m upgrade`)",
     "real_contract: runs the real AI CLI contract check (with proc.run patched) instead of the suite's shortcut that passes every CLI",
     "live_eval: runs opt-in live evaluations against real installed AI CLIs only when BOSUN_LIVE_EVALS=1",
+    "macos_ui: runs local-only macOS UI smoke tests against FakeUpdater.swift using real Bosun Helper (requires BOSUN_MACOS_UI=1 and Accessibility grant; deselected by default, never run in CI)",
 ]
 
 [tool.ruff]

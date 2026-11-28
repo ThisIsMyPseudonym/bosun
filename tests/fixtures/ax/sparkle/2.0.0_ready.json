@@ -1,0 +1,81 @@
+{
+  "bundle_id": "com.example.sparkleapp",
+  "app_version": "2.0.0",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "Updating SparkleApp",
+      "identifier": "sparkle-ready",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "Ready to Install",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e3",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Install and Relaunch",
+          "identifier": "install-relaunch",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        },
+        {
+          "id": "e4",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Cancel",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            2
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}

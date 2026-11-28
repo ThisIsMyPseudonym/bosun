@@ -207,7 +207,7 @@ def check_reply_error(data_dir: Path, reply: Mapping[str, Any], attempt: int, at
         raise HelperAuthError(msg or "Helper authentication failed")
     if err in (
         "target_refused", "target_mismatch", "session_required",
-        "session_already_active", "invalid_reason", "prompt_refused",
+        "session_already_active", "invalid_reason", "prompt_refused", "verb_not_allowed",
     ):
         raise HelperError(msg or f"Helper refused request ({err})")
     return False
@@ -332,8 +332,9 @@ class HelperSession:
         ) as sp:
             reply = exchange_frame(self._conn, self._launch_key, req, timeout=wait_s)
             self._handle_begin_reply(sp, reply)
+        verb_label = "reading" if self.reason == "record_tree" else "updating"
         _set_ui_state(self.session_id, {
-            "state": "running", "message": f"updating {self.app_name}" if self.app_name else "running",
+            "state": "running", "message": f"{verb_label} {self.app_name}" if self.app_name else "running",
             "bundle_id": self.bundle_id, "app_name": self.app_name, "reason": self.reason, "started": started,
         })
 

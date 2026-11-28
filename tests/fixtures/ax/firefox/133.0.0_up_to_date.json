@@ -1,0 +1,45 @@
+{
+  "bundle_id": "org.mozilla.firefox",
+  "app_version": "133.0.0",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXDialog",
+      "title": "About Mozilla Firefox",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "Firefox is up to date",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": true,
+  "security_agent_active": false,
+  "truncated": false
+}

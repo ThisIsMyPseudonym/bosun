@@ -1,0 +1,152 @@
+{
+  "bundle_id": "com.example.sparkleapp",
+  "app_version": "2.0.0",
+  "menu_bar": [
+    {
+      "id": "e1",
+      "role": "AXMenuBarItem",
+      "subrole": "",
+      "title": "SparkleApp",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [
+        "AXPress"
+      ],
+      "root": "menu_bar",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "Check for Updates…",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "menu_bar",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "id": "e3",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "Software Update",
+      "identifier": "sparkle-update",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e4",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "A new version of SparkleApp is available!",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e5",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "SparkleApp 2.1.0 is now available—you have 2.0.0.",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        },
+        {
+          "id": "e6",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Install Update",
+          "identifier": "install-update",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            2
+          ],
+          "children": []
+        },
+        {
+          "id": "e7",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Remind Me Later",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            3
+          ],
+          "children": []
+        },
+        {
+          "id": "e8",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Skip This Version",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            4
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": false,
+  "security_agent_active": false,
+  "truncated": false
+}

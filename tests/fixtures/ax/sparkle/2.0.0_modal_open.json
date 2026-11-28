@@ -1,0 +1,150 @@
+{
+  "bundle_id": "com.example.sparkleapp",
+  "app_version": "2.0.0",
+  "menu_bar": [
+    {
+      "id": "e1",
+      "role": "AXMenuBarItem",
+      "subrole": "",
+      "title": "SparkleApp",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [
+        "AXPress"
+      ],
+      "root": "menu_bar",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXMenuItem",
+          "subrole": "",
+          "title": "Check for Updates…",
+          "identifier": "",
+          "value": "",
+          "enabled": false,
+          "actions": [],
+          "root": "menu_bar",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "id": "e3",
+      "role": "AXWindow",
+      "subrole": "AXStandardWindow",
+      "title": "Untitled Document",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": []
+    }
+  ],
+  "sheets": [
+    {
+      "id": "e4",
+      "role": "AXSheet",
+      "subrole": "",
+      "title": "Save changes before closing?",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "sheets",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e5",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "Do you want to save the changes made to the document?",
+          "enabled": true,
+          "actions": [],
+          "root": "sheets",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e6",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Save",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "sheets",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        },
+        {
+          "id": "e7",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Cancel",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "sheets",
+          "path": [
+            0,
+            2
+          ],
+          "children": []
+        },
+        {
+          "id": "e8",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Don't Save",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "sheets",
+          "path": [
+            0,
+            3
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": true,
+  "security_agent_active": false,
+  "truncated": false
+}
