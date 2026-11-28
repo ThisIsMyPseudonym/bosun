@@ -1427,6 +1427,25 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
         finally:
             srv.close()
             sock4.unlink(missing_ok=True)
+
+        # 5. Slow dialog does NOT consume the session deadline (deadline starts at Allow, not at launch)
+        sock5 = sock_dir / "slow-dialog.sock"
+        rc, replies = _run_compiled_session(
+            out,
+            sock5,
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id=bid, bundle_path=bpath, params={"reason": "in_app_update"},
+                ),
+                protocol.sign_request(key, verb="quit", bundle_id=bid, bundle_path=bpath),
+                protocol.sign_request(key, verb="end", bundle_id=bid, bundle_path=bpath),
+            ],
+            env={**base_env, "BOSUN_TEST_DIALOG_DELAY_MS": "700"},
+            extra_args=("--deadline", "0.45"),
+        )
+        assert rc == 0 and len(replies) == 3
+        assert replies[0]["ok"] is True and replies[1]["ok"] is True and replies[2] == {"ok": True, "ended": True}
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)

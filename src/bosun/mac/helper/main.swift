@@ -245,12 +245,12 @@ func parseDeadlineArg() -> Double {
 
 func run() -> Int32 {
     let deadline = parseDeadlineArg()
-    let watchdog = startDeadlineWatchdog(seconds: deadline)
+    let handshakeTimeout = min(defaultRequestDeadlineSeconds, deadline)
+    var watchdog = startDeadlineWatchdog(seconds: handshakeTimeout)
     defer { watchdog.cancel() }
-    let deadlineAt = ProcessInfo.processInfo.systemUptime + deadline
 
     guard let sockPath = parseArg("--sock") else { return 2 }
-    guard let fd = connectSocket(sockPath, timeoutSeconds: deadline) else { return 3 }
+    guard let fd = connectSocket(sockPath, timeoutSeconds: handshakeTimeout) else { return 3 }
     defer { Darwin.close(fd) }
     guard let key = readLaunchKey(fd: fd) else { return 2 }
 
@@ -273,10 +273,18 @@ func run() -> Int32 {
         return sendSignedReply(fd: fd, key: key, nonce: firstReq.nonce, payload: refusal) ? 0 : 6
     }
 
+    // The confirmation dialog has its own 60 s timeout; do not burn the session deadline while waiting for Allow.
+    watchdog.cancel()
+    watchdog = startDeadlineWatchdog(seconds: dialogTimeoutSeconds + 10.0)
     let (maybeSession, beginPayload) = handleBegin(firstReq, fd: fd, sessionDeadlineSeconds: deadline)
     guard sendSignedReply(fd: fd, key: key, nonce: firstReq.nonce, payload: beginPayload) else { return 6 }
     guard var session = maybeSession else { return 0 }
-    return runSessionLoop(fd: fd, key: key, session: &session, seenNonces: &seenNonces, deadlineAt: deadlineAt)
+
+    // Start the confirmed session deadline at Allow, not at helper launch.
+    watchdog.cancel()
+    watchdog = startDeadlineWatchdog(seconds: deadline)
+    let sessionDeadlineAt = ProcessInfo.processInfo.systemUptime + deadline
+    return runSessionLoop(fd: fd, key: key, session: &session, seenNonces: &seenNonces, deadlineAt: sessionDeadlineAt)
 }
 
 exit(run())

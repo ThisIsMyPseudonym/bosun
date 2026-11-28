@@ -64,7 +64,7 @@ class AfterResult:
     """Final verdict produced by Bosun's own post-update check (never the agent's word)."""
 
     ok: bool
-    status: Literal["ok", "not_offered", "restored", "failed"]
+    status: Literal["ok", "not_offered", "restored", "failed", "partial"]
     version_after: str
     restored: bool
     reason: str
@@ -314,7 +314,10 @@ def _check_launch_health(snap: BeforeSnapshot, ctx: _AfterCtx) -> bool:
     return _wait_for(ctx.is_running, timeout_s=ctx.wait_running_s, pause=ctx.pause, clock=ctx.clock)
 
 
-def _judge_after(snap: BeforeSnapshot, ctx: _AfterCtx, *, ok: bool, mutated: bool, failure_reason: str) -> AfterResult:
+def _judge_after(
+    snap: BeforeSnapshot, ctx: _AfterCtx, *,
+    ok: bool, mutated: bool, failure_reason: str, helper_died: bool = False,
+) -> AfterResult:
     if not (snap.bundle_path.exists() or snap.bundle_path.is_symlink()):
         return _rollback(snap, f"Update failed and left no {snap.app_name} in Applications.", "", ctx)
     now_app = ctx.read(snap.bundle_path)
@@ -331,35 +334,43 @@ def _judge_after(snap: BeforeSnapshot, ctx: _AfterCtx, *, ok: bool, mutated: boo
     sig_err = _verify_signature_and_gatekeeper(snap, ctx.run, ctx.pause)
     if sig_err:
         return _rollback(snap, sig_err, now_app.version, ctx)
+    newer = app_is_newer(now_app.version, snap.version, snap.build)
     if not ok:
+        if helper_died and mutated and newer:
+            return _finish_newer(snap, now_app.version, ctx)
         why = failure_reason or f"Updating {snap.app_name} failed."
-        if mutated:
+        if mutated and newer:
             return _rollback(snap, why, now_app.version, ctx)
         staging.discard_copy(snap.kept_copy)
-        return AfterResult(ok=False, status="failed", version_after=now_app.version, restored=False, reason=why)
-    if not app_is_newer(now_app.version, snap.version, snap.build):
+        status: Literal["failed", "partial"] = "partial" if (mutated and helper_died) else "failed"
+        return AfterResult(ok=False, status=status, version_after=now_app.version, restored=False, reason=why)
+    if not newer:
         staging.discard_copy(snap.kept_copy)
         return AfterResult(
             ok=False, status="not_offered", version_after=now_app.version, restored=False,
             reason=f"{snap.app_name} is still {now_app.version}. Its updater may not offer the newer version yet.",
         )
+    return _finish_newer(snap, now_app.version, ctx)
+
+
+def _finish_newer(snap: BeforeSnapshot, new_ver: str, ctx: _AfterCtx) -> AfterResult:
     if not _check_launch_health(snap, ctx):
-        return _rollback(snap, f"Stopped: {snap.app_name} {now_app.version} failed to start after updating.", now_app.version, ctx)
+        return _rollback(snap, f"Stopped: {snap.app_name} {new_ver} failed to start after updating.", new_ver, ctx)
     staging.promote_copy(
         snap.kept_copy, ctx.kept_root,
         bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
     )
     return AfterResult(
-        ok=True, status="ok", version_after=now_app.version, restored=False,
-        reason=f"Updated {snap.app_name} from {snap.version} to {now_app.version}.",
+        ok=True, status="ok", version_after=new_ver, restored=False,
+        reason=f"Updated {snap.app_name} from {snap.version} to {new_ver}.",
     )
 
 
 def after(
     snap: BeforeSnapshot, *, store: Store | None, kept_root: Path, ok: bool = True, mutated: bool = True,
-    failure_reason: str = "", quit_fn: QuitFn | None = None, is_running_fn: IsRunningFn | None = None,
-    launch_fn: LaunchFn | None = None, run: RunFn | None = None, read: ReadFn | None = None,
-    pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    failure_reason: str = "", helper_died: bool = False, quit_fn: QuitFn | None = None,
+    is_running_fn: IsRunningFn | None = None, launch_fn: LaunchFn | None = None, run: RunFn | None = None,
+    read: ReadFn | None = None, pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
     wait_running_s: float = DEFAULT_LAUNCH_WAIT_S, quit_wait_s: float = DEFAULT_QUIT_WAIT_S,
 ) -> AfterResult:
     """Verify on-disk version, developer signature, Gatekeeper, and launch health; restore kept copy on failure."""
@@ -372,7 +383,7 @@ def after(
         wait_running_s=wait_running_s, quit_wait_s=quit_wait_s,
     )
     try:
-        return _judge_after(snap, ctx, ok=ok, mutated=mutated, failure_reason=failure_reason)
+        return _judge_after(snap, ctx, ok=ok, mutated=mutated, failure_reason=failure_reason, helper_died=helper_died)
     except Exception as exc:
         log.exception("post-update check for %s crashed", snap.app_name)
         return _rollback(snap, f"Stopped: Bosun's check of {snap.app_name} failed ({exc.__class__.__name__}).", "", ctx)

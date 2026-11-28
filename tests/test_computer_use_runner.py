@@ -652,3 +652,103 @@ def test_relaunch_pid_change_succeeds_for_same_signer_rolls_back_for_bad_signer_
     assert "2.1.0" in out_stuck.reason and "go back" in out_stuck.reason.lower()
     assert goback._read(st3).get(str(bundle)) == {"left": "2.1.0", "back": "2.0.0"}
     assert goback.listing(d3 / "kept-apps")[0]["kept"] == "2.0.0"
+
+
+def test_helper_error_after_mutating_press_still_runs_after_check_and_rollback(tmp_path, monkeypatch):
+    from bosun.collectors.mac import read_app
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    bundle = _make_app(
+        apps_dir / "SparkleApp.app",
+        bundle_id="com.example.sparkleapp",
+        version="2.0.0",
+        feed="https://example.com/appcast.xml",
+    )
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    item = {
+        "key": "mac-app:com.example.sparkleapp", "source": "mac-app", "package_id": "com.example.sparkleapp",
+        "name": "SparkleApp", "installed": "2.0.0", "available": "2.1.0", "location": str(bundle),
+        "self_updates": True, "updater_name": "the app's own update feed",
+    }
+
+    # 1. Helper dies (HelperTimeout) right after Install and Relaunch with bad signer -> rollback STILL happens
+    st1 = Store(tmp_path / "h1.db")
+    teams1 = {str(bundle): TEAM_A, "default": TEAM_A}
+    live1 = [bundle]
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", lambda _pid, _sig: live1.clear())
+
+    class _DieOnFinalPress(_FakeSession):
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            if verb == "press" and (params or {}).get("title") == "Install and Relaunch":
+                _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+                teams1[str(bundle)] = TEAM_B
+                raise cu_helper.HelperTimeout("session watchdog expired")
+            return super().call(verb, params=params, **kw)
+
+    out1 = inapp.run_tier1(
+        st1, tmp_path / "hd1", item,
+        open_session_fn=lambda *a, **kw: _DieOnFinalPress(
+            trees=[_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+        ),
+        run_cmd=_fake_codesign(teams1, running=live1), pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out1.status == "restored" and out1.restored is True and read_app(bundle).version == "2.0.0"
+
+    # 2. Helper dies mid-run after Install Update (before relaunch), bundle unchanged and valid -> partial, no restore
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    st2 = Store(tmp_path / "h2.db")
+    live2 = [bundle]
+    killed2: list[int] = []
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", lambda pid, _sig: killed2.append(pid))
+
+    class _DieAfterInstallUpdate(_FakeSession):
+        def __init__(self, trees):
+            super().__init__(trees=trees)
+            self.saw_install = False
+
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            if verb == "press" and (params or {}).get("title") == "Install Update":
+                self.saw_install = True
+                return {"ok": True}
+            if verb == "tree" and self.saw_install:
+                raise cu_helper.HelperTimeout("session expired during download")
+            return super().call(verb, params=params, **kw)
+
+    out2 = inapp.run_tier1(
+        st2, tmp_path / "hd2", item,
+        open_session_fn=lambda *a, **kw: _DieAfterInstallUpdate(
+            trees=[_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json")],
+        ),
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=live2), pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out2.status == "partial" and out2.restored is False
+    assert killed2 == []  # never killed or restored over live unchanged valid app
+    assert cu_store.is_not_offered(st2, "com.example.sparkleapp", "2.0.0", "2.1.0") is False
+
+    # 3. Helper dies right after final press with GOOD signer -> verifies and reports ok, session already closed
+    _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.0.0", feed="https://example.com/appcast.xml")
+    st3 = Store(tmp_path / "h3.db")
+    live3 = [bundle]
+    sessions3: list[_FakeSession] = []
+
+    class _DieGoodOnFinalPress(_FakeSession):
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            if verb == "press" and (params or {}).get("title") == "Install and Relaunch":
+                _make_app(bundle, bundle_id="com.example.sparkleapp", version="2.1.0", feed="https://example.com/appcast.xml")
+                raise cu_helper.HelperError("socket closed after press")
+            return super().call(verb, params=params, **kw)
+
+    def open3(*a, **kw):
+        s = _DieGoodOnFinalPress(
+            trees=[_fixture("sparkle/2.0.0_before.json"), _fixture("sparkle/2.0.0_offered.json"), _fixture("sparkle/2.0.0_ready.json")],
+        )
+        sessions3.append(s)
+        return s
+
+    out3 = inapp.run_tier1(
+        st3, tmp_path / "hd3", item, open_session_fn=open3,
+        run_cmd=_fake_codesign({"default": TEAM_A}, running=live3), pause=lambda _s: None, restart_wait_s=0.0,
+    )
+    assert out3.ok is True and out3.status == "ok" and out3.version_after == "2.1.0"
+    assert sessions3[0].exited is True

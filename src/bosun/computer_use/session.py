@@ -263,7 +263,7 @@ class HelperSession:
 
         def _run_launcher() -> None:
             try:
-                self._launch_res["res"] = self._run(argv, timeout=self._timeout)
+                self._launch_res["res"] = self._run(argv, timeout=self._timeout + DIALOG_TIMEOUT_S + 15.0)
             except BaseException as exc:
                 self._launch_res["exc"] = exc
             finally:
