@@ -227,15 +227,9 @@ def _cleanup_call(
 
 
 def _call_once(
-    app: Path,
-    verb: str,
-    bundle_id: str,
-    bundle_path: str,
-    params: Mapping[str, Any] | None,
-    run: RunFn,
-    timeout: float,
-    verify_peer: PeerCheck,
-    expected_pid: ExpectedPid,
+    app: Path, verb: str, bundle_id: str, bundle_path: str,
+    params: Mapping[str, Any] | None, run: RunFn, timeout: float,
+    verify_peer: PeerCheck, expected_pid: ExpectedPid,
 ) -> dict[str, Any]:
     """Run one authenticated helper invocation over a fresh private Unix domain socket."""
     launch_key = protocol.new_launch_key()
@@ -244,7 +238,8 @@ def _call_once(
     )
     call_dir, sock_path = _make_call_dir()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stop, slot = threading.Event(), {}
+    stop = threading.Event()
+    slot: dict[str, Any] = {}
     worker: threading.Thread | None = None
     helper_deadline = max(0.1, min(timeout, MAX_HELPER_DEADLINE_S))
     try:
@@ -255,8 +250,7 @@ def _call_once(
         worker = threading.Thread(
             target=_exchange,
             args=(srv, req, launch_key, time.monotonic() + timeout, verify_peer, expected_pid, stop, slot),
-            name="bosun-helper-ipc",
-            daemon=True,
+            name="bosun-helper-ipc", daemon=True,
         )
         worker.start()
         argv = [
@@ -278,6 +272,26 @@ def _call_once(
     raise HelperError(f"Bosun Helper did not answer ({detail})")
 
 
+def _check_reply_error(data_dir: Path, reply: Mapping[str, Any], attempt: int, attempts: int) -> bool:
+    """Handle `ok: False` replies; return True to retry on AX timeout, else raise the mapped HelperError."""
+    err = str(reply.get("error") or "")
+    msg = str(reply.get("message") or "")
+    if err in ("timeout", "ax_timeout"):
+        if attempt + 1 < attempts:
+            return True
+        raise HelperTimeout(msg or "Accessibility call timed out")
+    if err == "screen_locked":
+        raise ScreenLockedError(msg or "Unlock your Mac and try again")
+    if err == "untrusted":
+        helper_bundle.record_trust_state(data_dir, False)
+        raise HelperUntrusted(msg or "Accessibility permission is not granted")
+    if err == "auth_failed":
+        raise HelperAuthError(msg or "Helper authentication failed")
+    if err == "target_refused":
+        raise HelperError(msg or "Target refused by helper policy")
+    return False
+
+
 def call(
     data_dir: Path,
     verb: str,
@@ -293,7 +307,6 @@ def call(
     expected_pid: ExpectedPid = None,
 ) -> dict[str, Any]:
     """Invoke `Bosun Helper.app` for one verb, retrying AX timeouts up to `retries` times."""
-    _ = data_dir  # reserved for callers passing Settings.data_dir; auth uses socket key handshake
     if not machine.IS_MAC:
         raise HelperUnavailable(policy.MAC_ONLY_MSG)
     if verb not in protocol.ALLOWED_VERBS:
@@ -308,21 +321,8 @@ def call(
     attempts = max(1, retries)
     for attempt in range(attempts):
         reply = _call_once(app, verb, clean_id, clean_path, params, run, timeout, verify_peer, expected_pid)
-        if reply.get("ok") is False:
-            err = str(reply.get("error") or "")
-            if err in ("timeout", "ax_timeout"):
-                if attempt + 1 < attempts:
-                    continue
-                raise HelperTimeout(str(reply.get("message") or "Accessibility call timed out"))
-            if err == "screen_locked":
-                raise ScreenLockedError(str(reply.get("message") or "Unlock your Mac and try again"))
-            if err == "untrusted":
-                helper_bundle.record_trust_state(data_dir, False)
-                raise HelperUntrusted(str(reply.get("message") or "Accessibility permission is not granted"))
-            if err == "auth_failed":
-                raise HelperAuthError(str(reply.get("message") or "Helper authentication failed"))
-            if err == "target_refused":
-                raise HelperError(str(reply.get("message") or "Target refused by helper policy"))
+        if reply.get("ok") is False and _check_reply_error(data_dir, reply, attempt, attempts):
+            continue
         if verb == "trusted" and isinstance(reply.get("trusted"), bool):
             helper_bundle.record_trust_state(data_dir, bool(reply["trusted"]))
         elif verb in ("state", "tree", "press", "key", "menu") and reply.get("ok") is True:
