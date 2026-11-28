@@ -24,7 +24,13 @@ def test_helper_rebuilds_only_when_source_hash_changes_and_skips_off_mac(tmp_pat
 
     def fake_run(argv, timeout=300, **kw):
         if argv[0] == "/usr/bin/codesign":
-            signs.append(tuple(argv))
+            if "--sign" in argv:
+                signs.append(tuple(argv))
+                return proc.Result(tuple(argv), 0, "", "")
+            if "--verify" in argv:
+                return proc.Result(tuple(argv), 0, "", "")
+            if "-dv" in argv:
+                return proc.Result(tuple(argv), 0, "", "Identifier=com.bosun.helper\nCDHash=" + ("a" * 40) + "\n")
             return proc.Result(tuple(argv), 0, "", "")
         compiles.append(tuple(argv))
         out = argv[argv.index("-o") + 1]
@@ -55,21 +61,28 @@ def test_helper_rebuilds_only_when_source_hash_changes_and_skips_off_mac(tmp_pat
     assert stat.S_IMODE(os.lstat(state_dir).st_mode) == 0o700
     assert (state_dir / "helper.sha256").is_file()
     assert (state_dir / "binary.sha256").is_file()
+    assert (state_dir / "bundle.cdhash").read_text(encoding="utf-8").strip() == "a" * 40
 
-    # Second call with same source hash skips rebuild so TCC code-hash grant survives
+    # Second call with same source hash, binary hash, signature, and cdhash skips rebuild
     assert launcher.ensure_helper(app, data_dir=data_dir) == ""
     assert len(compiles) == 1 and len(signs) == 1
+
+    # Deleting binary.sha256 (mandatory) triggers rebuild from repo source
+    (state_dir / "binary.sha256").unlink()
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is False
+    assert launcher.ensure_helper(app, data_dir=data_dir) == ""
+    assert len(compiles) == 2 and len(signs) == 2
 
     # Tampering with the binary on disk triggers a rebuild from repo source
     binary.write_bytes(b"tampered-macho")
     assert launcher.ensure_helper(app, data_dir=data_dir) == ""
-    assert len(compiles) == 2 and len(signs) == 2
+    assert len(compiles) == 3 and len(signs) == 3
     assert binary.read_bytes() == b"fake-macho"
 
     # Changed source hash triggers rebuild
     monkeypatch.setattr(launcher, "helper_source_hash", lambda: "new-hash")
     assert launcher.ensure_helper(app, data_dir=data_dir) == ""
-    assert len(compiles) == 3 and len(signs) == 3
+    assert len(compiles) == 4 and len(signs) == 4
 
 
 def test_helper_build_failure_reports_error_and_leaves_no_partial_binary(tmp_path, monkeypatch):
@@ -164,6 +177,32 @@ def test_built_helper_bundle_passes_codesign_verify_strict_deep_on_mac(tmp_path,
     assert stat.S_IMODE(os.lstat(state_dir).st_mode) == 0o700
     assert (state_dir / "helper.sha256").is_file()
     assert (state_dir / "binary.sha256").is_file()
+    cdhash_file = state_dir / "bundle.cdhash"
+    assert cdhash_file.is_file()
+    saved_cdhash = cdhash_file.read_text(encoding="utf-8").strip()
+    assert len(saved_cdhash) >= 40
 
     verify = proc.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", str(bundle)], timeout=60)
     assert verify.ok, f"codesign verify failed: {verify.stderr}"
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is True
+
+    # Missing binary.sha256 fails closed
+    saved_bin_hash = (state_dir / "binary.sha256").read_text(encoding="utf-8")
+    (state_dir / "binary.sha256").unlink()
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is False
+    (state_dir / "binary.sha256").write_text(saved_bin_hash, encoding="utf-8")
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is True
+
+    # Mismatched cdhash fails closed
+    cdhash_file.write_text("0" * 40, encoding="utf-8")
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is False
+    cdhash_file.write_text(saved_cdhash, encoding="utf-8")
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is True
+
+    # Breaking the bundle seal (extra file inside Contents/Resources) fails codesign --verify --strict
+    from bosun.computer_use import helper
+    (bundle / "Contents" / "Resources").mkdir(exist_ok=True)
+    (bundle / "Contents" / "Resources" / "tampered.txt").write_text("oops", encoding="utf-8")
+    assert launcher.helper_up_to_date(app, data_dir=data_dir) is False
+    with pytest.raises(helper.HelperUnavailable, match="does not match"):
+        helper.call(data_dir, "trusted", run=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ran tampered")))

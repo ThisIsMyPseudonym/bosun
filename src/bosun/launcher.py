@@ -204,8 +204,13 @@ def helper_source_hash() -> str:
     return helper_bundle.helper_source_hash(helper_sources())
 
 
+def helper_status(app: Path | None = None, *, data_dir: Path | None = None) -> dict:
+    """Read-only status of `Bosun Helper.app` (presence, hashes, strict codesign, and CDHash)."""
+    return helper_bundle.helper_status(app or MAC_APP, data_dir=data_dir, source_hash_fn=helper_source_hash)
+
+
 def helper_up_to_date(app: Path | None = None, *, data_dir: Path | None = None) -> bool:
-    """True when `Bosun Helper.app` matches the repo source hash and recorded external binary hash."""
+    """True when `Bosun Helper.app` matches repo source hash, mandatory binary hash, strict codesign, and CDHash."""
     return helper_bundle.helper_up_to_date(app or MAC_APP, data_dir=data_dir, source_hash_fn=helper_source_hash)
 
 

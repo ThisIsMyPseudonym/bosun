@@ -81,6 +81,8 @@ def test_real_probe_helper_trust_is_read_only_never_prompts_and_detects_hash_mis
     (state_dir / "binary.sha256").write_text(
         hashlib.sha256(binary.read_bytes()).hexdigest(), encoding="utf-8"
     )
+    (state_dir / "bundle.cdhash").write_text("a" * 40, encoding="utf-8")
+    monkeypatch.setattr("bosun.computer_use.bundle.verify_signature", lambda _b, _c, run=None: True)
     s_with_data = type(s)(**{**s.__dict__, "data_dir": tmp_path / "existing-data"})
     seen: list[tuple] = []
 

@@ -1,31 +1,42 @@
 """Build and verify `Bosun Helper.app` without mutating the bundle after code signing.
 
-Build metadata markers live outside the bundle in a private `0700` state directory so
-`codesign --verify --strict --deep` remains intact on the built bundle.
+Build metadata markers (`helper.sha256`, `binary.sha256`, `bundle.cdhash`) live outside the bundle
+in a private `0700` state directory so `codesign --verify --strict --deep` remains intact on the built
+bundle. Every verification requires a matching source hash, mandatory binary hash, passing strict
+codesign verification, and matching build-time CDHash.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import plistlib
+import re
 import stat
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .. import machine, proc
 
+CODESIGN = "/usr/bin/codesign"
+HELPER_IDENTIFIER = "com.bosun.helper"
 HELPER_SOURCE_DIR = Path(__file__).resolve().parents[1] / "mac" / "helper"
 HELPER_INFO = {
     "CFBundleName": "Bosun Helper",
     "CFBundleDisplayName": "Bosun Helper",
-    "CFBundleIdentifier": "com.bosun.helper",
+    "CFBundleIdentifier": HELPER_IDENTIFIER,
     "CFBundleExecutable": "bosun-helper",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": "1.0",
     "LSUIElement": True,
     "LSMinimumSystemVersion": "13.0",
 }
+
+_IDENT_RE = re.compile(r"^Identifier=(.+)$", re.M)
+_CDHASH_RE = re.compile(r"^CDHash=([0-9a-fA-F]{32,128})$", re.M)
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
 
 STATE_DIR: Path | None = None  # test override via conftest when data_dir is omitted
 
@@ -83,33 +94,87 @@ def _write_marker(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+def bundle_cdhash(bundle: Path, run: Callable[..., proc.Result] = proc.run) -> str | None:
+    """Return the signed bundle's lowercase CDHash when its identifier is `com.bosun.helper`, else None."""
+    r = run([CODESIGN, "-dv", "--verbose=4", str(bundle)], timeout=30)
+    if not r.ok:
+        return None
+    text = f"{r.stderr}\n{r.stdout}"
+    ident = _IDENT_RE.search(text)
+    if not ident or ident.group(1).strip() != HELPER_IDENTIFIER:
+        return None
+    m = _CDHASH_RE.search(text)
+    return m.group(1).lower() if m else None
+
+
+def verify_signature(bundle: Path, expected_cdhash: str, run: Callable[..., proc.Result] = proc.run) -> bool:
+    """Run `codesign --verify --strict --deep` and match the bundle's CDHash against `expected_cdhash`."""
+    want = expected_cdhash.strip().lower()
+    if not _HEX_RE.fullmatch(want):
+        return False
+    if not run([CODESIGN, "--verify", "--strict", "--deep", str(bundle)], timeout=30).ok:
+        return False
+    actual = bundle_cdhash(bundle, run=run)
+    return actual is not None and hmac.compare_digest(actual, want)
+
+
+def _read_text(path: Path) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def helper_status(
+    mac_app: Path,
+    *,
+    data_dir: Path | None = None,
+    source_hash_fn: Callable[[], str] = helper_source_hash,
+) -> dict[str, Any]:
+    """Read-only verification of bundle presence, source/binary hashes, strict codesign, and CDHash."""
+    bundle = helper_app(mac_app)
+    binary = bundle / "Contents" / "MacOS" / "bosun-helper"
+    plist = bundle / "Contents" / "Info.plist"
+    if bundle.is_symlink() or binary.is_symlink() or plist.is_symlink() or not binary.is_file() or not plist.is_file():
+        return {"installed": False, "up_to_date": False, "hash_changed": False, "signature_ok": False, "cdhash": ""}
+    state_dir = helper_state_dir(data_dir)
+    if state_dir.is_symlink() or not state_dir.is_dir():
+        return {"installed": True, "up_to_date": False, "hash_changed": True, "signature_ok": False, "cdhash": ""}
+    src_marker = _read_text(state_dir / "helper.sha256")
+    bin_marker = _read_text(state_dir / "binary.sha256")
+    cdhash_marker = _read_text(state_dir / "bundle.cdhash") or ""
+    try:
+        actual_bin_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
+    except OSError:
+        return {"installed": True, "up_to_date": False, "hash_changed": True, "signature_ok": False, "cdhash": ""}
+    hash_ok = (
+        src_marker is not None
+        and hmac.compare_digest(src_marker, source_hash_fn())
+        and bin_marker is not None
+        and hmac.compare_digest(bin_marker, actual_bin_hash)
+    )
+    if not hash_ok:
+        return {"installed": True, "up_to_date": False, "hash_changed": True, "signature_ok": False, "cdhash": ""}
+    sig_ok = verify_signature(bundle, cdhash_marker, run=proc.run)
+    return {
+        "installed": True,
+        "up_to_date": sig_ok,
+        "hash_changed": False,
+        "signature_ok": sig_ok,
+        "cdhash": cdhash_marker.lower() if sig_ok else "",
+    }
+
+
 def helper_up_to_date(
     mac_app: Path,
     *,
     data_dir: Path | None = None,
     source_hash_fn: Callable[[], str] = helper_source_hash,
 ) -> bool:
-    """True when `Bosun Helper.app` matches the repo source hash and recorded external binary hash."""
-    bundle = helper_app(mac_app)
-    binary = bundle / "Contents" / "MacOS" / "bosun-helper"
-    plist = bundle / "Contents" / "Info.plist"
-    if bundle.is_symlink() or binary.is_symlink() or plist.is_symlink():
-        return False
-    if not binary.is_file() or not plist.is_file():
-        return False
-    state_dir = helper_state_dir(data_dir)
-    if state_dir.is_symlink() or not state_dir.is_dir():
-        return False
-    try:
-        if (state_dir / "helper.sha256").read_text(encoding="utf-8").strip() != source_hash_fn():
-            return False
-        bin_marker = state_dir / "binary.sha256"
-        return (
-            not bin_marker.is_file()
-            or bin_marker.read_text(encoding="utf-8").strip() == hashlib.sha256(binary.read_bytes()).hexdigest()
-        )
-    except OSError:
-        return False
+    """True when `Bosun Helper.app` matches repo source hash, mandatory binary hash, strict codesign, and CDHash."""
+    return bool(helper_status(mac_app, data_dir=data_dir, source_hash_fn=source_hash_fn)["up_to_date"])
 
 
 def _clean_legacy_bundle_markers(bundle: Path) -> None:
@@ -117,6 +182,26 @@ def _clean_legacy_bundle_markers(bundle: Path) -> None:
     res = bundle / "Contents" / "Resources"
     for name in ("helper.sha256", "binary.sha256"):
         (res / name).unlink(missing_ok=True)
+
+
+def _clear_failed_build(binary: Path, state_dir: Path) -> None:
+    for p in (binary, state_dir / "helper.sha256", state_dir / "binary.sha256", state_dir / "bundle.cdhash"):
+        p.unlink(missing_ok=True)
+
+
+def _compile_helper(compiler: str, tmp: Path, sources: tuple[Path, ...]) -> str:
+    r = proc.run(
+        [
+            "xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp),
+            *(str(p) for p in sources),
+            "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "CryptoKit",
+        ],
+        timeout=300,
+    )
+    if not r.ok:
+        tmp.unlink(missing_ok=True)
+        return (r.stderr or r.stdout).strip()[-400:] or f"swiftc exit {r.returncode}"
+    return ""
 
 
 def ensure_helper(
@@ -127,7 +212,7 @@ def ensure_helper(
     source_hash_fn: Callable[[], str] = helper_source_hash,
     sources_fn: Callable[[], tuple[Path, ...]] = helper_sources,
 ) -> str:
-    """Build and ad-hoc sign `Bosun Helper.app`, recording markers outside the bundle in a 0700 state dir."""
+    """Build and ad-hoc sign `Bosun Helper.app` from repo source, recording external hash + CDHash markers."""
     if not machine.IS_MAC or helper_up_to_date(mac_app, data_dir=data_dir, source_hash_fn=source_hash_fn):
         return ""
     compiler = compiler_fn()
@@ -137,31 +222,27 @@ def ensure_helper(
     contents = bundle / "Contents"
     (contents / "MacOS").mkdir(parents=True, exist_ok=True)
     binary, tmp = contents / "MacOS" / "bosun-helper", contents / "MacOS" / "bosun-helper.build"
-    r = proc.run(
-        [
-            "xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp),
-            *(str(p) for p in sources_fn()),
-            "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "CryptoKit",
-        ],
-        timeout=300,
-    )
-    if not r.ok:
-        tmp.unlink(missing_ok=True)
-        return (r.stderr or r.stdout).strip()[-400:] or f"swiftc exit {r.returncode}"
+    err = _compile_helper(compiler, tmp, sources_fn())
+    if err:
+        return err
     _clean_legacy_bundle_markers(bundle)
     (contents / "Info.plist").write_bytes(plistlib.dumps(HELPER_INFO, sort_keys=True))
     os.replace(tmp, binary)
     binary.chmod(0o755)
     sign = proc.run(
-        ["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", "com.bosun.helper", str(bundle)],
+        [CODESIGN, "--force", "--sign", "-", "--identifier", HELPER_IDENTIFIER, str(bundle)],
         timeout=60,
     )
     state_dir = helper_state_dir(data_dir)
     if not sign.ok:
-        for p in (binary, state_dir / "helper.sha256", state_dir / "binary.sha256"):
-            p.unlink(missing_ok=True)
+        _clear_failed_build(binary, state_dir)
         return (sign.stderr or sign.stdout).strip()[-400:] or f"codesign exit {sign.returncode}"
+    cdhash = bundle_cdhash(bundle, run=proc.run)
+    if not cdhash or not verify_signature(bundle, cdhash, run=proc.run):
+        _clear_failed_build(binary, state_dir)
+        return "codesign verification failed on built Bosun Helper.app"
     _ensure_private_state_dir(state_dir)
     _write_marker(state_dir / "helper.sha256", source_hash_fn())
     _write_marker(state_dir / "binary.sha256", hashlib.sha256(binary.read_bytes()).hexdigest())
+    _write_marker(state_dir / "bundle.cdhash", cdhash)
     return ""
