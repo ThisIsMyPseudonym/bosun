@@ -146,8 +146,8 @@ func handleTrusted(_ params: [String: Any]) -> [String: Any] {
     return ["ok": true, "trusted": AXIsProcessTrustedWithOptions(opts)]
 }
 
-func handleState(_ req: VerifiedRequest) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
+func handleState(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let pids = apps.map { Int($0.processIdentifier) }
     var windowsOut: [[String: Any]] = []
@@ -170,8 +170,8 @@ func handleState(_ req: VerifiedRequest) -> [String: Any] {
             "has_modal": hasModal, "security_agent_active": isSecurityAgentActive()]
 }
 
-func handleTree(_ req: VerifiedRequest, deadlineAt: Double) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
+func handleTree(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, deadlineAt: Double) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let axApp = makeAxApp(pid: app.processIdentifier, bundlePath: req.bundlePath)
@@ -222,8 +222,8 @@ func resolveElement(_ axApp: AXUIElement, allowedPids: Set<pid_t>, rootName: Str
     return cur
 }
 
-func handlePress(_ req: VerifiedRequest) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
+func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     guard let root = req.params["root"] as? String,
@@ -249,7 +249,7 @@ func handlePress(_ req: VerifiedRequest) -> [String: Any] {
     return err == .success ? ["ok": true] : ["ok": false, "error": "ax_error", "code": Int(err.rawValue)]
 }
 
-func handleKey(_ req: VerifiedRequest) -> [String: Any] {
+func handleKey(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
     let keyTable: [String: (CGKeyCode, CGEventFlags)] = [
         "Return": (36, []), "Escape": (53, []), "Tab": (48, []), "Shift-Tab": (48, .maskShift),
         "Space": (49, []), "Left": (123, []), "Right": (124, []), "Down": (125, []), "Up": (126, []),
@@ -257,7 +257,7 @@ func handleKey(_ req: VerifiedRequest) -> [String: Any] {
     guard let name = req.params["key"] as? String, let (code, flags) = keyTable[name] else {
         return ["ok": false, "error": "disallowed_key"]
     }
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
     guard let app = apps.first, !app.isTerminated, app.processIdentifier > 0 else {
         return ["ok": false, "error": "app_not_running"]
     }
@@ -279,11 +279,11 @@ func handleKey(_ req: VerifiedRequest) -> [String: Any] {
     return ["ok": true]
 }
 
-func handleMenu(_ req: VerifiedRequest) -> [String: Any] {
+func handleMenu(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
     guard let titles = req.params["titles"] as? [String], !titles.isEmpty else {
         return ["ok": false, "error": "invalid_params"]
     }
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let useExtras = (req.params["extras"] as? Bool) == true
@@ -315,8 +315,8 @@ func handleMenu(_ req: VerifiedRequest) -> [String: Any] {
     return err == .success ? ["ok": true] : ["ok": false, "error": "ax_error", "code": Int(err.rawValue)]
 }
 
-func handleQuit(_ req: VerifiedRequest) -> [String: Any] {
-    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
+func handleQuit(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any] {
+    let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids)
     var count = 0
     for app in apps where app.terminate() { count += 1 }
     return ["ok": true, "terminated": count]

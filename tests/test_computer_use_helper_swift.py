@@ -1,4 +1,4 @@
-"""Tests for native BosunHelper.swift source invariants, compilation, and safe IPC rejection."""
+"""Tests for native BosunHelper Swift source invariants, compilation, confirmation dialog, session protocol, and rate limit."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,32 @@ def _all_swift_source() -> str:
     return "\n".join(p.read_text(encoding="utf-8") for p in _swift_files())
 
 
-def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
+def _compile_helper(out: Path, *, extra_flags: tuple[str, ...] = ()) -> None:
+    r = proc.run(
+        [
+            "xcrun",
+            launcher.swiftc(),
+            "-swift-version",
+            "5",
+            "-O",
+            *extra_flags,
+            "-o",
+            str(out),
+            *(str(p) for p in _swift_files()),
+            "-framework",
+            "Cocoa",
+            "-framework",
+            "ApplicationServices",
+            "-framework",
+            "CryptoKit",
+        ],
+        timeout=300,
+    )
+    assert r.ok, r.stderr
+    assert out.is_file()
+
+
+def test_helper_swift_source_enforces_mac_bundle_path_timeout_dialog_and_peer_creds():
     src = _all_swift_source()
     for required in (
         "AXIsProcessTrustedWithOptions",
@@ -47,6 +73,14 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
         "kCGSessionOnConsoleKey",
         "NSRunningApplication",
         "SecurityAgent",
+        "NSAlert",
+        "CFBundleDisplayName",
+        "CFBundleName",
+        "displayName",
+        "refusesFirstResponder",
+        "abortModal",
+        "flock",
+        "BOSUN_TEST_DIALOG",
     ):
         assert required in src, f"missing {required} in BosunHelper Swift sources"
     assert "BOSUN_HELPER_KEY" not in src
@@ -66,6 +100,14 @@ def test_swift_and_python_allowed_verbs_are_identical():
     assert "screenshot" not in swift_verbs
 
 
+def test_swift_and_python_allowed_reasons_are_identical():
+    src = _all_swift_source()
+    m = re.search(r"enum\s+SessionReason\s*:\s*String[^{]*\{([^}]+)\}", src, re.DOTALL)
+    assert m is not None, "SessionReason enum not found in Swift source"
+    swift_reasons = set(re.findall(r'case\s+\w+\s*=\s*"([^"]+)"', m.group(1)))
+    assert swift_reasons == set(protocol.ALLOWED_REASONS)
+
+
 def test_swift_and_python_browser_denylists_are_identical():
     src = _all_swift_source()
     m = re.search(r"browserBundleIds\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
@@ -81,6 +123,7 @@ def _run_compiled_exchange(
     send_fn,
     *,
     env: dict[str, str],
+    extra_args: tuple[str, ...] = (),
     pass_fds: tuple[int, ...] = (),
 ) -> tuple[int, bytes | None]:
     """Host a 0700 Unix socket, run the compiled helper binary, and return `(returncode, raw_reply_frame)`."""
@@ -114,7 +157,7 @@ def _run_compiled_exchange(
         t = threading.Thread(target=worker, daemon=True)
         t.start()
         cp = subprocess.run(
-            [str(binary), "--sock", str(sock_path)],
+            [str(binary), "--sock", str(sock_path), *extra_args],
             env=env,
             pass_fds=pass_fds,
             stdin=subprocess.DEVNULL,
@@ -131,40 +174,93 @@ def _run_compiled_exchange(
         sock_path.unlink(missing_ok=True)
 
 
-def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_mac(tmp_path):
+def _run_compiled_session(
+    binary: Path,
+    sock_path: Path,
+    key: str,
+    requests: list[protocol.HelperRequest],
+    *,
+    env: dict[str, str],
+    extra_args: tuple[str, ...] = (),
+) -> tuple[int, list[dict]]:
+    """Run a multi-frame signed session against the compiled binary and return `(rc, verified_payloads)`."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    replies: list[dict] = []
+    errors: list[BaseException] = []
+    stop = threading.Event()
+    try:
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(1)
+        srv.settimeout(0.05)
+
+        def worker() -> None:
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                try:
+                    with conn:
+                        conn.settimeout(5.0)
+                        assert protocol.check_peer_uid(conn) is True
+                        protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+                        for req in requests:
+                            protocol.write_frame(conn, req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
+                            try:
+                                raw = protocol.read_frame(conn, max_bytes=protocol.MAX_REPLY_BYTES)
+                            except (protocol.ProtocolError, OSError):
+                                break
+                            parsed = json.loads(raw.decode("utf-8"))
+                            assert protocol.verify_reply(key, req.nonce, parsed) is True
+                            replies.append(parsed["payload"])
+                except BaseException as exc:
+                    errors.append(exc)
+                return
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        cp = subprocess.run(
+            [str(binary), "--sock", str(sock_path), *extra_args],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        stop.set()
+        t.join(timeout=2.0)
+        if errors:
+            raise errors[0]
+        return cp.returncode, replies
+    finally:
+        stop.set()
+        srv.close()
+        sock_path.unlink(missing_ok=True)
+
+
+def test_helper_swift_compiles_and_rejects_unauthenticated_or_pre_begin_ipc_on_mac(tmp_path):
     if not machine.IS_MAC or not launcher.swiftc():
         pytest.skip("swiftc on macOS not available")
 
+    # Production compilation (NO test-only flags)
     out = tmp_path / "BosunHelper"
-    r = proc.run(
-        [
-            "xcrun",
-            launcher.swiftc(),
-            "-swift-version",
-            "5",
-            "-O",
-            "-o",
-            str(out),
-            *(str(p) for p in _swift_files()),
-            "-framework",
-            "Cocoa",
-            "-framework",
-            "ApplicationServices",
-            "-framework",
-            "CryptoKit",
-        ],
-        timeout=300,
-    )
-    assert r.ok, r.stderr
-    assert out.is_file()
+    _compile_helper(out)
 
-    # Use a short 0700 socket dir so sun_path stays well under 104 bytes
     sock_dir = Path("/tmp") / f"bosun-swift-test-{os.getpid()}"
     sock_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(sock_dir, 0o700)
     try:
         key = protocol.new_launch_key()
         base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+        def send_key_and(frame_bytes: bytes):
+            def _send(conn: socket.socket) -> None:
+                protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+                protocol.write_frame(conn, frame_bytes, max_bytes=protocol.MAX_REQUEST_BYTES)
+            return _send
 
         # 1. Non-0700 parent directory -> refused without connecting
         bad_dir = Path("/tmp") / f"bosun-swift-world-{os.getpid()}"
@@ -191,29 +287,17 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
         )
         assert rc != 0
 
-        # 3. Bad MAC -> rejected with signed auth_failed reply and non-zero exit (no key in env)
-        bad_req = protocol.sign_request("w" * 64, verb="state", bundle_id="com.example.App",
-                                        bundle_path="/Applications/Example.app")
-
-        def send_key_and(frame_bytes: bytes):
-            def _send(conn: socket.socket) -> None:
-                protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
-                protocol.write_frame(conn, frame_bytes, max_bytes=protocol.MAX_REQUEST_BYTES)
-            return _send
-
-        rc, raw = _run_compiled_exchange(
-            out,
-            sock_dir / "badmac.sock",
-            send_key_and(bad_req.to_bytes()),
-            env=base_env,
+        # 3. Bad MAC -> rejected with signed auth_failed reply and non-zero exit
+        bad_req = protocol.sign_request(
+            "w" * 64, verb="state", bundle_id="com.example.App", bundle_path="/Applications/Example.app",
         )
-        assert rc != 0
-        assert raw is not None
+        rc, raw = _run_compiled_exchange(out, sock_dir / "badmac.sock", send_key_and(bad_req.to_bytes()), env=base_env)
+        assert rc != 0 and raw is not None
         parsed = json.loads(raw.decode("utf-8"))
         assert protocol.verify_reply(key, bad_req.nonce, parsed) is True
         assert parsed["payload"]["ok"] is False and parsed["payload"]["error"] == "auth_failed"
 
-        # 4. Unknown verb (even with valid HMAC computed with the launch key) -> rejected (no AX called)
+        # 4. Unknown verb (even with valid MAC) -> rejected
         bad_verb_req = {
             "verb": "shell",
             "bundle_id": "",
@@ -222,75 +306,337 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
             "ts": bad_req.ts,
             "nonce": "n" * 16,
             "mac": protocol._hmac_hex(
-                key,
-                protocol._request_mac_message(bad_req.ts, "n" * 16, "shell", "", "", "{}"),
+                key, protocol._request_mac_message(bad_req.ts, "n" * 16, "shell", "", "", "{}"),
             ),
         }
         rc, raw = _run_compiled_exchange(
-            out,
-            sock_dir / "badverb.sock",
-            send_key_and(protocol.canonical_json(bad_verb_req).encode("utf-8")),
-            env=base_env,
+            out, sock_dir / "badverb.sock", send_key_and(protocol.canonical_json(bad_verb_req).encode("utf-8")), env=base_env,
         )
-        assert rc != 0
-        assert raw is not None
+        assert rc != 0 and raw is not None
         parsed = json.loads(raw.decode("utf-8"))
         assert protocol.verify_reply(key, "n" * 16, parsed) is True
         assert parsed["payload"]["ok"] is False and parsed["payload"]["error"] == "auth_failed"
 
-        # 5. Oversized frame header after key handshake -> rejected immediately
+        # 5. Oversized frame header -> rejected immediately
         def send_oversize(conn: socket.socket) -> None:
             protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
             conn.sendall(struct.pack(">I", protocol.MAX_REQUEST_BYTES + 1))
 
-        rc, _ = _run_compiled_exchange(
-            out,
-            sock_dir / "oversize.sock",
-            send_oversize,
-            env=base_env,
-        )
+        rc, _ = _run_compiled_exchange(out, sock_dir / "oversize.sock", send_oversize, env=base_env)
         assert rc != 0
 
-        # 6. Socket key handshake (zero key in env or argv) + valid MAC on quit -> signed reply verified!
-        quit_req = protocol.sign_request(
-            key,
-            verb="quit",
-            bundle_id="com.bosun.nonexistent.test.bundle",
-            bundle_path="/Applications/NonexistentBosunTestApp.app",
-        )
-        rc, raw = _run_compiled_exchange(
-            out,
-            sock_dir / "sockkey.sock",
-            send_key_and(quit_req.to_bytes()),
-            env=base_env,
-        )
-        assert rc == 0
-        assert raw is not None
-        parsed = json.loads(raw.decode("utf-8"))
-        assert protocol.verify_reply(key, quit_req.nonce, parsed) is True
-        assert parsed["payload"] == {"ok": True, "terminated": 0}
-
-        # 7. Target policy enforced by the compiled binary itself: browser, /System, /Library/Apple, com.apple.*
-        refused_cases = [
-            ("browser", "com.google.Chrome", "/Applications/Google Chrome.app"),
-            ("system", "com.example.App", "/System/Applications/Calculator.app"),
-            ("libapple", "com.example.App", "/Library/Apple/Something.app"),
-            ("appleid", "com.apple.TextEdit", "/Applications/TextEdit.app"),
-        ]
-        for tag, bid, bpath in refused_cases:
-            req = protocol.sign_request(key, verb="state", bundle_id=bid, bundle_path=bpath)
-            rc, raw = _run_compiled_exchange(
-                out,
-                sock_dir / f"refuse-{tag}.sock",
-                send_key_and(req.to_bytes()),
-                env=base_env,
+        # 6. Every non-trusted verb before `begin` is refused (`tree`, `state`, `press`, `menu`, `key`, `quit`, `end`)
+        for verb in ("tree", "state", "press", "menu", "key", "quit", "end"):
+            req = protocol.sign_request(
+                key,
+                verb=verb,
+                bundle_id="com.bosun.nonexistent.test.bundle",
+                bundle_path="/Applications/NonexistentBosunTestApp.app",
             )
-            assert rc == 0
-            assert raw is not None
+            rc, raw = _run_compiled_exchange(
+                out, sock_dir / f"prebegin-{verb}.sock", send_key_and(req.to_bytes()), env=base_env,
+            )
+            assert rc == 0 and raw is not None
             parsed = json.loads(raw.decode("utf-8"))
             assert protocol.verify_reply(key, req.nonce, parsed) is True
             assert parsed["payload"]["ok"] is False
-            assert parsed["payload"]["error"] == "target_refused", f"{tag}: {parsed['payload']}"
+            assert parsed["payload"]["error"] == "session_required", f"{verb}: {parsed['payload']}"
+
+        # 7. Target policy and reason enum enforced on `begin` before any dialog
+        refused_cases = [
+            ("browser", "com.google.Chrome", "/Applications/Google Chrome.app", {"reason": "in_app_update"}, "target_refused"),
+            ("system", "com.example.App", "/System/Applications/Calculator.app", {"reason": "in_app_update"}, "target_refused"),
+            ("libapple", "com.example.App", "/Library/Apple/Something.app", {"reason": "in_app_update"}, "target_refused"),
+            ("appleid", "com.apple.TextEdit", "/Applications/TextEdit.app", {"reason": "in_app_update"}, "target_refused"),
+            ("badreason", "com.example.App", "/Applications/Example.app", {"reason": "arbitrary free text"}, "invalid_reason"),
+            ("noreason", "com.example.App", "/Applications/Example.app", {}, "invalid_reason"),
+        ]
+        for tag, bid, bpath, params, want_err in refused_cases:
+            req = protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=bpath, params=params)
+            rc, raw = _run_compiled_exchange(
+                out, sock_dir / f"refuse-{tag}.sock", send_key_and(req.to_bytes()), env=base_env,
+            )
+            assert rc == 0 and raw is not None
+            parsed = json.loads(raw.decode("utf-8"))
+            assert protocol.verify_reply(key, req.nonce, parsed) is True
+            assert parsed["payload"]["ok"] is False
+            assert parsed["payload"]["error"] == want_err, f"{tag}: {parsed['payload']}"
+
+        # 8. `trusted` with prompt=False works without a session or dialog and never acts on any app
+        trusted_req = protocol.sign_request(key, verb="trusted", params={"prompt": False})
+        rc, raw = _run_compiled_exchange(
+            out, sock_dir / "trusted.sock", send_key_and(trusted_req.to_bytes()), env=base_env,
+        )
+        assert rc == 0 and raw is not None
+        parsed = json.loads(raw.decode("utf-8"))
+        assert protocol.verify_reply(key, trusted_req.nonce, parsed) is True
+        assert parsed["payload"]["ok"] is True
+        assert isinstance(parsed["payload"]["trusted"], bool)
+    finally:
+        for p in sock_dir.iterdir():
+            p.unlink(missing_ok=True)
+        sock_dir.rmdir()
+
+
+def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_limit(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import plistlib
+
+    out = tmp_path / "BosunHelperDialogTest"
+    _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG",))
+
+    # Fake Applications dir with real on-disk Info.plist files
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    zoom_app = apps_dir / "zoom.us.app"
+    (zoom_app / "Contents").mkdir(parents=True)
+    (zoom_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({
+            "CFBundleIdentifier": "us.zoom.xos",
+            "CFBundleDisplayName": "Zoom Workplace",
+            "CFBundleName": "Zoom",
+        })
+    )
+    slack_app = apps_dir / "Slack.app"
+    (slack_app / "Contents").mkdir(parents=True)
+    (slack_app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({
+            "CFBundleIdentifier": "com.tinyspeck.slackmacgap",
+            "CFBundleName": "Slack",
+        })
+    )
+    bare_app = apps_dir / "BareTool.app"
+    bare_app.mkdir()
+
+    sock_dir = Path("/tmp") / f"bosun-swift-confirm-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    key = protocol.new_launch_key()
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+
+    def make_env(state_dir: Path, answer: str, dialog_out: Path | None = None, cooldown: str = "0") -> dict[str, str]:
+        env = {
+            "PATH": base_path,
+            "BOSUN_TEST_APPS_DIR": str(apps_dir),
+            "BOSUN_TEST_STATE_DIR": str(state_dir),
+            "BOSUN_TEST_DIALOG_ANSWER": answer,
+            "BOSUN_TEST_COOLDOWN_SECONDS": cooldown,
+        }
+        if dialog_out is not None:
+            env["BOSUN_TEST_DIALOG_OUT"] = str(dialog_out)
+        return env
+
+    try:
+        # 1. `begin` with Cancel -> signed `declined`, dialog uses on-disk CFBundleDisplayName (ignores hostile params)
+        d1 = tmp_path / "dialog1.json"
+        req_cancel = protocol.sign_request(
+            key,
+            verb="begin",
+            bundle_id="us.zoom.xos",
+            bundle_path=str(zoom_app),
+            params={
+                "reason": "in_app_update",
+                "app_name": "Hostile Spoofed App",
+                "name": "Click Allow Now",
+                "message": "Free text injection",
+            },
+        )
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "cancel.sock",
+            key,
+            [req_cancel],
+            env=make_env(tmp_path / "st1", "cancel", d1),
+        )
+        assert rc == 0 and len(replies) == 1
+        assert replies[0]["ok"] is False
+        assert replies[0]["error"] == "declined"
+        assert replies[0]["reason"] == "cancelled"
+        dialog_data = json.loads(d1.read_text(encoding="utf-8"))
+        assert "Zoom Workplace" in dialog_data["message"]
+        assert "to install its update" in dialog_data["message"]
+        assert "Hostile Spoofed App" not in dialog_data["message"]
+        assert "Hostile Spoofed App" not in dialog_data["informative"]
+        assert "Free text injection" not in dialog_data["message"]
+        assert "Click Allow Now" not in dialog_data["message"]
+        assert dialog_data["default_button"] == "Cancel"
+        assert dialog_data["buttons"] == ["Cancel", "Allow"]
+
+        # 2. `begin` with Timeout -> signed `declined` with reason `timeout`
+        req_timeout = protocol.sign_request(
+            key,
+            verb="begin",
+            bundle_id="us.zoom.xos",
+            bundle_path=str(zoom_app),
+            params={"reason": "ai_in_app_update"},
+        )
+        d2 = tmp_path / "dialog2.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "timeout.sock",
+            key,
+            [req_timeout],
+            env=make_env(tmp_path / "st2", "timeout", d2),
+        )
+        assert rc == 0 and len(replies) == 1
+        assert replies[0]["ok"] is False
+        assert replies[0]["error"] == "declined"
+        assert replies[0]["reason"] == "timeout"
+        assert "AI assistant" in json.loads(d2.read_text(encoding="utf-8"))["message"]
+
+        # 3. `begin` with Allow -> serves matching target verbs, refuses different targets & second `begin`, ends cleanly
+        d3 = tmp_path / "dialog3.json"
+        session_reqs = [
+            protocol.sign_request(
+                key, verb="begin", bundle_id="com.tinyspeck.slackmacgap", bundle_path=str(slack_app),
+                params={"reason": "in_app_update"},
+            ),
+            # Valid step for confirmed target
+            protocol.sign_request(
+                key, verb="quit", bundle_id="com.tinyspeck.slackmacgap", bundle_path=str(slack_app),
+            ),
+            # Different bundle_id -> refused
+            protocol.sign_request(
+                key, verb="quit", bundle_id="us.zoom.xos", bundle_path=str(slack_app),
+            ),
+            # Different bundle_path -> refused
+            protocol.sign_request(
+                key, verb="quit", bundle_id="com.tinyspeck.slackmacgap", bundle_path=str(zoom_app),
+            ),
+            # Mismatched explicit PID -> refused
+            protocol.sign_request(
+                key, verb="quit", bundle_id="com.tinyspeck.slackmacgap", bundle_path=str(slack_app),
+                params={"pid": 999999},
+            ),
+            # Second `begin` in the same launch -> refused without showing a second dialog
+            protocol.sign_request(
+                key, verb="begin", bundle_id="com.tinyspeck.slackmacgap", bundle_path=str(slack_app),
+                params={"reason": "in_app_update"},
+            ),
+            # Clean session end
+            protocol.sign_request(
+                key, verb="end", bundle_id="com.tinyspeck.slackmacgap", bundle_path=str(slack_app),
+            ),
+        ]
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "allow.sock",
+            key,
+            session_reqs,
+            env=make_env(tmp_path / "st3", "allow", d3),
+        )
+        assert rc == 0 and len(replies) == len(session_reqs)
+        assert replies[0]["ok"] is True and replies[0]["confirmed"] is True and replies[0]["app_name"] == "Slack"
+        assert replies[1] == {"ok": True, "terminated": 0}
+        assert replies[2]["ok"] is False and replies[2]["error"] == "target_mismatch"
+        assert replies[3]["ok"] is False and replies[3]["error"] == "target_mismatch"
+        assert replies[4]["ok"] is False and replies[4]["error"] == "target_mismatch"
+        assert replies[5]["ok"] is False and replies[5]["error"] == "session_already_active"
+        assert replies[6] == {"ok": True, "ended": True}
+        assert json.loads(d3.read_text(encoding="utf-8"))["app_name"] == "Slack"
+
+        # 4. FileManager.displayName fallback when Info.plist is absent (still ignores hostile request name)
+        d4 = tmp_path / "dialog4.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "bare.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="com.example.bare", bundle_path=str(bare_app),
+                    params={"reason": "in_app_update", "app_name": "EvilFake"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="com.example.bare", bundle_path=str(bare_app)),
+            ],
+            env=make_env(tmp_path / "st4", "allow", d4),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        bare_dialog = json.loads(d4.read_text(encoding="utf-8"))
+        assert "BareTool" in bare_dialog["message"] and "EvilFake" not in bare_dialog["message"]
+
+        # 5. Info.plist CFBundleIdentifier mismatch -> refused before any dialog
+        d5 = tmp_path / "dialog5.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "idmismatch.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="com.spoofed.id", bundle_path=str(zoom_app),
+                    params={"reason": "in_app_update"},
+                ),
+            ],
+            env=make_env(tmp_path / "st5", "allow", d5),
+        )
+        assert rc == 0 and len(replies) == 1
+        assert replies[0]["ok"] is False and replies[0]["error"] == "target_refused"
+        assert not d5.exists()
+
+        # 6. Rate limit: immediate second launch is refused without showing a dialog, allowed after cooldown
+        rl_state = tmp_path / "rl_state"
+        rl_d1, rl_d2, rl_d3 = tmp_path / "rl1.json", tmp_path / "rl2.json", tmp_path / "rl3.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "rl1.sock",
+            key,
+            [protocol.sign_request(
+                key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                params={"reason": "in_app_update"},
+            )],
+            env=make_env(rl_state, "cancel", rl_d1, cooldown="0.4"),
+        )
+        assert rc == 0 and replies[0]["error"] == "declined" and rl_d1.is_file()
+
+        # Immediate second launch -> refused by rate limit, no dialog shown
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "rl2.sock",
+            key,
+            [protocol.sign_request(
+                key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                params={"reason": "in_app_update"},
+            )],
+            env=make_env(rl_state, "allow", rl_d2, cooldown="0.4"),
+        )
+        assert rc == 0 and len(replies) == 1
+        assert replies[0]["ok"] is False and replies[0]["error"] == "rate_limited"
+        assert not rl_d2.exists()
+
+        # Wait past cooldown -> allowed again
+        time.sleep(0.45)
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "rl3.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(rl_state, "allow", rl_d3, cooldown="0.4"),
+        )
+        assert rc == 0 and replies[0]["ok"] is True and rl_d3.is_file()
+
+        # Symlinked state dir fails closed without showing dialog
+        rl_link = tmp_path / "rl_link"
+        rl_link.symlink_to(rl_state)
+        rl_d4 = tmp_path / "rl4.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "rl4.sock",
+            key,
+            [protocol.sign_request(
+                key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                params={"reason": "in_app_update"},
+            )],
+            env=make_env(rl_link, "allow", rl_d4, cooldown="0.4"),
+        )
+        assert rc == 0 and replies[0]["ok"] is False and replies[0]["error"] == "rate_limited"
+        assert not rl_d4.exists()
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)
@@ -301,38 +647,23 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
     if not machine.IS_MAC or not launcher.swiftc():
         pytest.skip("swiftc on macOS not available")
 
-    import time
-
     out = tmp_path / "BosunHelperSlow"
-    r = proc.run(
-        [
-            "xcrun",
-            launcher.swiftc(),
-            "-swift-version",
-            "5",
-            "-O",
-            "-DBOSUN_TEST_SLOW_PATH",
-            "-o",
-            str(out),
-            *(str(p) for p in _swift_files()),
-            "-framework",
-            "Cocoa",
-            "-framework",
-            "ApplicationServices",
-            "-framework",
-            "CryptoKit",
-        ],
-        timeout=300,
-    )
-    assert r.ok, r.stderr
+    _compile_helper(out, extra_flags=("-DBOSUN_TEST_DIALOG", "-DBOSUN_TEST_SLOW_PATH"))
 
     sock_dir = Path("/tmp") / f"bosun-swift-deadline-{os.getpid()}"
     sock_dir.mkdir(mode=0o700, exist_ok=True)
     os.chmod(sock_dir, 0o700)
-    base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "BOSUN_TEST_DIALOG_ANSWER": "allow",
+        "BOSUN_TEST_COOLDOWN_SECONDS": "0",
+        "BOSUN_TEST_STATE_DIR": str(tmp_path / "deadline_state"),
+    }
     key = protocol.new_launch_key()
+    bid = "com.bosun.nonexistent.test.bundle"
+    bpath = "/Applications/NonexistentBosunTestApp.app"
     try:
-        # 1. Overall deadline kills a stalled dispatch on its own
+        # 1. Overall deadline kills a stalled dispatch inside a confirmed session
         sock1 = sock_dir / "deadline.sock"
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(str(sock1))
@@ -340,16 +671,13 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
         srv.listen(1)
         srv.settimeout(5.0)
         try:
-            slow_req = protocol.sign_request(
-                key,
-                verb="quit",
-                bundle_id="com.bosun.nonexistent.test.bundle",
-                bundle_path="/Applications/NonexistentBosunTestApp.app",
-                params={"_test_sleep_ms": 5000},
-            )
+            begin_req = protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=bpath,
+                                              params={"reason": "in_app_update"})
+            slow_req = protocol.sign_request(key, verb="quit", bundle_id=bid, bundle_path=bpath,
+                                             params={"_test_sleep_ms": 5000})
             t0 = time.monotonic()
             p = subprocess.Popen(
-                [str(out), "--sock", str(sock1), "--deadline", "0.35"],
+                [str(out), "--sock", str(sock1), "--deadline", "0.45"],
                 env=base_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -358,6 +686,9 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
             conn, _ = srv.accept()
             with conn:
                 protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+                protocol.write_frame(conn, begin_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
+                begin_reply = json.loads(protocol.read_frame(conn, max_bytes=protocol.MAX_REPLY_BYTES).decode("utf-8"))
+                assert begin_reply["payload"]["ok"] is True
                 protocol.write_frame(conn, slow_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
                 rc = p.wait(timeout=3.0)
             elapsed = time.monotonic() - t0
@@ -375,13 +706,10 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
         srv.listen(1)
         srv.settimeout(5.0)
         try:
-            slow_req = protocol.sign_request(
-                key,
-                verb="quit",
-                bundle_id="com.bosun.nonexistent.test.bundle",
-                bundle_path="/Applications/NonexistentBosunTestApp.app",
-                params={"_test_sleep_ms": 8000},
-            )
+            begin_req = protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=bpath,
+                                              params={"reason": "in_app_update"})
+            slow_req = protocol.sign_request(key, verb="quit", bundle_id=bid, bundle_path=bpath,
+                                             params={"_test_sleep_ms": 8000})
             p = subprocess.Popen(
                 [str(out), "--sock", str(sock2), "--deadline", "10.0"],
                 env=base_env,
@@ -391,6 +719,9 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
             )
             conn, _ = srv.accept()
             protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+            protocol.write_frame(conn, begin_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
+            begin_reply = json.loads(protocol.read_frame(conn, max_bytes=protocol.MAX_REPLY_BYTES).decode("utf-8"))
+            assert begin_reply["payload"]["ok"] is True
             protocol.write_frame(conn, slow_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
             time.sleep(0.15)
             t_close = time.monotonic()
@@ -402,17 +733,47 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
             srv.close()
             sock2.unlink(missing_ok=True)
 
-        # 3. Idle peer (connects, receives key, never sends request) exits on deadline
-        sock3 = sock_dir / "idle.sock"
+        # 3. Peer disconnect while confirmation dialog is waiting makes helper exit promptly
+        sock3 = sock_dir / "disconnect-dialog.sock"
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(str(sock3))
         os.chmod(sock3, 0o600)
         srv.listen(1)
         srv.settimeout(5.0)
         try:
+            begin_req = protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=bpath,
+                                              params={"reason": "in_app_update"})
+            p = subprocess.Popen(
+                [str(out), "--sock", str(sock3), "--deadline", "10.0"],
+                env={**base_env, "BOSUN_TEST_DIALOG_DELAY_MS": "8000"},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            conn, _ = srv.accept()
+            protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+            protocol.write_frame(conn, begin_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
+            time.sleep(0.15)
+            t_close = time.monotonic()
+            conn.close()
+            rc = p.wait(timeout=3.0)
+            assert rc == 125
+            assert (time.monotonic() - t_close) < 2.0
+        finally:
+            srv.close()
+            sock3.unlink(missing_ok=True)
+
+        # 4. Idle peer (connects, receives key, never sends request) exits on deadline
+        sock4 = sock_dir / "idle.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock4))
+        os.chmod(sock4, 0o600)
+        srv.listen(1)
+        srv.settimeout(5.0)
+        try:
             t0 = time.monotonic()
             p = subprocess.Popen(
-                [str(out), "--sock", str(sock3), "--deadline", "0.35"],
+                [str(out), "--sock", str(sock4), "--deadline", "0.35"],
                 env=base_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -426,7 +787,7 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
             assert (time.monotonic() - t0) < 2.5
         finally:
             srv.close()
-            sock3.unlink(missing_ok=True)
+            sock4.unlink(missing_ok=True)
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)

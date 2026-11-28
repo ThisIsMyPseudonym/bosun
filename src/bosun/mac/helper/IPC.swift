@@ -147,6 +147,13 @@ func makeTimeval(_ seconds: Double) -> timeval {
     return timeval(tv_sec: secs, tv_usec: usecs)
 }
 
+func setSocketReadTimeout(fd: Int32, seconds: Double) {
+    var tv = makeTimeval(seconds)
+    _ = withUnsafePointer(to: &tv) {
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
+    }
+}
+
 func connectSocket(_ path: String, timeoutSeconds: Double = 5.0) -> Int32? {
     guard isPrivateSocketPath(path) else { return nil }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
