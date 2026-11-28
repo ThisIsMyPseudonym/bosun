@@ -148,11 +148,16 @@ MAC_INFO = {"CFBundleName": "Bosun", "CFBundleDisplayName": "Bosun", "CFBundleId
 # Bosun's own window: a real app with a Dock icon. It only ever loads the dashboard on this machine.
 MAC_INFO_NATIVE = {**{k: v for k, v in MAC_INFO.items() if k != "LSUIElement"}, "NSHighResolutionCapable": True,
                    "LSMinimumSystemVersion": "12.0", "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True}}
-HELPER_SOURCE = Path(__file__).with_name("mac") / "BosunHelper.swift"
+HELPER_SOURCE_DIR = Path(__file__).with_name("mac") / "helper"
 HELPER_INFO = {"CFBundleName": "Bosun Helper", "CFBundleDisplayName": "Bosun Helper",
                "CFBundleIdentifier": "com.bosun.helper", "CFBundleExecutable": "bosun-helper",
                "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0", "LSUIElement": True,
                "LSMinimumSystemVersion": "13.0"}
+
+
+def helper_sources() -> tuple[Path, ...]:
+    """All Swift source files compiled into `Bosun Helper.app`, in deterministic sorted order."""
+    return tuple(sorted(HELPER_SOURCE_DIR.glob("*.swift")))
 
 
 def swiftc() -> str | None:
@@ -193,7 +198,12 @@ def helper_app(app: Path | None = None) -> Path:
 
 
 def helper_source_hash() -> str:
-    h = hashlib.sha256(HELPER_SOURCE.read_bytes())
+    h = hashlib.sha256()
+    for src in helper_sources():
+        h.update(src.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(src.read_bytes())
+        h.update(b"\0")
     h.update(plistlib.dumps(HELPER_INFO, sort_keys=True))
     return h.hexdigest()
 
@@ -226,7 +236,7 @@ def ensure_helper(app: Path | None = None) -> str:
     (contents / "MacOS").mkdir(parents=True, exist_ok=True)
     (contents / "Resources").mkdir(exist_ok=True)
     binary, tmp = contents / "MacOS" / "bosun-helper", contents / "MacOS" / "bosun-helper.build"
-    r = proc.run(["xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp), str(HELPER_SOURCE),
+    r = proc.run(["xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp), *(str(p) for p in helper_sources()),
                   "-framework", "Cocoa", "-framework", "ApplicationServices", "-framework", "CryptoKit"], timeout=300)
     if not r.ok:
         tmp.unlink(missing_ok=True)

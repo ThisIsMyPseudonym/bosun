@@ -102,15 +102,20 @@ def _make_call_dir() -> tuple[Path, Path]:
 
 
 def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) -> tuple[str, str]:
-    """Validate target bundle identifier and path for non-`trusted` verbs."""
+    """Validate target bundle identifier and path for non-`trusted` verbs (matches Swift target policy)."""
     if verb == "trusted":
-        return bundle_id, ""
-    if not bundle_id.strip():
+        return "", ""
+    clean_id = bundle_id.strip()
+    if not clean_id:
         raise HelperError(f"verb {verb!r} requires a target bundle_id")
+    if policy.is_apple_bundle(clean_id):
+        raise HelperError(f"refusing to target Apple platform app: {clean_id!r}")
+    if policy.is_browser(clean_id):
+        raise HelperError(f"refusing to target browser: {clean_id!r}")
     resolved = appguard.bundle(str(bundle_path or ""))
     if resolved is None:
         raise HelperError(f"refusing to target non-Applications bundle path: {bundle_path!r}")
-    return bundle_id.strip(), str(resolved)
+    return clean_id, str(resolved)
 
 
 def _exchange(
@@ -257,5 +262,7 @@ def call(
                 raise HelperUntrusted(str(reply.get("message") or "Accessibility permission is not granted"))
             if err == "auth_failed":
                 raise HelperAuthError(str(reply.get("message") or "Helper authentication failed"))
+            if err == "target_refused":
+                raise HelperError(str(reply.get("message") or "Target refused by helper policy"))
         return reply
     raise HelperTimeout("Accessibility call timed out")

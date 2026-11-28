@@ -92,10 +92,28 @@ def test_helper_build_failure_reports_error_and_leaves_no_partial_binary(tmp_pat
     assert not (launcher.helper_app(app) / "Contents" / "Resources" / "helper.sha256").exists()
 
 
-def test_helper_source_hash_is_deterministic():
+def test_helper_source_hash_is_deterministic_and_covers_all_swift_files(tmp_path, monkeypatch):
+    sources = launcher.helper_sources()
+    assert len(sources) >= 2
     h1 = launcher.helper_source_hash()
     h2 = launcher.helper_source_hash()
     assert len(h1) == 64 and h1 == h2
+
+    # Mutating any single Swift source file changes the hash
+    copy_dir = tmp_path / "helper_src"
+    copy_dir.mkdir()
+    copied = []
+    for p in sources:
+        dst = copy_dir / p.name
+        dst.write_bytes(p.read_bytes())
+        copied.append(dst)
+    monkeypatch.setattr(launcher, "helper_sources", lambda: tuple(copied))
+    base = launcher.helper_source_hash()
+    for dst in copied:
+        orig = dst.read_bytes()
+        dst.write_bytes(orig + b"\n// mutated\n")
+        assert launcher.helper_source_hash() != base
+        dst.write_bytes(orig)
 
 
 def test_helper_client_refuses_stale_or_tampered_installed_helper(tmp_path, monkeypatch):

@@ -164,6 +164,26 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
         helper.call(tmp_path, "state", bundle_id="com.example.App",
                     bundle_path=tmp_path / "Evil.app", helper_app=app_bundle)
 
+    # Browser bundle id, com.apple.* id, /System and /Library/Apple paths -> refused before run()
+    monkeypatch.setattr("bosun.appguard.roots", lambda home=None: (tmp_path / "Applications",))
+    chrome = tmp_path / "Applications" / "Google Chrome.app"
+    chrome.mkdir(parents=True)
+    apple_app = tmp_path / "Applications" / "TextEdit.app"
+    apple_app.mkdir(parents=True)
+    never_run = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("helper must not run for refused target"))
+    with pytest.raises(helper.HelperError, match="browser"):
+        helper.call(tmp_path, "state", bundle_id="com.google.Chrome",
+                    bundle_path=chrome, helper_app=app_bundle, run=never_run)
+    with pytest.raises(helper.HelperError, match="Apple"):
+        helper.call(tmp_path, "state", bundle_id="com.apple.TextEdit",
+                    bundle_path=apple_app, helper_app=app_bundle, run=never_run)
+    with pytest.raises(helper.HelperError, match="bundle"):
+        helper.call(tmp_path, "state", bundle_id="com.example.App",
+                    bundle_path="/System/Applications/Calculator.app", helper_app=app_bundle, run=never_run)
+    with pytest.raises(helper.HelperError, match="bundle"):
+        helper.call(tmp_path, "state", bundle_id="com.example.App",
+                    bundle_path="/Library/Apple/Something.app", helper_app=app_bundle, run=never_run)
+
     # Forged reply MAC -> HelperAuthError
     def forged_reply(argv, timeout=30, env=None, **kw):
         sock_path = argv[argv.index("--sock") + 1]

@@ -14,18 +14,28 @@ from pathlib import Path
 import pytest
 
 from bosun import launcher, machine, proc
-from bosun.computer_use import protocol
+from bosun.computer_use import policy, protocol
 
-SWIFT = Path(__file__).resolve().parents[1] / "src" / "bosun" / "mac" / "BosunHelper.swift"
+
+def _swift_files() -> tuple[Path, ...]:
+    return launcher.helper_sources()
+
+
+def _all_swift_source() -> str:
+    return "\n".join(p.read_text(encoding="utf-8") for p in _swift_files())
 
 
 def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
-    src = SWIFT.read_text(encoding="utf-8")
+    src = _all_swift_source()
     for required in (
         "AXIsProcessTrustedWithOptions",
         "AXUIElementSetMessagingTimeout",
         "AXManualAccessibility",
         "AXSecureTextField",
+        "AXTextField",
+        "AXTextArea",
+        "AXWebArea",
+        "AXUIElementGetPid",
         "CGEvent",
         "postToPid",
         "HMAC",
@@ -38,19 +48,28 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
         "NSRunningApplication",
         "SecurityAgent",
     ):
-        assert required in src, f"missing {required} in BosunHelper.swift"
+        assert required in src, f"missing {required} in BosunHelper Swift sources"
     assert "BOSUN_HELPER_KEY" not in src
     assert "forceTerminate" not in src
     assert "--stdout" not in src
 
 
 def test_swift_and_python_allowed_verbs_are_identical():
-    src = SWIFT.read_text(encoding="utf-8")
+    src = _all_swift_source()
     m = re.search(r"allowedVerbs\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src)
     assert m is not None, "allowedVerbs not found in Swift source"
     swift_verbs = set(re.findall(r'"([^"]+)"', m.group(1)))
     assert swift_verbs == set(protocol.ALLOWED_VERBS)
     assert "screenshot" not in swift_verbs
+
+
+def test_swift_and_python_browser_denylists_are_identical():
+    src = _all_swift_source()
+    m = re.search(r"browserBundleIds\s*:\s*Set<String>\s*=\s*\[([^\]]+)\]", src, re.DOTALL)
+    assert m is not None, "browserBundleIds not found in Swift source"
+    swift_browsers = {b.lower() for b in re.findall(r'"([^"]+)"', m.group(1))}
+    python_browsers = {b.lower() for b in policy.BROWSER_BUNDLE_IDS}
+    assert swift_browsers == python_browsers
 
 
 def _run_compiled_exchange(
@@ -123,7 +142,7 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
             "-O",
             "-o",
             str(out),
-            str(SWIFT),
+            *(str(p) for p in _swift_files()),
             "-framework",
             "Cocoa",
             "-framework",
@@ -247,6 +266,28 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
         parsed = json.loads(raw.decode("utf-8"))
         assert protocol.verify_reply(key, quit_req.nonce, parsed) is True
         assert parsed["payload"] == {"ok": True, "terminated": 0}
+
+        # 7. Target policy enforced by the compiled binary itself: browser, /System, /Library/Apple, com.apple.*
+        refused_cases = [
+            ("browser", "com.google.Chrome", "/Applications/Google Chrome.app"),
+            ("system", "com.example.App", "/System/Applications/Calculator.app"),
+            ("libapple", "com.example.App", "/Library/Apple/Something.app"),
+            ("appleid", "com.apple.TextEdit", "/Applications/TextEdit.app"),
+        ]
+        for tag, bid, bpath in refused_cases:
+            req = protocol.sign_request(key, verb="state", bundle_id=bid, bundle_path=bpath)
+            rc, raw = _run_compiled_exchange(
+                out,
+                sock_dir / f"refuse-{tag}.sock",
+                send_key_and(req.to_bytes()),
+                env=base_env,
+            )
+            assert rc == 0
+            assert raw is not None
+            parsed = json.loads(raw.decode("utf-8"))
+            assert protocol.verify_reply(key, req.nonce, parsed) is True
+            assert parsed["payload"]["ok"] is False
+            assert parsed["payload"]["error"] == "target_refused", f"{tag}: {parsed['payload']}"
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)

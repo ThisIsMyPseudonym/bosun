@@ -48,6 +48,11 @@ def is_browser(bundle_id: str, kind: str = "") -> bool:
     return bundle_id.strip().lower() in _BROWSER_IDS_LOWER
 
 
+def is_apple_bundle(bundle_id: str) -> bool:
+    """True when the bundle identifier belongs to an Apple platform app (`com.apple.*`)."""
+    return bundle_id.strip().lower().startswith("com.apple.")
+
+
 def is_mau_app(bundle_id: str) -> bool:
     """True when the app is managed by Microsoft AutoUpdate (`msupdate`), which is out of scope for computer use."""
     return bundle_id.strip() in appupdaters.MAU_IDS
