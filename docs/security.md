@@ -219,16 +219,18 @@ Each item's details answer *"can someone hack my computer through this?"* from t
   guards, makes an atomic claim on the open offer and its stored input, and creates, approves, and spends one
   `Approval` through `Actions.permit`. It is not an owner-signed digest. Triage verdicts only match structured
   fields, and verdict prose never chooses an action or target.
-- On macOS, `Bosun Helper.app` holds Accessibility access so Bosun can click an app's own update menus. Because any
-  program running as you could launch that helper with its own key, the helper always asks you first before acting on
-  any app. It opens a native macOS dialog that says `"Bosun wants to click inside <App> to install its update."` (or
-  `"with an AI assistant"` for AI-assisted runs). The helper reads the app's name straight from its bundle on disk,
-  never from the request. **Cancel** is the default button, **Allow** turns on after a brief delay and ignores keyboard
-  focus, and the dialog cancels itself after 60 seconds. A rate limit blocks new dialogs for a few seconds after one is
-  shown, and each confirmation covers only that app for that single run. A program without Accessibility cannot press
-  the dialog's buttons, so a rogue launcher gets nothing. Residual risk: a program that already has Accessibility
-  access (such as a terminal you granted it to) could click Allow, but it already holds that power, so nothing is
-  escalated.
+- On macOS, `Bosun Helper.app` holds Accessibility access so Bosun can click an app's own update menus. Any program
+  running as you can launch the helper with its own key, so the security boundary is your click on **Allow**. Before
+  acting on any app, the helper opens a native macOS dialog that says what **Allow** grants (reading that app's
+  windows and pressing its buttons) and for how long (capped at 5 minutes). The app's name comes from its bundle on
+  disk (which must exist with a matching `Info.plist` bundle id), never from the request, and `trusted` is read-only.
+  **Cancel** is the default button, **Allow** turns on after a short delay and refuses keyboard focus, and the dialog
+  cancels itself after 60 seconds. Only one helper session may run at a time, and a cooldown slows repeated dialogs.
+  Because a same-user process can always delete or reset the helper's own files, the cooldown is nuisance control, not
+  a security boundary. When **Allow** is pressed, the helper checks that the dialog is active, key, and not covered by
+  another process's window, and cancels otherwise. Residual risks: you clicking **Allow** on a request you did not
+  make; a process that already has Accessibility (or an AI computer-use agent with it) pressing the dialog; and
+  overlay checks being best-effort rather than a complete defense against clickjacking.
 
 Known limit: Branch + test has no operating-system sandbox on Windows, or on Linux without `bwrap` and `socat`.
 There the allow-list of commands is the only limit, and a dependency's install script or a test still runs
