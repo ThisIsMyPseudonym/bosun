@@ -222,10 +222,13 @@ def active_run(store: Store) -> dict[str, Any] | None:
     return _run_dict(row)
 
 
-def recover_running(store: Store, *, now: float | None = None) -> int:
-    """At dashboard startup, mark any leftover `running` rows from a previous process as `interrupted`."""
+def recover_running(store: Store, *, now: float | None = None, kept_root: Path | None = None, **kw: Any) -> int:
+    """At dashboard startup, reconcile leftover `running` rows (running after-check when `kept_root` is given)."""
     if store.read_only:
         return 0
+    if kept_root is not None:
+        from . import recovery
+        return recovery.recover_interrupted_runs(store, kept_root=kept_root, now=now, **kw)
     ts = time.time() if now is None else now
     with store._tx(write=True) as db:
         cur = db.execute(

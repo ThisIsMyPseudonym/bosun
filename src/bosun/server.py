@@ -149,7 +149,9 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         recovered = astore.recover_running(store)
         if recovered:
             log.info("recovered %d interrupted automation firings", recovered)
-        recovered_inapp = cu_store.recover_running(store)
+        recovered_inapp = cu_store.recover_running(
+            store, kept_root=(s.data_dir / "kept-apps") if machine.IS_MAC else None,
+        )
         if recovered_inapp:
             log.info("recovered %d interrupted in-app update runs", recovered_inapp)
         apresets.seed(store)
