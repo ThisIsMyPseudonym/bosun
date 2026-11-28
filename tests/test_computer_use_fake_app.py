@@ -56,3 +56,60 @@ def test_fake_updater_app_supports_all_design_modes_is_outside_helper_hash_and_c
     )
     assert r.ok, r.stderr
     assert out.is_file()
+
+
+def test_macos_ui_bundle_allocation_uses_uuid_fails_if_exists_and_guards_rmtree(tmp_path: Path, monkeypatch):
+    import importlib.util
+    import uuid
+
+    ui_test_path = ROOT / "tests" / "test_computer_use_macos_ui.py"
+    src = ui_test_path.read_text(encoding="utf-8")
+    assert "os.getpid()" not in src, "macos_ui test must use UUID, not PID"
+
+    spec = importlib.util.spec_from_file_location("bosun_macos_ui_test_mod", ui_test_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    home = tmp_path / "home"
+    p1 = mod._allocate_fake_bundle_path(home=home)
+    p2 = mod._allocate_fake_bundle_path(home=home)
+    assert p1 != p2
+    assert p1.parent == home / "Applications"
+    assert p1.name.startswith("BosunFakeUpdater-") and p1.name.endswith(".app")
+
+    # Fails if the generated path already exists
+    fixed_uuid = uuid.UUID("11111111-2222-3333-4444-555555555555")
+    monkeypatch.setattr(mod.uuid, "uuid4", lambda: fixed_uuid)
+    existing = home / "Applications" / f"BosunFakeUpdater-{fixed_uuid.hex}.app"
+    existing.mkdir(parents=True)
+    with pytest.raises((FileExistsError, AssertionError)):
+        mod._allocate_fake_bundle_path(home=home)
+
+    # Guard 1: wrong parent refuses and preserves directory
+    wrong_parent = tmp_path / "Other" / "BosunFakeUpdater-abc.app"
+    wrong_parent.mkdir(parents=True)
+    with pytest.raises(AssertionError):
+        mod._safe_rmtree_fake_bundle(wrong_parent, home=home)
+    assert wrong_parent.is_dir()
+
+    # Guard 2: wrong prefix refuses and preserves directory
+    wrong_name = home / "Applications" / "RealApp.app"
+    wrong_name.mkdir(parents=True)
+    with pytest.raises(AssertionError):
+        mod._safe_rmtree_fake_bundle(wrong_name, home=home)
+    assert wrong_name.is_dir()
+
+    # Guard 3: symlink refuses and preserves target
+    real_target = tmp_path / "target_dir"
+    real_target.mkdir()
+    symlink_bundle = home / "Applications" / "BosunFakeUpdater-symlink.app"
+    symlink_bundle.symlink_to(real_target)
+    with pytest.raises(AssertionError):
+        mod._safe_rmtree_fake_bundle(symlink_bundle, home=home)
+    assert symlink_bundle.is_symlink() and real_target.is_dir()
+
+    # Valid bundle inside ~/Applications with BosunFakeUpdater- prefix is removed
+    (existing / "Contents").mkdir()
+    mod._safe_rmtree_fake_bundle(existing, home=home)
+    assert not existing.exists()

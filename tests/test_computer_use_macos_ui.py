@@ -12,6 +12,7 @@ import plistlib
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -75,11 +76,27 @@ def _build_fake_updater_bundle(bundle_path: Path) -> Path:
     return binary
 
 
+def _allocate_fake_bundle_path(*, home: Path | None = None) -> Path:
+    user_apps = (home or Path.home()) / "Applications"
+    user_apps.mkdir(parents=True, exist_ok=True)
+    bundle_path = user_apps / f"BosunFakeUpdater-{uuid.uuid4().hex}.app"
+    if bundle_path.exists() or bundle_path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite existing fake updater bundle: {bundle_path}")
+    return bundle_path
+
+
+def _safe_rmtree_fake_bundle(bundle_path: Path, *, home: Path | None = None) -> None:
+    expected_parent = ((home or Path.home()) / "Applications").resolve()
+    assert bundle_path.parent.resolve() == expected_parent, f"unexpected parent: {bundle_path.parent}"
+    assert bundle_path.name.startswith("BosunFakeUpdater-"), f"unexpected bundle name: {bundle_path.name}"
+    assert not bundle_path.is_symlink(), f"refusing to remove symlink: {bundle_path}"
+    if bundle_path.exists():
+        shutil.rmtree(bundle_path)
+
+
 def test_real_helper_reads_tree_and_presses_check_for_updates():
     real_data, real_helper = _require_local_macos_ui()
-    user_apps = Path.home() / "Applications"
-    user_apps.mkdir(parents=True, exist_ok=True)
-    bundle_path = user_apps / f"BosunFakeUpdater-{os.getpid()}.app"
+    bundle_path = _allocate_fake_bundle_path()
     proc_child: subprocess.Popen[bytes] | None = None
     try:
         binary = _build_fake_updater_bundle(bundle_path)
@@ -132,4 +149,4 @@ def test_real_helper_reads_tree_and_presses_check_for_updates():
                 proc_child.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 proc_child.kill()
-        shutil.rmtree(bundle_path, ignore_errors=True)
+        _safe_rmtree_fake_bundle(bundle_path)
