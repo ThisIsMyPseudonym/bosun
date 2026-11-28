@@ -748,6 +748,45 @@ FROM automation_firings;
 """
 
 
+# Text-only computer-use run log and not-offered cache: never stores screenshots or image bytes.
+IN_APP_UPDATES = """
+CREATE TABLE IF NOT EXISTS in_app_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,          -- stable row id for this in-app update run
+    trace_id TEXT NOT NULL DEFAULT '',             -- trace_id of the run in runs/spans
+    item_key TEXT NOT NULL,                        -- snapshot item key (e.g. mac-app:com.tinyspeck.slackmacgap)
+    bundle_id TEXT NOT NULL,                       -- macOS CFBundleIdentifier of the target app
+    app_name TEXT NOT NULL DEFAULT '',             -- display name of the target app
+    tier INTEGER NOT NULL DEFAULT 1,               -- 1 = scripted Tier 1 plan, 2 = scoped agent fallback
+    plan TEXT NOT NULL DEFAULT '',                 -- plan family name (e.g. sparkle, squirrel)
+    version_before TEXT NOT NULL DEFAULT '',       -- installed version before the run started
+    version_wanted TEXT NOT NULL DEFAULT '',       -- available version Bosun expected
+    version_after TEXT NOT NULL DEFAULT '',        -- installed version verified on disk after the run
+    status TEXT NOT NULL,                          -- running, ok, not_offered, cancelled, stopped, failed, restored, interrupted
+    step TEXT NOT NULL DEFAULT '',                 -- current or last plan step name
+    reason TEXT NOT NULL DEFAULT '',               -- redacted plain-text outcome, stop or rollback reason
+    restored INTEGER NOT NULL DEFAULT 0,           -- 1 = Bosun put the kept copy back after a failure or bad signer
+    actor TEXT NOT NULL DEFAULT 'user',            -- who started this run (user, agent:<name>, automation:<id>, assistant)
+    created REAL NOT NULL,                         -- Unix time this run row was created
+    finished REAL                                  -- Unix time this run reached a terminal status
+);
+CREATE TABLE IF NOT EXISTS in_app_verdicts (
+    bundle_id TEXT NOT NULL,                       -- macOS CFBundleIdentifier of the app
+    installed TEXT NOT NULL,                       -- installed version when checked
+    available TEXT NOT NULL,                       -- catalog available version that was checked
+    verdict TEXT NOT NULL,                         -- updater verdict observed from the app (e.g. not_offered)
+    checked_at REAL NOT NULL,                      -- Unix time this verdict was recorded (24-hour TTL)
+    PRIMARY KEY (bundle_id, installed, available)
+);
+CREATE INDEX IF NOT EXISTS in_app_runs_by_bundle ON in_app_runs (bundle_id, created DESC);
+CREATE INDEX IF NOT EXISTS in_app_runs_by_trace ON in_app_runs (trace_id);
+CREATE INDEX IF NOT EXISTS in_app_verdicts_by_checked ON in_app_verdicts (checked_at);
+CREATE VIEW IF NOT EXISTS v_in_app_runs AS
+SELECT id, trace_id, item_key, bundle_id, app_name, tier, plan, version_before, version_wanted,
+       version_after, status, step, reason, restored, actor, created, finished
+FROM in_app_runs;
+"""
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline", fn=_baseline),
     Migration(2, "tracing", fn=_tracing),
@@ -764,6 +803,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(13, "triage_rule_disputes", sql=TRIAGE_RULE_DISPUTES),
     Migration(14, "triage_last_error", fn=_triage_last_error),
     Migration(15, "automations", sql=AUTOMATIONS),
+    Migration(16, "in_app_updates", sql=IN_APP_UPDATES),
 )
 
 

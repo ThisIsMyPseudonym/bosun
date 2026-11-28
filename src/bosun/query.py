@@ -33,7 +33,7 @@ MAX_BYTES = 5_000_000  # of result text and blobs; a few rows of span attributes
 MAX_VALUE_BYTES = 10_000_000  # one string or blob SQLite may build (zeroblob(), printf('%.*c'), group_concat)
 
 VIEWS = ("v_current_items", "v_item_history", "v_open_vulns", "v_failures", "v_triage", "v_llm_spend", "v_ai_spend",
-         "v_actions", "v_automations", "v_automation_firings")
+         "v_actions", "v_automations", "v_automation_firings", "v_in_app_runs")
 
 # Every table SQL may read, with every column it may read. A column added by a later migration is not readable
 # until it is listed here or in HIDDEN: tests/test_query.py fails until someone decides which.
@@ -66,6 +66,10 @@ READABLE: dict[str, frozenset[str]] = {name: frozenset(cols.split()) for name, c
                    "cooldown_s model_jobs_per_day grant_digest granted_by granted_at created updated",
     "automation_firings": "id automation_id automation_name event_kind event_ref dedup_key depth status due deadline "
                           "input trace_id reason decided_by decided started_at created finished",
+    # Text-only computer-use run history and not_offered cache (no screenshot or image columns exist).
+    "in_app_runs": "id trace_id item_key bundle_id app_name tier plan version_before version_wanted version_after "
+                   "status step reason restored actor created finished",
+    "in_app_verdicts": "bundle_id installed available verdict checked_at",
 }.items()}
 HIDDEN: dict[str, frozenset[str]] = {
     "snapshots": frozenset({"items"}),  # the blob: megabytes, and the rows in snapshot_items say the same

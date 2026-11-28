@@ -514,8 +514,17 @@ class Store:
                 "AND COALESCE(finished, created) < ?",
                 (now - RECORD_DAYS * day,),
             ).rowcount
+            in_app_runs = self._db.execute(
+                "DELETE FROM in_app_runs WHERE status != 'running' AND COALESCE(finished, created) < ?",
+                (now - RECORD_DAYS * day,),
+            ).rowcount
+            in_app_verdicts = self._db.execute(
+                "DELETE FROM in_app_verdicts WHERE checked_at < ?",
+                (now - RECORD_DAYS * day,),
+            ).rowcount
         return {"cache": cache, "jobs": jobs, "fixes": fixes, "llm_calls": llm, "audit": audit,
-                "conversations": chats, "triage": triage, "automation_firings": firings}
+                "conversations": chats, "triage": triage, "automation_firings": firings,
+                "in_app_runs": in_app_runs, "in_app_verdicts": in_app_verdicts}
 
     # --- the audit trail (written by registry.Actions.run) ------------------------------------------------------
     def record_action(self, *, actor: str, action: str, args: dict, risk: str, surface: str, trace_id: str,
