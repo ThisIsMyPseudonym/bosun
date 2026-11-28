@@ -55,6 +55,8 @@ CHROMIUM_APPS: dict[str, str] = {
 }
 _CHROMIUM_BY_LOWER: dict[str, str] = {bid.lower(): app_id for bid, app_id in CHROMIUM_APPS.items()}
 
+FIREFOX_BUNDLE_ID = "org.mozilla.firefox"
+
 
 def is_browser(bundle_id: str, kind: str = "") -> bool:
     """True when the item is a browser by kind or by bundle identifier (case-insensitive)."""
@@ -81,6 +83,11 @@ def chromium_relaunch_id(bundle_id: str) -> str:
 def is_chromium(bundle_id: str) -> bool:
     """True when `bundle_id` is a Chromium browser handled via `relaunch.staged()` + `relaunch.relaunch()`."""
     return bool(chromium_relaunch_id(bundle_id))
+
+
+def is_firefox(bundle_id: str) -> bool:
+    """True when `bundle_id` is Mozilla Firefox."""
+    return bundle_id.strip().lower() == FIREFOX_BUNDLE_ID.lower()
 
 
 def is_apple_bundle(bundle_id: str) -> bool:
@@ -115,5 +122,7 @@ def is_squirrel(bundle_id: str) -> bool:
 
 
 def app_slug(bundle_id: str) -> str:
-    """Short app slug for any known Tier 1 app (Squirrel or Chromium), or empty string."""
+    """Short app slug for any known Tier 1 app, or empty string."""
+    if is_firefox(bundle_id):
+        return "firefox"
     return squirrel_slug(bundle_id) or chromium_relaunch_id(bundle_id)

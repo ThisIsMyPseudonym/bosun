@@ -24,6 +24,7 @@ from .computer_use import (
 from .computer_use.plans import (
     CHROMIUM_PLAN,
     DEFAULT_NOT_OFFERED_PHRASES,
+    FIREFOX_PLAN,
     SPARKLE_PLAN,
     SQUIRREL_PLAN,
     MatchResult,
@@ -362,7 +363,7 @@ def run_tier1(
 
 
 __all__ = [
-    "CHROMIUM_PLAN", "DEFAULT_NOT_OFFERED_PHRASES", "SPARKLE_PLAN", "SQUIRREL_PLAN", "MatchResult", "Plan",
-    "RunOutcome", "Step", "active_state", "detect_not_offered", "is_busy", "match_step", "normalize_label",
+    "CHROMIUM_PLAN", "DEFAULT_NOT_OFFERED_PHRASES", "FIREFOX_PLAN", "SPARKLE_PLAN", "SQUIRREL_PLAN", "MatchResult",
+    "Plan", "RunOutcome", "Step", "active_state", "detect_not_offered", "is_busy", "match_step", "normalize_label",
     "plan_for", "release_lock", "run_tier1", "sparkle_localized_strings", "try_acquire",
 ]

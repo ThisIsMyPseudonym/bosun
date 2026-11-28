@@ -137,6 +137,32 @@ CHROMIUM_PLAN = Plan(
     ),
 )
 
+FIREFOX_PLAN = Plan(
+    family="firefox",
+    timeout_s=600.0,
+    steps=(
+        Step(
+            name="open_about",
+            action="menu",
+            role="AXMenuItem",
+            titles=("About Firefox", "About Mozilla Firefox"),
+            section="menu_bar",
+            timeout_s=30.0,
+            menu_roots=("Firefox",),
+        ),
+        Step(
+            name="restart_to_update",
+            action="press",
+            role="AXButton",
+            titles=("Restart to Update Firefox", "Restart to update Firefox", "Restart to Update"),
+            identifiers=("restart-update",),
+            section="windows",
+            timeout_s=570.0,
+            mutates=True,
+        ),
+    ),
+)
+
 
 def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Plan | None:
     """Return the Tier 1 scripted update plan for `bundle_id`, or None when unsupported or excluded."""
@@ -147,6 +173,8 @@ def plan_for(bundle_id: str, *, is_sparkle: bool = False, kind: str = "") -> Pla
         return None
     if policy.is_chromium(bid):
         return CHROMIUM_PLAN
+    if policy.is_firefox(bid):
+        return FIREFOX_PLAN
     if policy.is_browser(bid, kind):
         return None
     if policy.is_squirrel(bid):
