@@ -301,7 +301,8 @@ func handleMenu(_ req: VerifiedRequest, pinnedPids: Set<pid_t>) -> [String: Any]
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let useExtras = (req.params["extras"] as? Bool) == true
-    if !useExtras { app.activate(options: []) }
+    let shouldActivate = (req.params["activate"] as? Bool) ?? true
+    if !useExtras && shouldActivate { app.activate(options: []) }
     let axApp = makeAxApp(pid: app.processIdentifier, bundlePath: req.bundlePath)
     let (_, rawRoot) = axCopy(axApp, useExtras ? "AXExtrasMenuBar" : kAXMenuBarAttribute)
     guard var current = asAXUIElement(rawRoot) else { return ["ok": false, "error": "menu_not_found"] }

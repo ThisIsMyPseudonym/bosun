@@ -133,6 +133,17 @@ VIEWS: dict[str, tuple[str, dict[str, str], str]] = {
          "decided_by": "Who approved or declined an offer (`user`), or empty."},
         "SELECT datetime(created, 'unixepoch', 'localtime') AS at, automation_name, event_kind, status, reason "
         "FROM v_automation_firings ORDER BY created DESC LIMIT 20"),
+    "v_in_app_runs": (
+        "History of scripted and agent in-app updates: app, plan, versions before and after, step, outcome and whether "
+        "Bosun put the kept copy back. Text only; no screenshots are ever stored.",
+        {"tier": "1 = scripted Tier 1 plan, 2 = scoped agent fallback.",
+         "plan": "Plan family name (e.g. sparkle, squirrel).",
+         "status": "running, ok, not_offered, cancelled, stopped, failed, restored or interrupted.",
+         "step": "Current or last plan step name.",
+         "restored": "1 = Bosun put the earlier kept copy back after a failure or signer mismatch.",
+         "actor": "Who started the run (user, agent:<name>, automation:<id>, assistant)."},
+        "SELECT datetime(created, 'unixepoch', 'localtime') AS at, app_name, plan, version_before, version_after, "
+        "status, restored, reason FROM v_in_app_runs ORDER BY created DESC LIMIT 20"),
 }
 
 TABLES: dict[str, str] = {
@@ -165,6 +176,10 @@ TABLES: dict[str, str] = {
     "automations": "Owner-written automation rules (trigger, conditions, action, scope, grant and limits).",
     "automation_firings": "One row per event that matched an automation, with status, resolved input, trace_id and "
                           "reason. Terminal rows are kept for a year.",
+    "in_app_runs": "Text-only log of in-app update runs (Sparkle, Squirrel, etc.), with versions before/after, step, "
+                   "status and rollback flag. Never stores screenshots. Terminal rows are kept for a year.",
+    "in_app_verdicts": "Short-lived (24-hour) cache of not_offered verdicts observed from an app's own updater, keyed "
+                       "by bundle_id, installed version and available version.",
 }
 
 # for columns the schema has no comment on (tables from before comments were written)

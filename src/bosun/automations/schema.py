@@ -30,6 +30,7 @@ ActionName = Literal[
     "pin_mcp",
     "relaunch_app",
     "open_app",
+    "update_in_app",
 ]
 
 ALLOWLIST: frozenset[str] = frozenset({
@@ -42,8 +43,9 @@ ALLOWLIST: frozenset[str] = frozenset({
     "pin_mcp",
     "relaunch_app",
     "open_app",
+    "update_in_app",
 })
-SYSTEM_ACTIONS: frozenset[str] = frozenset({"relaunch_app", "open_app"})
+SYSTEM_ACTIONS: frozenset[str] = frozenset({"relaunch_app", "open_app", "update_in_app"})
 MODEL_ACTIONS: frozenset[str] = frozenset({"start_fix", "explain_item"})
 GRANT_TTL_S: int = 90 * 86400
 UNSET_PROJECT: str = "__pick_project__"
@@ -246,6 +248,7 @@ SCOPE_BY_ACTION: dict[str, type[BaseModel]] = {
     "pin_mcp": PinMcpScope,
     "relaunch_app": AppActionScope,
     "open_app": AppActionScope,
+    "update_in_app": AppActionScope,
 }
 
 

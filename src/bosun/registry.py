@@ -199,7 +199,7 @@ class QueryIn(_In):
     sql: str = Field(min_length=1, max_length=4000,
                      description="One SELECT over the views and tables in docs/data-model.md (start with v_current_items, "
                                  "v_item_history, v_open_vulns, v_failures, v_triage, v_llm_spend, v_ai_spend, v_actions, "
-                                 "v_automations, v_automation_firings)")
+                                 "v_automations, v_automation_firings, v_in_app_runs)")
     limit: int = Field(500, ge=1, le=5000, description="Most rows to return")
 
 
@@ -493,6 +493,8 @@ SPECS: dict[str, ActionSpec] = _specs(
                Risk.SYSTEM, RelaunchIn, "POST", "/api/relaunch", 202),
     ActionSpec("open_app", "Open a Mac app that updates itself, so its updater runs",
                Risk.SYSTEM, KeyIn, "POST", "/api/open-app"),
+    ActionSpec("update_in_app", "Update a self-updating Mac app through its own menu and restart it",
+               Risk.SYSTEM, KeyIn, "POST", "/api/in-app/update", 202),
     ActionSpec("watch_app", "Watch a Mac app you are updating by hand, so Bosun notices when the new version is there",
                Risk.LOCAL, KeyIn, "POST", "/api/watch-app"),
     ActionSpec("check_app", "Look now at the Mac apps being watched for a manual update",
@@ -574,7 +576,7 @@ DEMO_REFUSED = frozenset({"refresh", "recheck_project", "explain_item", "triage"
                           "ai_logins", "add_ai_login", "set_ai_login",
                           "ai_routing", "set_ai_routing", "set_quota_override",
                           "save_automation", "set_automation_enabled", "renew_automation",
-                          "delete_automation", "pause_automations", "decide_offer", "helper_trust"})
+                          "delete_automation", "pause_automations", "decide_offer", "helper_trust", "update_in_app"})
 
 
 def is_agent(actor: Actor) -> bool:

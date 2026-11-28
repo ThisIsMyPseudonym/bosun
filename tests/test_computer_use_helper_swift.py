@@ -625,6 +625,43 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         assert "for up to 5 minutes" in d_agent_data["message"]
         assert d_agent_data["informative"].startswith("An AI agent asked Bosun to update Zoom Workplace.")
 
+        # 2b2. `assistant_in_app_update` and `offer_in_app_update` reasons state who started the run
+        d_asst = tmp_path / "dialog_assistant.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "assistant_reason.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "assistant_in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_asst", "allow", d_asst),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        d_asst_data = json.loads(d_asst.read_text(encoding="utf-8"))
+        assert "Ask Bosun asked to update Zoom Workplace" in d_asst_data["informative"]
+
+        d_offer = tmp_path / "dialog_offer.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "offer_reason.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "offer_in_app_update"},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_offer", "allow", d_offer),
+        )
+        assert rc == 0 and replies[0]["ok"] is True
+        d_offer_data = json.loads(d_offer.read_text(encoding="utf-8"))
+        assert "An automation you set up asked to update Zoom Workplace; you approved it in Bosun" in d_offer_data["informative"]
+
         # 2c. Shorter deadline (90 s) is preserved and shown accurately
         d_short = tmp_path / "dialog_short.json"
         rc, replies = _run_compiled_session(
@@ -1390,7 +1427,133 @@ def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tm
         finally:
             srv.close()
             sock4.unlink(missing_ok=True)
+
+        # 5. Slow dialog does NOT consume the session deadline (deadline starts at Allow, not at launch)
+        sock5 = sock_dir / "slow-dialog.sock"
+        rc, replies = _run_compiled_session(
+            out,
+            sock5,
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id=bid, bundle_path=bpath, params={"reason": "in_app_update"},
+                ),
+                protocol.sign_request(key, verb="quit", bundle_id=bid, bundle_path=bpath),
+                protocol.sign_request(key, verb="end", bundle_id=bid, bundle_path=bpath),
+            ],
+            env={**base_env, "BOSUN_TEST_DIALOG_DELAY_MS": "700"},
+            extra_args=("--deadline", "0.45"),
+        )
+        assert rc == 0 and len(replies) == 3
+        assert replies[0]["ok"] is True and replies[1]["ok"] is True and replies[2] == {"ok": True, "ended": True}
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)
         sock_dir.rmdir()
+
+
+def test_helper_swift_repinning_requires_all_old_pids_exited_same_exec_and_valid_policy(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import plistlib
+
+    apps_dir = tmp_path / "Applications"
+    apps_dir.mkdir()
+    app = apps_dir / "SparkleApp.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    exec_path = app / "Contents" / "MacOS" / "SparkleApp"
+    exec_path.write_bytes(b"#!/bin/sh\n")
+    other_exec = app / "Contents" / "MacOS" / "OtherBin"
+    other_exec.write_bytes(b"#!/bin/sh\n")
+    (app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({
+            "CFBundleIdentifier": "com.example.sparkleapp",
+            "CFBundleDisplayName": "SparkleApp",
+            "CFBundleExecutable": "SparkleApp",
+        })
+    )
+
+    driver = tmp_path / "main.swift"
+    driver.write_text(
+        f"""
+import Foundation
+let bid = "com.example.sparkleapp"
+let bpath = {json.dumps(str(app))}
+let exe = {json.dumps(str(exec_path))}
+let otherExe = {json.dumps(str(other_exec))}
+
+let r1 = resolveRepinnedPids(
+    sessionBundleId: bid, sessionBundlePath: bpath,
+    currentPinnedPids: [100], pinnedExecutablePath: exe,
+    pidAlive: {{ $0 == 100 }},
+    candidates: [
+        CandidateProcess(pid: 100, bundleId: bid, bundlePath: bpath, executablePath: exe),
+        CandidateProcess(pid: 200, bundleId: bid, bundlePath: bpath, executablePath: exe),
+    ]
+)
+assert(r1.pids == [100], "must not re-pin while old PID alive: \\(r1.pids)")
+
+let r2 = resolveRepinnedPids(
+    sessionBundleId: bid, sessionBundlePath: bpath,
+    currentPinnedPids: [100], pinnedExecutablePath: exe,
+    pidAlive: {{ _ in false }},
+    candidates: [
+        CandidateProcess(pid: 200, bundleId: bid, bundlePath: bpath, executablePath: exe),
+    ]
+)
+assert(r2.pids == [200] && r2.executablePath == exe, "must re-pin after all old PIDs exit: \\(r2)")
+
+let r3 = resolveRepinnedPids(
+    sessionBundleId: bid, sessionBundlePath: bpath,
+    currentPinnedPids: [100], pinnedExecutablePath: exe,
+    pidAlive: {{ _ in false }},
+    candidates: [
+        CandidateProcess(pid: 300, bundleId: bid, bundlePath: bpath, executablePath: otherExe),
+    ]
+)
+assert(r3.pids.isEmpty, "must refuse different executablePath: \\(r3.pids)")
+
+let r4 = resolveRepinnedPids(
+    sessionBundleId: bid, sessionBundlePath: bpath,
+    currentPinnedPids: [100], pinnedExecutablePath: exe,
+    pidAlive: {{ _ in false }},
+    candidates: [
+        CandidateProcess(pid: 400, bundleId: "com.evil.other", bundlePath: bpath, executablePath: exe),
+    ]
+)
+assert(r4.pids.isEmpty, "must refuse different bundleId: \\(r4.pids)")
+
+let badPlist = URL(fileURLWithPath: bpath).appendingPathComponent("Contents/Info.plist")
+let badData = try! PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "com.evil.swap"], format: .xml, options: 0)
+try! badData.write(to: badPlist)
+let r5 = resolveRepinnedPids(
+    sessionBundleId: bid, sessionBundlePath: bpath,
+    currentPinnedPids: [100], pinnedExecutablePath: exe,
+    pidAlive: {{ _ in false }},
+    candidates: [
+        CandidateProcess(pid: 500, bundleId: bid, bundlePath: bpath, executablePath: exe),
+    ]
+)
+assert(r5.pids.isEmpty, "must refuse re-pin when policy fails: \\(r5.pids)")
+print("ok")
+""",
+        encoding="utf-8",
+    )
+    policy_swift = next(p for p in _swift_files() if p.name == "Policy.swift")
+    probe = tmp_path / "RepinProbe"
+    r = proc.run(
+        [
+            "xcrun", launcher.swiftc(), "-swift-version", "5", "-DBOSUN_TEST_DIALOG",
+            "-o", str(probe), str(policy_swift), str(driver), "-framework", "Cocoa",
+        ],
+        timeout=120,
+    )
+    assert r.ok, r.stderr
+    run_res = subprocess.run(
+        [str(probe)],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "BOSUN_TEST_APPS_DIR": str(apps_dir)},
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert run_res.returncode == 0, run_res.stderr
+    assert run_res.stdout.strip() == "ok"

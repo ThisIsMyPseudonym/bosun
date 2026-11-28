@@ -4,11 +4,11 @@
 (() => {
 const { el, api, plural } = MC;
 
-const KINDS = ["refresh", "recheck", "upgrade", "manual", "fix", "pin", "relaunch", "action", "recheck-project"];
-const STATUS = { ok: "ok", partial: "partial", failed: "failed", interrupted: "interrupted", running: "running" };
-const TONE = { ok: "ok", partial: "warn", failed: "bad", interrupted: "bad", running: "busy" };
+const KINDS = ["refresh", "recheck", "upgrade", "manual", "fix", "pin", "relaunch", "in_app_update", "action", "recheck-project"];
+const STATUS = { ok: "ok", partial: "partial", failed: "failed", interrupted: "interrupted", running: "running", cancelled: "cancelled" };
+const TONE = { ok: "ok", partial: "warn", failed: "bad", interrupted: "bad", running: "busy", cancelled: "warn" };
 const KIND_LABEL = { refresh: "Refresh", recheck: "Re-check", "recheck-project": "Project re-check", upgrade: "Update",
-  fix: "Branch + test", pin: "MCP pin", relaunch: "Relaunch", action: "Action", manual: "Run here" };
+  fix: "Branch + test", pin: "MCP pin", relaunch: "Relaunch", in_app_update: "In-app update", action: "Action", manual: "Run here" };
 
 const R = { list: null, listKey: "", listAt: 0, trace: null, traceId: "", traceAt: 0, filter: { status: "", kind: "" }, loading: false, triaging: "" };
 
@@ -355,6 +355,21 @@ async function download(t) {
   } catch (e) { alert(`Could not build the bundle: ${e.message}`); }
 }
 
+MC.inAppRunCard = function inAppRunCard(run) {
+  if (!run) return null;
+  const vers = run.version_before && run.version_wanted
+    ? `${run.version_before} → ${run.version_wanted}${run.version_after && run.version_after !== run.version_wanted ? ` (now ${run.version_after})` : ""}`
+    : (run.version_after || run.version_before || "");
+  const restoredText = run.restored ? "Yes — old copy was put back" : "No";
+  return el("div", { class: "panel inapp-card" },
+    el("div", { class: "triage-head" },
+      el("strong", { text: `In-app update: ${run.app_name || run.bundle_id}` }),
+      el("span", { class: `runstatus ${TONE[run.status] || (run.status === "restored" ? "bad" : run.status === "not_offered" ? "warn" : "")}`, text: run.status })),
+    el("p", { class: "hint", text: `Plan: ${run.plan || "tier 1"} · Step: ${run.step || "—"} · Versions: ${vers || "—"}` }),
+    el("p", { text: `Old copy put back: ${restoredText}` }),
+    run.reason ? el("p", { text: run.reason }) : null);
+};
+
 MC.views.trace = function traceView(S, id) {
   fetchTrace(id);
   const back = el("a", { class: "back", href: "#/runs", text: "← Runs" });
@@ -370,6 +385,7 @@ MC.views.trace = function traceView(S, id) {
       el("h1", {}, el("span", { text: `${KIND_LABEL[r.kind] || r.kind}: ${subjectName(S, r) || "—"} ` }), statusChip(r.status)),
       el("p", { class: "hint", text: `${new Date(r.started * 1000).toLocaleString()} · ${r.status === "running" ? "running…" : took(r.duration_ms)} · by ${r.actor_label || r.actor} · trace ${r.trace_id.slice(0, 8)}` })),
     t.triage ? verdictCard(t.triage, t, S) : null,
+    t.in_app_run ? MC.inAppRunCard(t.in_app_run) : null,
     r.error ? el("div", { class: `callout${r.status === "partial" ? "" : " crit"}`, text: r.error }) : r.summary ? el("p", { text: r.summary }) : null,
     el("div", { class: "actions" },
       ["failed", "partial", "interrupted"].includes(r.status) ? el("button", { class: "primary", text: "Why did this fail?",

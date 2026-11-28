@@ -281,7 +281,7 @@ def test_in_app_update_preset_e2e_offer_approve_and_fixed_since_expiry(tmp_path,
     app = create_app(load_settings(), st, TOKEN)
     user = TestClient(app, base_url=BASE, cookies=signed_in())
     opened: list[str] = []
-    app.state.actions.bind("open_app")(lambda ctx, body: opened.append(body.key) or {"opened": body.key})
+    app.state.actions.bind("update_in_app")(lambda ctx, body: opened.append(body.key) or {"run_id": 1})
 
     # Enable preset as owner
     assert user.post(f"/api/automations/{row['id']}/enabled", json={"enabled": True}, headers=HDR).status_code == 200
@@ -295,7 +295,7 @@ def test_in_app_update_preset_e2e_offer_approve_and_fixed_since_expiry(tmp_path,
 
     # Offer shows on /api/state (for Today) and /api/automations
     state_offers = user.get("/api/state").json()["automation_offers"]
-    assert len(state_offers) == 1 and state_offers[0]["action"] == "open_app"
+    assert len(state_offers) == 1 and state_offers[0]["action"] == "update_in_app"
     fid = state_offers[0]["id"]
 
     # Runtime guard: if Slack becomes ignored before approve, approve is refused and offer expires

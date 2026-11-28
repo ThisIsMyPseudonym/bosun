@@ -151,6 +151,22 @@ function vulnTable(d) {
     MC.notedCves(d)].filter(Boolean);
 }
 
+function inAppPanel(S, d) {
+  const run = d.in_app_run || MC.inAppRunFor(S, d.key);
+  if (!run) return [];
+  const when = MC.ago(run.finished || run.created);
+  const bad = ["failed", "restored", "stopped", "interrupted"].includes(run.status);
+  const label = { running: "updating in app…", ok: "updated ✓", not_offered: "up to date", cancelled: "cancelled",
+                  stopped: "stopped", failed: "failed", restored: "rolled back", interrupted: "interrupted" }[run.status] || run.status;
+  const restoredNote = run.restored ? "Old copy put back: Yes (Bosun restored the earlier copy)." : "";
+  return [el("h4", { text: "Last in-app update" }),
+    el("p", {}, el("span", { class: `chip job-${run.status === "ok" ? "succeeded" : bad ? "failed" : run.status}`, text: label }),
+      el("span", { class: "hint", text: ` ${run.plan || "tier 1"}${run.step ? ` · step ${run.step}` : ""} · ${when}` })),
+    run.reason ? el("div", { class: `callout${bad ? " crit" : ""}`, text: run.reason }) : null,
+    restoredNote ? el("p", { class: "hint", text: restoredNote }) : null,
+    run.trace_id ? el("p", {}, el("a", { href: MC.runHref(run.trace_id), text: "What happened: every step" })) : null];
+}
+
 function jobPanel(S, d) {
   const j = (S.jobs || []).find((x) => x.item_key === d.key);
   if (!j) return [];
@@ -198,9 +214,11 @@ function otherWays(S, d, action) {
     : MC.heldBack(d) ? "Held back: an update the app's own updater doesn't offer yet isn't work for you today."
     : ways.some((w) => w.querySelector("code")) && MC.MACHINE.terminal ? "A command Bosun runs is built from the item, in Bosun's own terminal on this page: you see the output and type your password there. Nothing else can be run there, and what you type is not kept."
     : MC.MACHINE.kind === "pc" && d.manual ? "Bosun doesn't run commands in a terminal on Windows: an update that needs administrator rights asks through the UAC prompt when you click Update." : "";
+  const inAppRun = d.in_app_run || MC.inAppRunFor(S, d.key);
+  const inAppStopped = !!(inAppRun && ["stopped", "failed", "restored", "cancelled"].includes(inAppRun.status));
   if (!ways.length && !d.manual) return [];
-  return [MC.details(`${d.key}:ways`, !action, { class: "fold" }, el("summary", { text: action ? "Other ways to update" : "How to update" }),
-    d.manual && (!action || MC.heldBack(d) || !ways.length) ? el("p", { text: d.manual }) : null,
+  return [MC.details(`${d.key}:ways`, !action || inAppStopped, { class: "fold" }, el("summary", { text: action ? "Other ways to update" : "How to update" }),
+    d.manual && (!action || MC.heldBack(d) || inAppStopped || !ways.length) ? el("p", { text: d.manual }) : null,
     ways.length ? el("ol", {}, ...ways) : null,
     note ? el("p", { class: "hint", text: note }) : null)];
 }
@@ -292,8 +310,9 @@ MC.views.drawer = function drawer(S, d) {
     lead ? el("p", { class: "dlead", text: lead }) : null,
     standingLine(d),
     el("div", { class: "dact" },
-      action ? el("button", { class: "primary", "data-fk": "drawer:act", text: action.label, onclick: action.act }) : null,
+      action ? el("button", { class: "primary", "data-fk": "drawer:act", disabled: !!action.disabled, text: action.label, onclick: action.act }) : null,
       !action && busy ? el("span", { class: `status job-${job.status}`, text: MC.jobLabel(job) }) : null,
+      !action && !busy && MC.inAppBusyFor(S, d.key) ? el("span", { class: "status job-running", text: (S.computerUse && S.computerUse.message) || "Updating in app…" }) : null,
       d.project ? el("button", { class: "primary", "data-fk": "drawer:act", text: "Copy prompt for your agent",
         title: "Bosun's findings as a prompt for Claude Code, Cursor, Codex or any coding agent",
         onclick: () => MC.actions.copyPrompt([d.key], d.project_name) }) : null,
@@ -308,6 +327,7 @@ MC.views.drawer = function drawer(S, d) {
     suiteLine(S, d),
     ctx.filter(Boolean).length ? el("p", { class: "hint dctx", text: ctx.filter(Boolean).join(" · ") }) : null,
     ...otherWays(S, d, action),
+    ...inAppPanel(S, d),
     ...(fx ? MC.fixPanel(fx) : []),
     ...jobPanel(S, d),
     ...securitySection(S, d),

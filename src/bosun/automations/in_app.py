@@ -41,8 +41,15 @@ class InAppUpdateReader(Protocol):
 
 
 def empty_reader(store: Store, *, now: float) -> tuple[InAppUpdateEvent, ...]:
-    """Default reader: returns nothing until project 4 supplies its state table."""
+    """No-op reader returning nothing (for tests and disabled environments)."""
     return ()
+
+
+def default_reader(store: Store, *, now: float) -> Sequence[InAppUpdateEvent]:
+    """Default project 4 reader returning eligible self-updating Mac apps with Tier 1 plans."""
+    from ..computer_use import store as cu_store
+
+    return cu_store.in_app_reader(store, now=now)
 
 
 def matches_in_app_update(conditions: InAppUpdateConditions, event: InAppUpdateEvent) -> bool:
@@ -57,18 +64,18 @@ def matches_in_app_update(conditions: InAppUpdateConditions, event: InAppUpdateE
 
 
 def _event_target(defn: AutomationDef, app_id: str, key: str) -> str:
-    """Return the action-appropriate event target (`app` for `relaunch_app`, `item_key` for `open_app`)."""
+    """Return the action-appropriate event target (`app` for `relaunch_app`, `item_key` for `open_app`/`update_in_app`)."""
     is_trigger_app = isinstance(defn.scope, AppActionScope) and defn.scope.mode == "trigger_app"
     if defn.action == "relaunch_app":
         return app_id if is_trigger_app else (app_id or key)
-    if defn.action == "open_app":
+    if defn.action in ("open_app", "update_in_app"):
         return key if is_trigger_app else (key or app_id)
     return key or app_id
 
 
 def scan_in_app_updates(
     store: Store, rules: dict[int, tuple[dict[str, Any], AutomationDef]], when: float,
-    reader: InAppUpdateReader = empty_reader,
+    reader: InAppUpdateReader = default_reader,
 ) -> int:
     """Scan pluggable in-app update events and schedule matching offers (deduped by target@version)."""
     app_rules = [(aid, r, d) for aid, (r, d) in rules.items() if d.trigger.kind == "in_app_update"]
@@ -142,11 +149,11 @@ def app_input_in_scope(
     store: Store, defn: AutomationDef, scope: AppActionScope, body: BaseModel,
     fids: tuple[int, ...], automation_id: int | None,
 ) -> bool:
-    """Verify `relaunch_app` / `open_app` body stays inside `scope` at `Actions.permit` time."""
+    """Verify `relaunch_app` / `open_app` / `update_in_app` body stays inside `scope` at `Actions.permit` time."""
     if scope.mode == "app":
         if defn.action == "relaunch_app":
             return isinstance(body, RelaunchIn) and body.app == scope.app
-        if defn.action == "open_app":
+        if defn.action in ("open_app", "update_in_app"):
             return isinstance(body, KeyIn) and body.key == scope.app
         return False
     if defn.trigger.kind != "in_app_update" or len(fids) != 1:
@@ -162,6 +169,6 @@ def app_input_in_scope(
         return False
     if defn.action == "relaunch_app":
         return isinstance(body, RelaunchIn) and body.app == target
-    if defn.action == "open_app":
+    if defn.action in ("open_app", "update_in_app"):
         return isinstance(body, KeyIn) and body.key == target
     return False

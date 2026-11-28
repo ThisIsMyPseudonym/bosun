@@ -5,7 +5,8 @@ const { el, api, plural } = MC;
 const $ = (s) => document.querySelector(s);
 const S = { raw: false, demo: false, prefs: {}, items: [], allItems: [], projects: [], history: [], openKey: null,
             list: { group: "route", sort: "risk" }, find: "", jobs: [], fixes: [], trayOpen: false, dormantOpen: false, showIgnored: false, needsAll: false,
-            autopilot: { on: false, time: null, queued: [] }, relaunch: [], automationOffers: [], notify: { on: true }, agents: { system: false, external: false } };
+            autopilot: { on: false, time: null, queued: [] }, relaunch: [], automationOffers: [], inAppRuns: {}, computerUse: null,
+            notify: { on: true }, agents: { system: false, external: false } };
 
 // What you said about an item, and whether it is back: worked out by the server (attention.py), never here.
 MC.standing = (i) => i.standing || { state: "", back: "", said: "" };
@@ -62,6 +63,7 @@ async function load() {
     const st = await api(`/api/state${document.visibilityState === "visible" ? "?visible=1" : ""}`);
     S.notify = st.notify || S.notify; renderBell();
     S.demo = !!st.demo; S.automationOffers = st.automation_offers || [];
+    S.inAppRuns = st.in_app_runs || {}; S.computerUse = st.computer_use || null;
     S.claude = st.claude_enabled; S.view = st.view || "auto";
     S.agents = st.agents || S.agents;
     MC.assistantInfo = st.assistant || null;  // the Ask Bosun panel's model and login
@@ -106,8 +108,9 @@ let pollTimer = null;
 async function loadJobs() {
   try { [S.jobs, S.fixes] = await Promise.all([api("/api/jobs"), api("/api/fixes")]); } catch { return; }
   renderTray();
+  const inAppBusy = !!S.computerUse || Object.values(S.inAppRuns || {}).some((r) => r && r.status === "running");
   const busy = [...S.jobs, ...S.fixes].some((j) => j.status === "queued" || j.status === "running")
-    || S.refreshRunning || S.jobs.some((j) => j.status === "succeeded" && (j.finished || 0) > (S.snapTs || 0));
+    || S.refreshRunning || inAppBusy || S.jobs.some((j) => j.status === "succeeded" && (j.finished || 0) > (S.snapTs || 0));
   const waiting = S.jobs.some((j) => j.status === "waiting");
   clearTimeout(pollTimer);
   // while upgrades run (and until the follow-up re-check lands), poll both jobs and state;
@@ -226,6 +229,21 @@ It closes and reopens with your tabs. Text typed into a form that isn't saved ma
       await api("/api/open-app", { method: "POST", body: JSON.stringify({ key: item.key }) });
       banner(`Opened ${item.name}. Accept its update if it offers one (or restart it if it's waiting). Bosun re-checks on its next run.`, "info");
     } catch (e) { banner(`Could not open ${item.name}: ${e.message}`); }
+  },
+  async updateInApp(item) {
+    try {
+      await api("/api/in-app/update", { method: "POST", body: JSON.stringify({ key: item.key }) });
+      banner(`Started updating ${item.name}. Click Allow in the Bosun Helper confirmation dialog to proceed.`, "info");
+      await load(); await loadJobs();
+    } catch (e) { banner(`Could not start in-app update for ${item.name}: ${e.message}`); }
+  },
+  async allowHelper() {
+    try {
+      const r = await api("/api/computer-use/trust", { method: "POST", body: JSON.stringify({ prompt: true, open_settings: true }) });
+      banner(r.trusted ? "Bosun Helper already has Accessibility permission."
+        : "Opened macOS Accessibility settings. Enable Bosun Helper there, then click Update & restart.", "info");
+      await load();
+    } catch (e) { banner(`Could not check Accessibility permission: ${e.message}`); }
   },
   async goBack(k) {
     if (!confirm(`Go back to ${k.name} ${k.kept}?\n\nBosun puts the copy it kept in place of ${k.now}. Quit ${k.name} first. `

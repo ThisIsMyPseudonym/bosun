@@ -39,6 +39,8 @@ ALLOWED_VERBS: frozenset[str] = frozenset({"trusted", "begin", "end"}) | SESSION
 ALLOWED_REASONS: frozenset[str] = frozenset({
     "in_app_update",
     "agent_in_app_update",
+    "assistant_in_app_update",
+    "offer_in_app_update",
     "ai_in_app_update",
     "record_tree",
 })

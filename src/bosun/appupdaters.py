@@ -246,7 +246,7 @@ class Asker:
             self._http = httpx.Client(timeout=15, headers={"User-Agent": "bosun/1.0"})
         return self._http
 
-    def ask(self, bundle_id: str, app_path: str, installed: str, feed: str = "") -> Verdict:
+    def ask(self, bundle_id: str, app_path: str, installed: str, feed: str = "", available: str = "") -> Verdict:
         """`feed` is the app's SUFeedURL, if it has one. Never raises: no answer is "unknown" or ""."""
         try:
             if mau_id(bundle_id):
@@ -256,11 +256,25 @@ class Asker:
             if bundle_id == VSCODE:
                 return vscode_verdict(app_path, installed, self.http)
             if feed:
-                return self._feed(feed, installed)
+                v = self._feed(feed, installed)
+                if v.state != CONFIRMED or not self._in_app_not_offered(bundle_id, installed, available):
+                    return v
+                return Verdict(NOT_OFFERED, "the app's own updater")
+            if self._in_app_not_offered(bundle_id, installed, available):
+                return Verdict(NOT_OFFERED, "the app's own updater")
         except Exception:  # an updater that can't be asked must not cost the app its place in the list
             log.exception("asking %s's updater failed", bundle_id)
             return Verdict(UNKNOWN)
         return Verdict()
+
+    def _in_app_not_offered(self, bundle_id: str, installed: str, available: str = "") -> bool:
+        if self.store is None or not bundle_id or not installed:
+            return False
+        from .computer_use import store as cu_store
+
+        if available:
+            return cu_store.is_not_offered(self.store, bundle_id, installed, available)
+        return cu_store.latest_not_offered(self.store, bundle_id, installed) is not None
 
     def _feed(self, feed: str, installed: str) -> Verdict:
         """The app's own feed, remembered for a few hours per feed address and installed version. An answer that

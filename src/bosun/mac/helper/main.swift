@@ -3,6 +3,7 @@
 // target-app verbs (except read-only `trusted`), enforces target/PID pinning, monitors peer disconnect,
 // and exits on `end`, decline, disconnect, or deadline.
 import ApplicationServices
+import Cocoa
 import Darwin
 import Foundation
 
@@ -17,6 +18,7 @@ struct ActiveSession {
     let appName: String
     let reason: SessionReason
     var pinnedPids: Set<pid_t>
+    var pinnedExecutablePath: String?
 }
 
 func startDeadlineWatchdog(seconds: Double) -> DispatchSourceTimer {
@@ -50,21 +52,42 @@ func sendSignedReply(fd: Int32, key: String, nonce: String, payload: [String: An
     return writeFrame(fd: fd, data: reply, maxBytes: maxReplyBytes)
 }
 
+func isProcessAlive(_ pid: pid_t) -> Bool {
+    if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+        return true
+    }
+    if Darwin.kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+func runningCandidates(bundleId: String, bundlePath: String) -> [CandidateProcess] {
+    targetApps(bundleId: bundleId, bundlePath: bundlePath).compactMap { app in
+        guard let exe = app.executableURL?.path,
+              let bUrl = app.bundleURL?.path,
+              let bid = app.bundleIdentifier else { return nil }
+        return CandidateProcess(pid: app.processIdentifier, bundleId: bid, bundlePath: bUrl, executablePath: exe)
+    }
+}
+
 func checkSessionTarget(_ req: VerifiedRequest, session: inout ActiveSession) -> String? {
     let stdPath = URL(fileURLWithPath: req.bundlePath).standardizedFileURL.path
     guard req.bundleId == session.bundleId && stdPath == session.bundlePath else {
         return "Request target does not match confirmed session"
     }
+    let repinned = resolveRepinnedPids(
+        sessionBundleId: session.bundleId,
+        sessionBundlePath: session.bundlePath,
+        currentPinnedPids: session.pinnedPids,
+        pinnedExecutablePath: session.pinnedExecutablePath,
+        pidAlive: isProcessAlive,
+        candidates: runningCandidates(bundleId: session.bundleId, bundlePath: session.bundlePath)
+    )
+    session.pinnedPids = repinned.pids
+    session.pinnedExecutablePath = repinned.executablePath
     if let pidNum = req.params["pid"] as? NSNumber, CFGetTypeID(pidNum) != CFBooleanGetTypeID() {
         let wantPid = pid_t(pidNum.int32Value)
         guard !session.pinnedPids.isEmpty && session.pinnedPids.contains(wantPid) else {
             return "Request PID does not match confirmed session"
-        }
-    }
-    if session.pinnedPids.isEmpty {
-        let running = targetApps(bundleId: session.bundleId, bundlePath: session.bundlePath)
-        if !running.isEmpty {
-            session.pinnedPids = Set(running.map { $0.processIdentifier })
         }
     }
     return nil
@@ -147,13 +170,17 @@ func handleBegin(_ req: VerifiedRequest, fd: Int32, sessionDeadlineSeconds: Doub
     case .timedOut:
         return (nil, ["ok": false, "error": "declined", "reason": "timeout", "message": "Confirmation dialog timed out"])
     case .allowed:
-        let initialPids = Set(targetApps(bundleId: req.bundleId, bundlePath: stdPath).map { $0.processIdentifier })
+        let initialApps = targetApps(bundleId: req.bundleId, bundlePath: stdPath)
+        let initialPids = Set(initialApps.map { $0.processIdentifier })
+        let initialExec = initialApps.first?.executableURL?.resolvingSymlinksInPath().standardizedFileURL.path
+            ?? expectedExecutablePath(bundlePath: stdPath)
         let session = ActiveSession(
             bundleId: req.bundleId,
             bundlePath: stdPath,
             appName: appName,
             reason: reason,
-            pinnedPids: initialPids
+            pinnedPids: initialPids,
+            pinnedExecutablePath: initialExec
         )
         return (session, [
             "ok": true,
@@ -218,12 +245,12 @@ func parseDeadlineArg() -> Double {
 
 func run() -> Int32 {
     let deadline = parseDeadlineArg()
-    let watchdog = startDeadlineWatchdog(seconds: deadline)
+    let handshakeTimeout = min(defaultRequestDeadlineSeconds, deadline)
+    var watchdog = startDeadlineWatchdog(seconds: handshakeTimeout)
     defer { watchdog.cancel() }
-    let deadlineAt = ProcessInfo.processInfo.systemUptime + deadline
 
     guard let sockPath = parseArg("--sock") else { return 2 }
-    guard let fd = connectSocket(sockPath, timeoutSeconds: deadline) else { return 3 }
+    guard let fd = connectSocket(sockPath, timeoutSeconds: handshakeTimeout) else { return 3 }
     defer { Darwin.close(fd) }
     guard let key = readLaunchKey(fd: fd) else { return 2 }
 
@@ -246,10 +273,18 @@ func run() -> Int32 {
         return sendSignedReply(fd: fd, key: key, nonce: firstReq.nonce, payload: refusal) ? 0 : 6
     }
 
+    // The confirmation dialog has its own 60 s timeout; do not burn the session deadline while waiting for Allow.
+    watchdog.cancel()
+    watchdog = startDeadlineWatchdog(seconds: dialogTimeoutSeconds + 10.0)
     let (maybeSession, beginPayload) = handleBegin(firstReq, fd: fd, sessionDeadlineSeconds: deadline)
     guard sendSignedReply(fd: fd, key: key, nonce: firstReq.nonce, payload: beginPayload) else { return 6 }
     guard var session = maybeSession else { return 0 }
-    return runSessionLoop(fd: fd, key: key, session: &session, seenNonces: &seenNonces, deadlineAt: deadlineAt)
+
+    // Start the confirmed session deadline at Allow, not at helper launch.
+    watchdog.cancel()
+    watchdog = startDeadlineWatchdog(seconds: deadline)
+    let sessionDeadlineAt = ProcessInfo.processInfo.systemUptime + deadline
+    return runSessionLoop(fd: fd, key: key, session: &session, seenNonces: &seenNonces, deadlineAt: sessionDeadlineAt)
 }
 
 exit(run())

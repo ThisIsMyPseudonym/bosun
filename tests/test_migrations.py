@@ -391,7 +391,7 @@ def test_v15_adds_automations_tables_views_and_prunes_old_firings(tmp_path):
     db.close()
 
     store = Store(path)
-    assert migrations.current_version(store._db) == 15
+    assert migrations.current_version(store._db) == migrations.latest_version()
     with store._tx(write=True) as tx:
         tx.execute(
             "INSERT INTO automations (name, preset, enabled, trigger, conditions, action, scope, mode, "

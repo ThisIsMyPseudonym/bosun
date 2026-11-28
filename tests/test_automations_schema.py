@@ -60,7 +60,7 @@ def test_definition_rejects_disallowed_actions_system_run_mode_and_checks_90_day
     assert grant_expires_at("start_fix", "ask", granted_at=1000.0) is None
 
     assert "set_autopilot" not in ALLOWLIST and "open_pr" not in ALLOWLIST and "triage" not in ALLOWLIST
-    assert SYSTEM_ACTIONS == frozenset({"relaunch_app", "open_app"})
+    assert SYSTEM_ACTIONS == frozenset({"relaunch_app", "open_app", "update_in_app"})
     assert MODEL_ACTIONS == frozenset({"start_fix", "explain_item"})
 
     # SYSTEM actions must always ask first; never mode="run"

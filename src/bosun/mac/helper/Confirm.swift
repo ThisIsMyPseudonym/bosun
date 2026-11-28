@@ -104,6 +104,14 @@ func buildDialogContent(appName: String, reason: SessionReason, sessionSeconds: 
         message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
         firstLine = "An AI agent asked Bosun to update \(appName). Only click Allow if you want this update to run."
         scopeLine = "Bosun Helper can only act on \(appName) during this run. "
+    case .assistantInAppUpdate:
+        message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
+        firstLine = "Ask Bosun asked to update \(appName). Only click Allow if you want this update to run."
+        scopeLine = "Bosun Helper can only act on \(appName) during this run. "
+    case .offerInAppUpdate:
+        message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
+        firstLine = "An automation you set up asked to update \(appName); you approved it in Bosun. Only click Allow if you want this update to run."
+        scopeLine = "Bosun Helper can only act on \(appName) during this run. "
     case .aiInAppUpdate:
         message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons with an AI assistant for up to \(duration), to install \(appName)'s update?"
         firstLine = "Only click Allow if you just asked Bosun to update \(appName) with an AI assistant."

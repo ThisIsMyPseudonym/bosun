@@ -34,7 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import (appwatch, askpass, attention, auth, autopilot, diagnose, handoff, icons, kinds, listprefs, lock, machine, mcp_pin, mcp_server, notify, ptyrun, query, recipes,
+from . import (appwatch, askpass, attention, auth, autopilot, diagnose, handoff, icons, inapp, kinds, listprefs, lock, machine, mcp_pin, mcp_server, notify, ptyrun, query, recipes,
                registry, relaunch, selfupdate, status as status_mod, takeover, terminal, trace)
 from . import appguard, goback  # noqa: E402
 from . import approvals as approving
@@ -52,7 +52,7 @@ from .registry import (ActionContext, ActionError, Actions, ActionSpec, AgentPol
                        RefreshIn, RelaunchIn, QueryIn, Risk, RunbookIn, RunIn, RunManyIn, RunsIn, SaveAutomationIn,
                        TraceIn, TriageFeedbackIn, TriageIn, TriageSettingsIn, TypeIn, ViewIn, UsageIn, AiLoginIn,
                        AiLoginSetIn, AiRoutingIn, AiOverrideIn)
-from .computer_use import helper as cu_helper, policy as cu_policy
+from .computer_use import bundle as cu_bundle, helper as cu_helper, policy as cu_policy, store as cu_store
 from .serialize import compact, item_from_dict
 from .store import Store
 from .providers import accounts as ai_accounts, router as ai_router, routing as ai_routing, usage as ai_usage
@@ -130,6 +130,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
         def _selfupdate_busy() -> bool:
             return (refresh_state["running"] or store.busy() or selfupdate.is_pending(store)
+                    or inapp.is_busy()
                     or (assistant is not None and assistant.busy())
                     or (automator is not None and automator.busy()))
 
@@ -148,6 +149,11 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         recovered = astore.recover_running(store)
         if recovered:
             log.info("recovered %d interrupted automation firings", recovered)
+        recovered_inapp = cu_store.recover_running(
+            store, kept_root=(s.data_dir / "kept-apps") if machine.IS_MAC else None,
+        )
+        if recovered_inapp:
+            log.info("recovered %d interrupted in-app update runs", recovered_inapp)
         apresets.seed(store)
     fixer = Fixer(store, s)
     explainer = Explainer(store, s.model, s.claude_sandbox)
@@ -367,6 +373,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                             "updates": machine.UPDATES_LABEL,
                             "bosun": {**running, "update": selfupdate.last_status(store) if s.self_update else None},
                             "name": machine.display_name(store),
+                            "helper_trusted": None if s.demo else (cu_bundle.read_trust_state(s.data_dir) if machine.IS_MAC else None),
                             "coverage": _coverage(), "kept": _kept(), "rejected": _rejected()},
                 "history": store.history(), "autopilot": _autopilot(snap), "relaunch": _pending_relaunch(),
                 "notify": {"on": notify.is_on(store)},
@@ -376,7 +383,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                 "assistant": {"model": assistant.model if assistant else s.model,
                               "login": assistant.login if assistant else "claude"},
                 "terminal": _terminal_now(), "watches": appwatch.view(store),
-                "computer_use": cu_helper.ui_state(),
+                "computer_use": cu_helper.ui_state() or inapp.active_state(),
+                "in_app_runs": cu_store.latest_by_item(store),
                 "view": store.setting("view") or "auto", "list_prefs": listprefs.read(store)}
         if snap:
             now, first = time.time(), store.first_seen()
@@ -387,6 +395,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                                 # the page shows and counts by this, and never works it out a second way
                                 "items": [{**compact(i), "first_seen": first.get(i["key"]),
                                            "icon": icons.name_for(i) in have,  # the page asks /api/icon only for these
+                                           "in_app_plan": cu_store.item_plan_family(i) if machine.IS_MAC else "",
                                            "standing": attention.standing_in(i, prefs, now).as_dict()}
                                           for i in snap["items"]]}
         return body
@@ -451,7 +460,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     app.state.triage_tokens, app.state.triager = triage_tokens, triager
     if not s.demo and not store.read_only:
         threading.Thread(target=triager.run, daemon=True, name="triage").start()
-    automator = aengine.Automator(store, s, actions)
+    automator = aengine.Automator(store, s, actions, in_app_reader=cu_store.in_app_reader)
     app.state.automator = automator
     if not s.demo and not store.read_only:
         threading.Thread(target=automator.run, daemon=True, name="automations").start()
@@ -710,6 +719,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         found["icon"] = icons.path_for(found, icon_dir) is not None
         found["suite"] = kinds.suite_of(found["source"], found["package_id"], found.get("suite", ""))
         found["standing"] = attention.standing_in(found, store.prefs()).as_dict()
+        found["in_app_plan"] = cu_store.item_plan_family(found) if machine.IS_MAC else ""
+        found["in_app_run"] = cu_store.latest_for_item(store, it.key)
         found["recipes"] = sorted(recipes.describe(it, failed, failed=bool(failed)) if ptyrun.AVAILABLE else [],
                                   key=lambda r: not r["follow_up"])
         return found
@@ -865,6 +876,64 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         except OSError as exc:
             raise Failed(f"Could not open {bundle.name}: {exc}")
         return {"opened": bundle.name}
+
+    def _run_in_app_update(item: dict, actor: str, trace_id: str, run_id: int) -> None:
+        try:
+            out = inapp.run_tier1(
+                store, s.data_dir, item, actor=actor, trace_id=trace_id, run_id=run_id, lock_held=True,
+            )
+        except Exception as exc:
+            log.exception("in-app update for %s failed", item.get("key"))
+            cu_store.finish_run(store, run_id, status="failed", reason=f"In-app update failed ({exc.__class__.__name__}).")
+            inapp.release_lock()
+            return
+        if out.status in ("ok", "restored", "not_offered") and item.get("source"):
+            _recheck_after_upgrades({str(item["source"])})
+
+    @actions.bind("update_in_app")
+    def update_in_app(ctx: ActionContext, body: KeyIn):
+        """Start a Tier 1 scripted in-app update for a self-updating Sparkle or Squirrel Mac app."""
+        if not machine.IS_MAC:
+            raise NotFound(cu_policy.MAC_ONLY_MSG)
+        item = _items_by_key().get(body.key)
+        if item is None or item.get("source") not in ("mac-app", "brew-cask") or not item.get("self_updates"):
+            raise NotFound("Unknown or non-self-updating Mac app; refresh and try again")
+        bundle_id, is_sparkle = cu_store.resolve_item_bundle(item)
+        if cu_policy.is_mau_app(bundle_id):
+            raise Invalid("Microsoft apps update through Microsoft AutoUpdate (msupdate), not in-app UI automation")
+        if cu_policy.is_apple_bundle(bundle_id):
+            raise Invalid("Apple platform apps update through macOS Software Update")
+        if cu_policy.is_browser(bundle_id, str(item.get("kind") or "")):
+            raise Invalid("Browser in-app updates are not supported in this phase")
+        plan = inapp.plan_for(bundle_id, is_sparkle=is_sparkle, kind=str(item.get("kind") or ""))
+        if plan is None:
+            raise Invalid(f"No scripted in-app update plan for {item.get('name') or bundle_id}")
+        bundle = appguard.bundle(item.get("location") or "", home=Path.home())
+        if bundle is None or not bundle.is_dir():
+            raise NotFound("App bundle is not installed inside Applications")
+        if registry.is_automation(ctx.actor):
+            when = time.time() if ctx.now is None else ctx.now
+            why = aoffers._check_app_item_guards(store, body.key, when)
+            if why is not None:
+                raise Forbidden(f"update_in_app refused for automation: {why}")
+        if cu_store.active_run(store) is not None or not inapp.try_acquire(
+            {"item_key": body.key, "bundle_id": bundle_id, "app_name": str(item.get("name") or ""), "step": "starting"}
+        ):
+            raise Conflict("An in-app update is already running")
+        tid = trace.new_id()
+        try:
+            rid = cu_store.create_run(
+                store, trace_id=tid, item_key=body.key, bundle_id=bundle_id,
+                app_name=str(item.get("name") or ""), tier=1, plan=plan.family,
+                version_before=str(item.get("installed") or ""),
+                version_wanted=str(item.get("available") or ""),
+                actor=ctx.actor, step="starting",
+            )
+            trace.thread(_run_in_app_update, (dict(item), ctx.actor, tid, rid), name="in-app-update")
+        except BaseException:
+            inapp.release_lock()
+            raise
+        return {"run_id": rid, "trace_id": tid, "plan": plan.family, "bundle_id": bundle_id, "status": "running"}
 
     @actions.bind("watch_app")
     def watch_app(ctx: ActionContext, body: KeyIn):
@@ -1178,6 +1247,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             "triage": _triage_or_none(tid),
             "triage_available": avail,
             "triage_unavailable_reason": reason,
+            "in_app_run": cu_store.get_by_trace(store, tid),
         }
 
     @actions.bind("diagnose")
