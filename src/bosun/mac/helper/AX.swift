@@ -62,16 +62,36 @@ func axActions(_ el: AXUIElement) -> [String] {
     return arr
 }
 
+func asAXUIElement(_ obj: AnyObject?) -> AXUIElement? {
+    guard let obj, CFGetTypeID(obj) == AXUIElementGetTypeID() else { return nil }
+    return unsafeBitCast(obj, to: AXUIElement.self)
+}
+
+func asAXUIElementArray(_ obj: AnyObject?) -> [AXUIElement] {
+    if let arr = obj as? [AnyObject] {
+        return arr.compactMap(asAXUIElement)
+    }
+    if let single = asAXUIElement(obj) {
+        return [single]
+    }
+    return []
+}
+
+func asAXValue(_ obj: AnyObject?) -> AXValue? {
+    guard let obj, CFGetTypeID(obj) == AXValueGetTypeID() else { return nil }
+    return unsafeBitCast(obj, to: AXValue.self)
+}
+
 func axChildren(_ el: AXUIElement) -> [AXUIElement] {
     let (_, val) = axCopy(el, kAXChildrenAttribute)
-    return val as? [AXUIElement] ?? []
+    return asAXUIElementArray(val)
 }
 
 func axSize(_ el: AXUIElement) -> [Int] {
     let (_, val) = axCopy(el, kAXSizeAttribute)
-    guard let axVal = val, CFGetTypeID(axVal) == AXValueGetTypeID() else { return [0, 0] }
+    guard let axVal = asAXValue(val) else { return [0, 0] }
     var sz = CGSize.zero
-    return AXValueGetValue(axVal as! AXValue, .cgSize, &sz) ? [Int(sz.width), Int(sz.height)] : [0, 0]
+    return AXValueGetValue(axVal, .cgSize, &sz) ? [Int(sz.width), Int(sz.height)] : [0, 0]
 }
 
 func shortTitle(_ el: AXUIElement) -> String {
@@ -86,9 +106,11 @@ func serializeNode(
     depth: Int,
     maxDepth: Int,
     budget: inout Int,
+    deadlineAt: Double,
     path: [Int]
 ) -> [String: Any]? {
-    guard budget > 0, elementBelongsToTarget(el, allowedPids: allowedPids) else { return nil }
+    guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt,
+          elementBelongsToTarget(el, allowedPids: allowedPids) else { return nil }
     budget -= 1
     let role = axString(el, kAXRoleAttribute)
     let title = shortTitle(el)
@@ -100,12 +122,12 @@ func serializeNode(
     let rawVal = axString(el, kAXValueAttribute)
     let value = rawVal.count > maxValueChars ? String(rawVal.prefix(maxValueChars)) : rawVal
     var childrenOut: [[String: Any]] = []
-    if depth < maxDepth && budget > 0 {
+    if depth < maxDepth && budget > 0 && ProcessInfo.processInfo.systemUptime < deadlineAt {
         for (idx, child) in axChildren(el).enumerated() {
-            guard budget > 0 else { break }
+            guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt else { break }
             if let serialized = serializeNode(
                 child, allowedPids: allowedPids, depth: depth + 1, maxDepth: maxDepth,
-                budget: &budget, path: path + [idx]
+                budget: &budget, deadlineAt: deadlineAt, path: path + [idx]
             ) {
                 childrenOut.append(serialized)
             }
@@ -134,7 +156,7 @@ func handleState(_ req: VerifiedRequest) -> [String: Any] {
         let axApp = makeAxApp(pid: app.processIdentifier, bundlePath: req.bundlePath)
         let (err, rawWins) = axCopy(axApp, kAXWindowsAttribute)
         if err == .cannotComplete { return ["ok": false, "error": "timeout", "message": "App did not respond"] }
-        for win in (rawWins as? [AXUIElement] ?? []) where elementBelongsToTarget(win, allowedPids: allowedPids) {
+        for win in asAXUIElementArray(rawWins) where elementBelongsToTarget(win, allowedPids: allowedPids) {
             let role = axString(win, kAXRoleAttribute)
             let subrole = axString(win, kAXSubroleAttribute)
             if role == "AXSheet" || role == "AXDialog" || subrole == "AXDialog" || subrole == "AXSheet" {
@@ -148,7 +170,7 @@ func handleState(_ req: VerifiedRequest) -> [String: Any] {
             "has_modal": hasModal, "security_agent_active": isSecurityAgentActive()]
 }
 
-func handleTree(_ req: VerifiedRequest) -> [String: Any] {
+func handleTree(_ req: VerifiedRequest, deadlineAt: Double) -> [String: Any] {
     let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })
@@ -157,22 +179,24 @@ func handleTree(_ req: VerifiedRequest) -> [String: Any] {
     var budget = min(600, max(50, (req.params["max_nodes"] as? Int) ?? 400))
     let (wErr, rawWins) = axCopy(axApp, kAXWindowsAttribute)
     if wErr == .cannotComplete { return ["ok": false, "error": "timeout", "message": "App did not respond"] }
-    let roots: [AXUIElement] = (rawWins as? [AXUIElement]) ?? (rawWins.map { [$0 as! AXUIElement] } ?? [])
+    let roots = asAXUIElementArray(rawWins)
     var windows: [[String: Any]] = []
     var sheets: [[String: Any]] = []
     for (i, r) in roots.enumerated() {
-        guard budget > 0, elementBelongsToTarget(r, allowedPids: allowedPids) else { continue }
+        guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt,
+              elementBelongsToTarget(r, allowedPids: allowedPids) else { continue }
         let role = axString(r, kAXRoleAttribute)
         guard allowedTreeRootRoles.contains(role) else { continue }
         if let node = serializeNode(r, allowedPids: allowedPids, depth: 0, maxDepth: maxDepth,
-                                    budget: &budget, path: [i]) {
+                                    budget: &budget, deadlineAt: deadlineAt, path: [i]) {
             if role == "AXSheet" { sheets.append(node) } else { windows.append(node) }
         }
         let (_, rawSheets) = axCopy(r, "AXSheets")
-        for (si, sh) in (rawSheets as? [AXUIElement] ?? []).enumerated() {
-            guard budget > 0, elementBelongsToTarget(sh, allowedPids: allowedPids) else { break }
+        for (si, sh) in asAXUIElementArray(rawSheets).enumerated() {
+            guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt,
+                  elementBelongsToTarget(sh, allowedPids: allowedPids) else { break }
             if let sNode = serializeNode(sh, allowedPids: allowedPids, depth: 0, maxDepth: maxDepth,
-                                         budget: &budget, path: [i, si]) {
+                                         budget: &budget, deadlineAt: deadlineAt, path: [i, si]) {
                 sheets.append(sNode)
             }
         }
@@ -185,7 +209,7 @@ func resolveElement(_ axApp: AXUIElement, allowedPids: Set<pid_t>, rootName: Str
     let attr: String = rootName == "menu_bar" ? kAXMenuBarAttribute
         : (rootName == "menu_extras" ? "AXExtrasMenuBar" : kAXWindowsAttribute)
     let (_, raw) = axCopy(axApp, attr)
-    let roots: [AXUIElement] = (raw as? [AXUIElement]) ?? (raw.map { [$0 as! AXUIElement] } ?? [])
+    let roots = asAXUIElementArray(raw)
     guard let first = path.first, first >= 0 && first < roots.count else { return nil }
     var cur = roots[first]
     guard elementBelongsToTarget(cur, allowedPids: allowedPids) else { return nil }
@@ -240,8 +264,7 @@ func handleKey(_ req: VerifiedRequest) -> [String: Any] {
     let allowedPids = Set(apps.map { $0.processIdentifier })
     let axApp = makeAxApp(pid: app.processIdentifier, bundlePath: req.bundlePath)
     let (_, rawFocused) = axCopy(axApp, kAXFocusedUIElementAttribute)
-    if let focused = rawFocused, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-        let el = unsafeBitCast(focused, to: AXUIElement.self)
+    if let el = asAXUIElement(rawFocused) {
         guard elementBelongsToTarget(el, allowedPids: allowedPids) else {
             return ["ok": false, "error": "pid_mismatch"]
         }
@@ -267,8 +290,7 @@ func handleMenu(_ req: VerifiedRequest) -> [String: Any] {
     if !useExtras { app.activate(options: []) }
     let axApp = makeAxApp(pid: app.processIdentifier, bundlePath: req.bundlePath)
     let (_, rawRoot) = axCopy(axApp, useExtras ? "AXExtrasMenuBar" : kAXMenuBarAttribute)
-    guard let root = rawRoot else { return ["ok": false, "error": "menu_not_found"] }
-    var current: AXUIElement = root as! AXUIElement
+    guard var current = asAXUIElement(rawRoot) else { return ["ok": false, "error": "menu_not_found"] }
     guard elementBelongsToTarget(current, allowedPids: allowedPids) else {
         return ["ok": false, "error": "pid_mismatch"]
     }

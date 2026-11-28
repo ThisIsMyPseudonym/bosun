@@ -43,6 +43,7 @@ MAX_REPLY_BYTES = 16 * 1024 * 1024
 _HEADER = struct.Struct(">I")
 _SOL_LOCAL = 0  # macOS <sys/un.h>
 _LOCAL_PEERCRED = 0x001  # macOS <sys/un.h>, returns struct xucred (version + uid + groups)
+_LOCAL_PEERPID = 0x002  # macOS <sys/un.h>, returns pid_t (int32)
 _XUCRED_SIZE = 76
 _XUCRED_VERSION = 0
 
@@ -281,6 +282,26 @@ def peer_uid(sock: socket.socket) -> int | None:
                 return None
             _pid, uid, _gid = struct.unpack_from("iii", raw, 0)
             return int(uid)
+    except OSError:
+        return None
+    return None
+
+
+def peer_pid(sock: socket.socket) -> int | None:
+    """PID of the Unix-socket peer on macOS or Linux, or None when unavailable."""
+    try:
+        if sys.platform == "darwin":
+            raw = sock.getsockopt(_SOL_LOCAL, _LOCAL_PEERPID, 4)
+            if len(raw) < 4:
+                return None
+            (pid,) = struct.unpack_from("i", raw, 0)
+            return int(pid) if pid > 0 else None
+        if sys.platform.startswith("linux") and hasattr(socket, "SO_PEERCRED"):
+            raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if len(raw) < 12:
+                return None
+            pid, _uid, _gid = struct.unpack_from("iii", raw, 0)
+            return int(pid) if pid > 0 else None
     except OSError:
         return None
     return None

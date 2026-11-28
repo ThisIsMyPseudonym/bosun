@@ -52,6 +52,9 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
     assert "BOSUN_HELPER_KEY" not in src
     assert "forceTerminate" not in src
     assert "--stdout" not in src
+    assert "as!" not in src, "Swift helper must use checked casts instead of forced casts (as!)"
+    assert "AXUIElementGetTypeID" in src
+    assert "AXValueGetTypeID" in src
 
 
 def test_swift_and_python_allowed_verbs_are_identical():
@@ -288,6 +291,142 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
             assert protocol.verify_reply(key, req.nonce, parsed) is True
             assert parsed["payload"]["ok"] is False
             assert parsed["payload"]["error"] == "target_refused", f"{tag}: {parsed['payload']}"
+    finally:
+        for p in sock_dir.iterdir():
+            p.unlink(missing_ok=True)
+        sock_dir.rmdir()
+
+
+def test_helper_swift_enforces_deadline_and_peer_disconnect_without_real_apps(tmp_path):
+    if not machine.IS_MAC or not launcher.swiftc():
+        pytest.skip("swiftc on macOS not available")
+
+    import time
+
+    out = tmp_path / "BosunHelperSlow"
+    r = proc.run(
+        [
+            "xcrun",
+            launcher.swiftc(),
+            "-swift-version",
+            "5",
+            "-O",
+            "-DBOSUN_TEST_SLOW_PATH",
+            "-o",
+            str(out),
+            *(str(p) for p in _swift_files()),
+            "-framework",
+            "Cocoa",
+            "-framework",
+            "ApplicationServices",
+            "-framework",
+            "CryptoKit",
+        ],
+        timeout=300,
+    )
+    assert r.ok, r.stderr
+
+    sock_dir = Path("/tmp") / f"bosun-swift-deadline-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(sock_dir, 0o700)
+    base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    key = protocol.new_launch_key()
+    try:
+        # 1. Overall deadline kills a stalled dispatch on its own
+        sock1 = sock_dir / "deadline.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock1))
+        os.chmod(sock1, 0o600)
+        srv.listen(1)
+        srv.settimeout(5.0)
+        try:
+            slow_req = protocol.sign_request(
+                key,
+                verb="quit",
+                bundle_id="com.bosun.nonexistent.test.bundle",
+                bundle_path="/Applications/NonexistentBosunTestApp.app",
+                params={"_test_sleep_ms": 5000},
+            )
+            t0 = time.monotonic()
+            p = subprocess.Popen(
+                [str(out), "--sock", str(sock1), "--deadline", "0.35"],
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            conn, _ = srv.accept()
+            with conn:
+                protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+                protocol.write_frame(conn, slow_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
+                rc = p.wait(timeout=3.0)
+            elapsed = time.monotonic() - t0
+            assert rc == 124
+            assert elapsed < 2.5
+        finally:
+            srv.close()
+            sock1.unlink(missing_ok=True)
+
+        # 2. Peer disconnect mid-request makes the helper exit promptly
+        sock2 = sock_dir / "disconnect.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock2))
+        os.chmod(sock2, 0o600)
+        srv.listen(1)
+        srv.settimeout(5.0)
+        try:
+            slow_req = protocol.sign_request(
+                key,
+                verb="quit",
+                bundle_id="com.bosun.nonexistent.test.bundle",
+                bundle_path="/Applications/NonexistentBosunTestApp.app",
+                params={"_test_sleep_ms": 8000},
+            )
+            p = subprocess.Popen(
+                [str(out), "--sock", str(sock2), "--deadline", "10.0"],
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            conn, _ = srv.accept()
+            protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+            protocol.write_frame(conn, slow_req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
+            time.sleep(0.15)
+            t_close = time.monotonic()
+            conn.close()
+            rc = p.wait(timeout=3.0)
+            assert rc == 125
+            assert (time.monotonic() - t_close) < 2.0
+        finally:
+            srv.close()
+            sock2.unlink(missing_ok=True)
+
+        # 3. Idle peer (connects, receives key, never sends request) exits on deadline
+        sock3 = sock_dir / "idle.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock3))
+        os.chmod(sock3, 0o600)
+        srv.listen(1)
+        srv.settimeout(5.0)
+        try:
+            t0 = time.monotonic()
+            p = subprocess.Popen(
+                [str(out), "--sock", str(sock3), "--deadline", "0.35"],
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            conn, _ = srv.accept()
+            with conn:
+                protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+                rc = p.wait(timeout=3.0)
+            assert rc != 0
+            assert (time.monotonic() - t0) < 2.5
+        finally:
+            srv.close()
+            sock3.unlink(missing_ok=True)
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)

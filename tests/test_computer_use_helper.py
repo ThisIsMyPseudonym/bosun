@@ -302,6 +302,69 @@ def test_private_dir_and_socket_dir_fallback(tmp_path, monkeypatch):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=silent_peer, timeout=0.1, retries=1)
 
 
+def test_helper_client_passes_capped_deadline_and_cleans_up_stalled_helper_process(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle = tmp_path / "Bosun Helper.app"
+    (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
+    (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
+
+    seen_argv: list[list[str]] = []
+    spawned: list[subprocess.Popen] = []
+
+    # Detached child process mimics LaunchServices (not a child of `open`) that connects and hangs forever
+    script = (
+        "import socket, struct, sys, time\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "s.connect(sys.argv[1])\n"
+        "def rf():\n"
+        "    h = s.recv(4)\n"
+        "    (n,) = struct.unpack('>I', h)\n"
+        "    b = b''\n"
+        "    while len(b) < n: b += s.recv(n - len(b))\n"
+        "    return b\n"
+        "rf(); rf()\n"
+        "time.sleep(30)\n"
+    )
+
+    def spawn_hanging_peer(argv, timeout=30, env=None, **kw):
+        seen_argv.append(list(argv))
+        sock_path = argv[argv.index("--sock") + 1]
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, sock_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        spawned.append(child)
+        # Simulate `open -W` timing out after `timeout`
+        try:
+            child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return proc.Result(tuple(argv), 124, "", "timed out")
+        return proc.Result(tuple(argv), 0, "", "")
+
+    try:
+        with pytest.raises(helper.HelperTimeout):
+            helper.call(tmp_path, "trusted", helper_app=app_bundle, run=spawn_hanging_peer, timeout=0.35, retries=1)
+        assert "--deadline" in seen_argv[0]
+        dl = float(seen_argv[0][seen_argv[0].index("--deadline") + 1])
+        assert 0.1 <= dl <= 20.0
+        # Helper process must actually be gone after timeout
+        child = spawned[0]
+        child.wait(timeout=2.0)
+        assert child.poll() is not None
+        assert proc.pid_alive(child.pid) is False
+    finally:
+        for child in spawned:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=2.0)
+
+
 def test_helper_trust_is_owner_only_panel_and_refused_in_demo_or_off_mac(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 

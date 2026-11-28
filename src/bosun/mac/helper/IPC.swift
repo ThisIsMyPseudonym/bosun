@@ -140,11 +140,18 @@ func isPrivateSocketPath(_ path: String) -> Bool {
     return true
 }
 
-func connectSocket(_ path: String) -> Int32? {
+func makeTimeval(_ seconds: Double) -> timeval {
+    let clamped = max(0.1, seconds)
+    let secs = Int(clamped)
+    let usecs = Int32((clamped - Double(secs)) * 1_000_000)
+    return timeval(tv_sec: secs, tv_usec: usecs)
+}
+
+func connectSocket(_ path: String, timeoutSeconds: Double = 5.0) -> Int32? {
     guard isPrivateSocketPath(path) else { return nil }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
-    var tv = timeval(tv_sec: 15, tv_usec: 0)
+    var tv = makeTimeval(min(5.0, timeoutSeconds))
     _ = withUnsafePointer(to: &tv) {
         Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size))
     }
@@ -213,5 +220,68 @@ func writeFrame(fd: Int32, data: Data, maxBytes: Int) -> Bool {
             else { return false }
         }
         return true
+    }
+}
+
+final class PeerDisconnectMonitor {
+    private var stopPipe: [Int32] = [-1, -1]
+    private var stopped = false
+    private let done = DispatchSemaphore(value: 0)
+
+    init(fd: Int32) {
+        guard Darwin.pipe(&stopPipe) == 0 else {
+            done.signal()
+            return
+        }
+        let readEnd = stopPipe[0]
+        DispatchQueue.global(qos: .userInitiated).async { [done] in
+            defer { done.signal() }
+            var fds = [
+                pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0),
+                pollfd(fd: readEnd, events: Int16(POLLIN), revents: 0),
+            ]
+            while true {
+                let rc = Darwin.poll(&fds, 2, -1)
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                    return
+                }
+                let ev = fds[0].revents
+                if (ev & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                    Darwin._exit(125)
+                }
+                if (ev & Int16(POLLIN)) != 0 {
+                    var byte: UInt8 = 0
+                    let n = Darwin.recv(fd, &byte, 1, MSG_PEEK)
+                    if n <= 0 {
+                        Darwin._exit(125)
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        if stopPipe[1] >= 0 {
+            var b: UInt8 = 1
+            _ = Darwin.write(stopPipe[1], &b, 1)
+            Darwin.close(stopPipe[1])
+            stopPipe[1] = -1
+        }
+        _ = done.wait(timeout: .now() + .milliseconds(250))
+        if stopPipe[0] >= 0 {
+            Darwin.close(stopPipe[0])
+            stopPipe[0] = -1
+        }
+    }
+
+    deinit {
+        stop()
     }
 }

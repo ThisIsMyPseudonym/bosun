@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import sys
@@ -23,7 +24,8 @@ RunFn = Callable[..., proc.Result]
 PeerCheck = Callable[[socket.socket], bool]
 
 SOCKET_BASE_MAX = 60  # keeps `<base>/bh-<8hex>/s` comfortably within macOS's 104-byte sun_path limit
-DEFAULT_TIMEOUT_S = 30.0
+DEFAULT_TIMEOUT_S = 20.0
+MAX_HELPER_DEADLINE_S = 20.0
 DEFAULT_RETRIES = 3
 
 
@@ -118,6 +120,28 @@ def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) 
     return clean_id, str(resolved)
 
 
+def _ensure_helper_gone(pid: int | None) -> None:
+    """After a timeout or failed call, make sure a detached helper process actually exited."""
+    if pid is None or pid <= 0 or pid == os.getpid() or os.name == "nt":
+        return
+    wait_until = time.monotonic() + 0.2
+    while time.monotonic() < wait_until:
+        if not proc.pid_alive(pid):
+            return
+        time.sleep(0.02)
+    for sig, grace in ((signal.SIGTERM, 0.2), (signal.SIGKILL, 0.0)):
+        if not proc.pid_alive(pid):
+            return
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            return
+        if grace > 0:
+            end = time.monotonic() + grace
+            while time.monotonic() < end and proc.pid_alive(pid):
+                time.sleep(0.02)
+
+
 def _exchange(
     srv: socket.socket,
     req: protocol.HelperRequest,
@@ -127,7 +151,7 @@ def _exchange(
     stop: threading.Event,
     slot: dict[str, Any],
 ) -> None:
-    """Accept one helper connection, check peer UID, send signed request, read and verify signed reply."""
+    """Accept one helper connection, check peer UID, send key + signed request, read and verify signed reply."""
     conn: socket.socket | None = None
     try:
         while time.monotonic() < deadline:
@@ -145,6 +169,7 @@ def _exchange(
             if not verify_peer(conn):
                 slot["error"] = HelperAuthError("helper socket peer UID mismatch")
                 return
+            slot["peer_pid"] = protocol.peer_pid(conn)
             conn.settimeout(max(0.5, deadline - time.monotonic()))
             # LaunchServices `open` spawns the app via launchd and cannot inherit a pipe fd; deliver the
             # per-launch key as frame 1 only after verifying the 0700 directory and socket peer credentials.
@@ -164,6 +189,28 @@ def _exchange(
         slot["error"] = HelperError(f"helper socket exchange failed: {exc}")
 
 
+def _cleanup_call(
+    srv: socket.socket,
+    worker: threading.Thread | None,
+    stop: threading.Event,
+    slot: dict[str, Any],
+    sock_path: Path,
+    call_dir: Path,
+) -> None:
+    """Close socket, join IPC thread, terminate a lingering helper on failure, and delete the 0700 call dir."""
+    stop.set()
+    try:
+        srv.close()
+    except OSError:
+        pass
+    if worker is not None and worker.is_alive():
+        worker.join(timeout=1.0)
+    if "reply" not in slot:
+        _ensure_helper_gone(slot.get("peer_pid"))
+    sock_path.unlink(missing_ok=True)
+    shutil.rmtree(call_dir, ignore_errors=True)
+
+
 def _call_once(
     app: Path,
     verb: str,
@@ -181,36 +228,30 @@ def _call_once(
     )
     call_dir, sock_path = _make_call_dir()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stop = threading.Event()
-    slot: dict[str, Any] = {}
+    stop, slot = threading.Event(), {}
     worker: threading.Thread | None = None
+    helper_deadline = max(0.1, min(timeout, MAX_HELPER_DEADLINE_S))
     try:
         srv.bind(str(sock_path))
         os.chmod(sock_path, 0o600)
         srv.listen(1)
         srv.settimeout(0.05)
-        deadline = time.monotonic() + timeout
         worker = threading.Thread(
             target=_exchange,
-            args=(srv, req, launch_key, deadline, verify_peer, stop, slot),
+            args=(srv, req, launch_key, time.monotonic() + timeout, verify_peer, stop, slot),
             name="bosun-helper-ipc",
             daemon=True,
         )
         worker.start()
-        argv = ["/usr/bin/open", "-W", "-n", "-g", "-a", str(app), "--args", "--sock", str(sock_path)]
+        argv = [
+            "/usr/bin/open", "-W", "-n", "-g", "-a", str(app),
+            "--args", "--sock", str(sock_path), "--deadline", f"{helper_deadline:.2f}",
+        ]
         res = run(argv, timeout=timeout)
         stop.set()
         worker.join(timeout=2.0)
     finally:
-        stop.set()
-        try:
-            srv.close()
-        except OSError:
-            pass
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=1.0)
-        sock_path.unlink(missing_ok=True)
-        shutil.rmtree(call_dir, ignore_errors=True)
+        _cleanup_call(srv, worker, stop, slot, sock_path, call_dir)
     if "error" in slot:
         raise slot["error"]
     if "reply" in slot:
