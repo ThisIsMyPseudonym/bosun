@@ -376,6 +376,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                 "assistant": {"model": assistant.model if assistant else s.model,
                               "login": assistant.login if assistant else "claude"},
                 "terminal": _terminal_now(), "watches": appwatch.view(store),
+                "computer_use": cu_helper.ui_state(),
                 "view": store.setting("view") or "auto", "list_prefs": listprefs.read(store)}
         if snap:
             now, first = time.time(), store.first_seen()

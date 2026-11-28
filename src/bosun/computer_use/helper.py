@@ -1,57 +1,77 @@
-"""Client for Bosun Helper.app over a private 0700 Unix domain socket with per-launch HMAC auth."""
+"""Client for Bosun Helper.app over a private 0700 Unix domain socket with per-launch HMAC auth.
+
+Every target-app verb runs inside a user-confirmed session (`begin`, one or more steps, `end`).
+The read-only `trusted` check runs standalone without a session or dialog and never acts on any app.
+"""
 
 from __future__ import annotations
 
-import json
 import os
 import secrets
 import shutil
-import signal
 import socket
 import stat
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from .. import appguard, launcher, machine, proc
-from . import bundle as helper_bundle, policy, protocol
-
-RunFn = Callable[..., proc.Result]
-PeerCheck = Callable[[socket.socket], bool]
-ExpectedPid = int | Callable[[], int | None] | None
+from . import bundle as helper_bundle, policy, protocol, session as helper_session
+from .session import (
+    DEFAULT_RETRIES,
+    DEFAULT_SESSION_TIMEOUT_S,
+    DEFAULT_TIMEOUT_S,
+    DIALOG_TIMEOUT_S,
+    MAX_HELPER_DEADLINE_S,
+    MAX_SESSION_DEADLINE_S,
+    WAITING_DIALOG_MESSAGE,
+    ExpectedPid,
+    HelperAuthError,
+    HelperDeclined,
+    HelperError,
+    HelperRateLimited,
+    HelperSession,
+    HelperTimeout,
+    HelperUnavailable,
+    HelperUntrusted,
+    PeerCheck,
+    RunFn,
+    ScreenLockedError,
+    ui_state,
+)
 
 SOCKET_BASE_MAX = 60  # keeps `<base>/bh-<8hex>/s` comfortably within macOS's 104-byte sun_path limit
-DEFAULT_TIMEOUT_S = 20.0
-MAX_HELPER_DEADLINE_S = 20.0
-DEFAULT_RETRIES = 3
 
-
-class HelperError(RuntimeError):
-    """Base error for Bosun Helper communication or execution failures."""
-
-
-class HelperUnavailable(HelperError):
-    """Helper cannot run on this platform or is not installed."""
-
-
-class HelperAuthError(HelperError):
-    """Helper peer-credential or HMAC authentication failed."""
-
-
-class HelperTimeout(HelperError):
-    """Helper or Accessibility call timed out."""
-
-
-class HelperUntrusted(HelperError):
-    """macOS Accessibility permission has not been granted to Bosun Helper."""
-
-
-class ScreenLockedError(HelperError):
-    """Screen is locked or console session is inactive."""
+__all__ = [
+    "DEFAULT_RETRIES",
+    "DEFAULT_SESSION_TIMEOUT_S",
+    "DEFAULT_TIMEOUT_S",
+    "DIALOG_TIMEOUT_S",
+    "MAX_HELPER_DEADLINE_S",
+    "MAX_SESSION_DEADLINE_S",
+    "SOCKET_BASE_MAX",
+    "WAITING_DIALOG_MESSAGE",
+    "ExpectedPid",
+    "HelperAuthError",
+    "HelperDeclined",
+    "HelperError",
+    "HelperRateLimited",
+    "HelperSession",
+    "HelperTimeout",
+    "HelperUnavailable",
+    "HelperUntrusted",
+    "PeerCheck",
+    "RunFn",
+    "ScreenLockedError",
+    "call",
+    "helper_app_path",
+    "open_session",
+    "ui_state",
+]
 
 
 def helper_app_path() -> Path:
@@ -121,47 +141,20 @@ def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) 
     return clean_id, str(resolved)
 
 
-def _ensure_helper_gone(pid: int | None) -> None:
-    """After a timeout or failed call, make sure a detached helper process actually exited."""
-    if pid is None or pid <= 0 or pid == os.getpid() or os.name == "nt":
-        return
-    wait_until = time.monotonic() + 0.2
-    while time.monotonic() < wait_until:
-        if not proc.pid_alive(pid):
-            return
-        time.sleep(0.02)
-    for sig, grace in ((signal.SIGTERM, 0.2), (signal.SIGKILL, 0.0)):
-        if not proc.pid_alive(pid):
-            return
-        try:
-            os.kill(pid, sig)
-        except OSError:
-            return
-        if grace > 0:
-            end = time.monotonic() + grace
-            while time.monotonic() < end and proc.pid_alive(pid):
-                time.sleep(0.02)
+def _resolve_helper_app(data_dir: Path, helper_app: Path | None) -> Path:
+    """Verify macOS platform, helper bundle installation, and matching build/signature markers."""
+    if not machine.IS_MAC:
+        raise HelperUnavailable(policy.MAC_ONLY_MSG)
+    app = helper_app or helper_app_path()
+    binary = app / "Contents" / "MacOS" / "bosun-helper"
+    if not app.is_dir() or not binary.is_file() or binary.is_symlink():
+        raise HelperUnavailable("Bosun Helper.app is not installed; run `uv run bosun install-launcher`")
+    if helper_app is None and not launcher.helper_up_to_date(launcher.MAC_APP, data_dir=data_dir):
+        raise HelperUnavailable("Bosun Helper.app does not match this Bosun version; run `uv run bosun install-launcher`")
+    return app
 
 
-def _accept_single(srv: socket.socket, deadline: float, stop: threading.Event) -> socket.socket | None:
-    """Accept at most one peer connection, immediately closing the listening socket so no second peer is served."""
-    while time.monotonic() < deadline:
-        try:
-            conn, _ = srv.accept()
-            try:
-                srv.close()
-            except OSError:
-                pass
-            return conn
-        except TimeoutError:
-            if stop.is_set():
-                return None
-        except OSError:
-            return None
-    return None
-
-
-def _exchange(
+def _exchange_trusted(
     srv: socket.socket,
     req: protocol.HelperRequest,
     launch_key: str,
@@ -171,40 +164,21 @@ def _exchange(
     stop: threading.Event,
     slot: dict[str, Any],
 ) -> None:
-    """Accept one helper connection, verify peer UID and optional PID, send key + signed request, verify reply."""
-    conn = _accept_single(srv, deadline, stop)
+    """Accept one helper connection for standalone `trusted` check and verify its signed reply."""
+    conn = helper_session.accept_single(srv, deadline, stop)
     if conn is None:
         return
     try:
         with conn:
-            if not verify_peer(conn):
-                slot["error"] = HelperAuthError("helper socket peer UID mismatch")
-                return
-            want_pid = expected_pid() if callable(expected_pid) else expected_pid
-            if want_pid is not None and not protocol.check_peer(conn, expected_pid=want_pid):
-                slot["error"] = HelperAuthError("helper socket peer PID mismatch")
-                return
-            slot["peer_pid"] = protocol.peer_pid(conn)
-            conn.settimeout(max(0.5, deadline - time.monotonic()))
-            # LaunchServices `open` spawns the app via launchd and cannot inherit a pipe fd; deliver the
-            # per-launch key as frame 1 only after verifying the 0700 directory and socket peer credentials.
-            protocol.write_frame(conn, launch_key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
-            protocol.write_frame(conn, req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
-            raw = protocol.read_frame(conn, max_bytes=protocol.MAX_REPLY_BYTES)
-        parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict) or not protocol.verify_reply(launch_key, req.nonce, parsed):
-            slot["error"] = HelperAuthError("helper reply MAC verification failed")
-            return
-        slot["reply"] = parsed["payload"]
-    except (protocol.ProtocolError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        slot["error"] = HelperAuthError(f"invalid helper reply frame: {exc}")
-    except TimeoutError:
-        slot["error"] = HelperTimeout("timed out waiting for Bosun Helper reply")
-    except OSError as exc:
-        slot["error"] = HelperError(f"helper socket exchange failed: {exc}")
+            slot["peer_pid"] = helper_session.verify_peer_and_send_key(conn, launch_key, verify_peer, expected_pid)
+            slot["reply"] = helper_session.exchange_frame(
+                conn, launch_key, req, timeout=max(0.5, deadline - time.monotonic()),
+            )
+    except HelperError as exc:
+        slot["error"] = exc
 
 
-def _cleanup_call(
+def _cleanup_trusted(
     srv: socket.socket,
     worker: threading.Thread | None,
     stop: threading.Event,
@@ -212,7 +186,6 @@ def _cleanup_call(
     sock_path: Path,
     call_dir: Path,
 ) -> None:
-    """Close socket, join IPC thread, terminate a lingering helper on failure, and delete the 0700 call dir."""
     stop.set()
     try:
         srv.close()
@@ -221,26 +194,37 @@ def _cleanup_call(
     if worker is not None and worker.is_alive():
         worker.join(timeout=1.0)
     if "reply" not in slot:
-        _ensure_helper_gone(slot.get("peer_pid"))
+        helper_session.ensure_helper_gone(slot.get("peer_pid"))
     sock_path.unlink(missing_ok=True)
     shutil.rmtree(call_dir, ignore_errors=True)
 
 
-def _call_once(
-    app: Path, verb: str, bundle_id: str, bundle_path: str,
-    params: Mapping[str, Any] | None, run: RunFn, timeout: float,
-    verify_peer: PeerCheck, expected_pid: ExpectedPid,
+def _finish_trusted_reply(data_dir: Path, slot: dict[str, Any], res: proc.Result) -> dict[str, Any]:
+    if "error" in slot:
+        raise slot["error"]
+    if "reply" in slot:
+        reply = dict(slot["reply"])
+        if reply.get("ok") is False:
+            helper_session.check_reply_error(data_dir, reply, 0, 1)
+        if isinstance(reply.get("trusted"), bool):
+            helper_bundle.record_trust_state(data_dir, bool(reply["trusted"]))
+        return reply
+    if res.returncode == 124:
+        raise HelperTimeout("Bosun Helper timed out")
+    detail = (res.stderr or res.stdout).strip()[:200] or f"exit {res.returncode}"
+    raise HelperError(f"Bosun Helper did not answer ({detail})")
+
+
+def _call_trusted(
+    data_dir: Path, app: Path, params: Mapping[str, Any] | None, run: RunFn,
+    timeout: float, verify_peer: PeerCheck, expected_pid: ExpectedPid,
 ) -> dict[str, Any]:
-    """Run one authenticated helper invocation over a fresh private Unix domain socket."""
+    """Run one standalone `trusted` check with no session, no dialog, and no target app."""
     launch_key = protocol.new_launch_key()
-    req = protocol.sign_request(
-        launch_key, verb=verb, bundle_id=bundle_id, bundle_path=bundle_path, params=params,
-    )
+    req = protocol.sign_request(launch_key, verb="trusted", params=params)
     call_dir, sock_path = _make_call_dir()
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stop = threading.Event()
+    srv, stop, worker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM), threading.Event(), None
     slot: dict[str, Any] = {}
-    worker: threading.Thread | None = None
     helper_deadline = max(0.1, min(timeout, MAX_HELPER_DEADLINE_S))
     try:
         srv.bind(str(sock_path))
@@ -248,7 +232,7 @@ def _call_once(
         srv.listen(1)
         srv.settimeout(0.05)
         worker = threading.Thread(
-            target=_exchange,
+            target=_exchange_trusted,
             args=(srv, req, launch_key, time.monotonic() + timeout, verify_peer, expected_pid, stop, slot),
             name="bosun-helper-ipc", daemon=True,
         )
@@ -261,35 +245,41 @@ def _call_once(
         stop.set()
         worker.join(timeout=2.0)
     finally:
-        _cleanup_call(srv, worker, stop, slot, sock_path, call_dir)
-    if "error" in slot:
-        raise slot["error"]
-    if "reply" in slot:
-        return dict(slot["reply"])
-    if res.returncode == 124:
-        raise HelperTimeout("Bosun Helper timed out")
-    detail = (res.stderr or res.stdout).strip()[:200] or f"exit {res.returncode}"
-    raise HelperError(f"Bosun Helper did not answer ({detail})")
+        _cleanup_trusted(srv, worker, stop, slot, sock_path, call_dir)
+    return _finish_trusted_reply(data_dir, slot, res)
 
 
-def _check_reply_error(data_dir: Path, reply: Mapping[str, Any], attempt: int, attempts: int) -> bool:
-    """Handle `ok: False` replies; return True to retry on AX timeout, else raise the mapped HelperError."""
-    err = str(reply.get("error") or "")
-    msg = str(reply.get("message") or "")
-    if err in ("timeout", "ax_timeout"):
-        if attempt + 1 < attempts:
-            return True
-        raise HelperTimeout(msg or "Accessibility call timed out")
-    if err == "screen_locked":
-        raise ScreenLockedError(msg or "Unlock your Mac and try again")
-    if err == "untrusted":
-        helper_bundle.record_trust_state(data_dir, False)
-        raise HelperUntrusted(msg or "Accessibility permission is not granted")
-    if err == "auth_failed":
-        raise HelperAuthError(msg or "Helper authentication failed")
-    if err == "target_refused":
-        raise HelperError(msg or "Target refused by helper policy")
-    return False
+def open_session(
+    data_dir: Path,
+    *,
+    bundle_id: str,
+    bundle_path: Path | str,
+    reason: str = "in_app_update",
+    helper_app: Path | None = None,
+    run: RunFn = proc.run,
+    timeout: float = DEFAULT_SESSION_TIMEOUT_S,
+    verify_peer: PeerCheck = protocol.check_peer_uid,
+    expected_pid: ExpectedPid = None,
+) -> HelperSession:
+    """Create a user-confirmed `HelperSession` (`begin`, then any number of steps, then `end`)."""
+    if reason not in protocol.ALLOWED_REASONS:
+        raise ValueError(f"unsupported confirmation reason: {reason!r}")
+    app = _resolve_helper_app(data_dir, helper_app)
+    clean_id, clean_path = _validate_target("begin", bundle_id, bundle_path)
+    call_dir, sock_path = _make_call_dir()
+    return HelperSession(
+        data_dir=data_dir,
+        app=app,
+        bundle_id=clean_id,
+        bundle_path=clean_path,
+        reason=reason,
+        call_dir=call_dir,
+        sock_path=sock_path,
+        run=run,
+        timeout=timeout,
+        verify_peer=verify_peer,
+        expected_pid=expected_pid,
+    )
 
 
 def call(
@@ -299,6 +289,7 @@ def call(
     bundle_id: str = "",
     bundle_path: Path | str | None = None,
     params: Mapping[str, Any] | None = None,
+    reason: str = "in_app_update",
     helper_app: Path | None = None,
     run: RunFn = proc.run,
     retries: int = DEFAULT_RETRIES,
@@ -306,26 +297,25 @@ def call(
     verify_peer: PeerCheck = protocol.check_peer_uid,
     expected_pid: ExpectedPid = None,
 ) -> dict[str, Any]:
-    """Invoke `Bosun Helper.app` for one verb, retrying AX timeouts up to `retries` times."""
+    """Run `trusted` standalone, or run a target-app verb inside a confirmed `begin`..`end` session."""
     if not machine.IS_MAC:
         raise HelperUnavailable(policy.MAC_ONLY_MSG)
     if verb not in protocol.ALLOWED_VERBS:
         raise ValueError(f"unsupported helper verb: {verb!r}")
-    clean_id, clean_path = _validate_target(verb, bundle_id, bundle_path)
-    app = helper_app or helper_app_path()
-    binary = app / "Contents" / "MacOS" / "bosun-helper"
-    if not app.is_dir() or not binary.is_file() or binary.is_symlink():
-        raise HelperUnavailable("Bosun Helper.app is not installed; run `uv run bosun install-launcher`")
-    if helper_app is None and not launcher.helper_up_to_date(launcher.MAC_APP, data_dir=data_dir):
-        raise HelperUnavailable("Bosun Helper.app does not match this Bosun version; run `uv run bosun install-launcher`")
-    attempts = max(1, retries)
-    for attempt in range(attempts):
-        reply = _call_once(app, verb, clean_id, clean_path, params, run, timeout, verify_peer, expected_pid)
-        if reply.get("ok") is False and _check_reply_error(data_dir, reply, attempt, attempts):
-            continue
-        if verb == "trusted" and isinstance(reply.get("trusted"), bool):
-            helper_bundle.record_trust_state(data_dir, bool(reply["trusted"]))
-        elif verb in ("state", "tree", "press", "key", "menu") and reply.get("ok") is True:
-            helper_bundle.record_trust_state(data_dir, True)
-        return reply
-    raise HelperTimeout("Accessibility call timed out")
+    if verb in ("begin", "end"):
+        raise ValueError("use open_session() to manage begin/end session lifecycle")
+    if verb == "trusted":
+        app = _resolve_helper_app(data_dir, helper_app)
+        return _call_trusted(data_dir, app, params, run, timeout, verify_peer, expected_pid)
+    with open_session(
+        data_dir,
+        bundle_id=bundle_id,
+        bundle_path=bundle_path or "",
+        reason=reason,
+        helper_app=helper_app,
+        run=run,
+        timeout=max(timeout, DIALOG_TIMEOUT_S + 30.0),
+        verify_peer=verify_peer,
+        expected_pid=expected_pid,
+    ) as sess:
+        return sess.call(verb, params=params, retries=retries, timeout=timeout)

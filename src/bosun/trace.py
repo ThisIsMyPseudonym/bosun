@@ -12,11 +12,9 @@ Context lives in contextvars, so it follows the code, not the thread. Python thr
 threads with trace.thread() and wrap pool work with trace.bound(). A run started while another is current
 records it as its parent: an upgrade queued by a dashboard action links back to that action.
 
-Writes go to the same SQLite database (see migrations v2) through a separate connection. Tracing must never
-break the work it watches: if the database is unavailable, spans are dropped and the work carries on.
-Without configure() (most tests), spans are not stored, but the context
-still works.
-"""
+Writes go to the same SQLite database (see migrations v2) through a separate connection. Tracing must never break the
+work it watches: if the database is unavailable, spans are dropped and the work carries on. Without configure() (most
+tests), spans are not stored, but the context still works."""
 
 from __future__ import annotations
 
@@ -89,6 +87,9 @@ class Run:
     def fail(self, error: str | BaseException, status: str = "failed") -> None:
         self.status, self.error = status, redact.text(str(error))[:2000]
 
+    def cancel(self, summary: str = "Cancelled by user") -> None:
+        self.status, self.summary, self.error = "cancelled", redact.text(summary)[:500], ""
+
     def partial(self, error: str) -> None:
         """Finished, but some of it went wrong (e.g. one collector failed)."""
         if self.status == "ok":
@@ -102,18 +103,16 @@ _current_run: contextvars.ContextVar[Run | None] = contextvars.ContextVar("bosun
 
 
 def current_trace_id() -> str:
-    r = _current_run.get()
-    return r.trace_id if r else ""
+    return r.trace_id if (r := _current_run.get()) else ""
 
+def current_run() -> Run | None:
+    return _current_run.get()
 
 def current_span_id() -> str:
-    sp = _current_span.get()
-    return sp.span_id if sp else ""
-
+    return sp.span_id if (sp := _current_span.get()) else ""
 
 def current_actor(default: str = "system") -> str:
-    r = _current_run.get()
-    return r.actor if r else default
+    return r.actor if (r := _current_run.get()) else default
 
 
 # --- the sink ---------------------------------------------------------------------------------------------------
@@ -146,8 +145,7 @@ def enabled() -> bool:
 
 
 def _write(sql: str, args: tuple) -> None:
-    sink = _sink
-    if sink is None or getattr(_writing, "busy", False):
+    if (sink := _sink) is None or getattr(_writing, "busy", False):
         return
     _writing.busy = True
     try:
@@ -203,15 +201,19 @@ def run(kind: str, subject: str = "", actor: str | None = None, trace_id: str | 
     try:
         yield r
     except BaseException as exc:
-        r.fail(f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__)
-        root.fail(r.error)
+        if getattr(exc, "cancelled_by_user", False):
+            r.cancel(str(exc) or "Cancelled by user")
+            root.status = "cancelled"
+        else:
+            r.fail(f"{exc.__class__.__name__}: {exc}" if str(exc) else exc.__class__.__name__)
+            root.fail(r.error)
         raise
     finally:
         _current_run.reset(run_token)
         _current_span.reset(span_token)
         took = (time.perf_counter() - root._t0) * 1000
         if r.status != "ok" and root.status == "ok":
-            root.status = "error"
+            root.status = "cancelled" if r.status == "cancelled" else "error"
         _store_span(root, took)
         _write("UPDATE runs SET status=?, finished=?, duration_ms=?, summary=?, error=? WHERE trace_id=?",
                (r.status, time.time(), round(took, 1), r.summary, r.error, tid))
@@ -221,13 +223,14 @@ def run(kind: str, subject: str = "", actor: str | None = None, trace_id: str | 
 def span(kind: str, name: str, **attrs: Any) -> Iterator[Span]:
     """A timed step inside the current run. Outside any run it still times, but nothing is stored."""
     parent = _current_span.get()
-    sp = Span(parent.trace_id if parent else "", new_id(), parent.span_id if parent else "", kind, name,
-              attrs=dict(attrs))
+    sp = Span(parent.trace_id if parent else "", new_id(), parent.span_id if parent else "",
+              kind, name, attrs=dict(attrs))
     token = _current_span.set(sp)
     try:
         yield sp
     except BaseException as exc:
-        sp.fail(f"{exc.__class__.__name__}: {exc}")
+        sp.status = "cancelled" if getattr(exc, "cancelled_by_user", False) else sp.fail(
+            f"{exc.__class__.__name__}: {exc}").status
         raise
     finally:
         _current_span.reset(token)

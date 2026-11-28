@@ -1,4 +1,4 @@
-"""Tests for the Bosun Helper Unix-socket IPC client."""
+"""Tests for the Bosun Helper session-based Unix-socket IPC client, waiting UI state, and trace cancellation."""
 
 from __future__ import annotations
 
@@ -6,16 +6,18 @@ import json
 import os
 import socket
 import stat
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from bosun import machine, proc
+from bosun import machine, proc, trace
 from bosun.computer_use import helper, protocol
 
 
 def _fake_helper_exchange(sock_path: str, responder) -> tuple[str, dict]:
-    """Act as a fake BosunHelper connecting to `--sock`, reading the key handshake frame + MAC'd request, and replying."""
+    """Act as a fake one-shot helper (e.g., `trusted`) reading key + single MAC'd request and replying."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.connect(sock_path)
         launch_key = protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES).decode("utf-8")
@@ -29,25 +31,53 @@ def _fake_helper_exchange(sock_path: str, responder) -> tuple[str, dict]:
     return launch_key, req
 
 
-def test_helper_client_uses_private_socket_dir_macs_both_ways_and_skips_off_mac(tmp_path, monkeypatch):
-    # Clean error on non-macOS without invoking subprocesses
-    monkeypatch.setattr(machine, "IS_MAC", False)
-    with pytest.raises(helper.HelperUnavailable, match="macOS"):
-        helper.call(tmp_path, "trusted")
+def _fake_session_helper(sock_path: str, responder) -> tuple[str, list[dict]]:
+    """Act as a fake session-capable BosunHelper serving frames until `end`, decline, or EOF."""
+    reqs: list[dict] = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.settimeout(5.0)
+        launch_key = protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES).decode("utf-8")
+        assert len(launch_key) >= protocol.MIN_KEY_LEN
+        while True:
+            try:
+                raw_req = protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES)
+            except (protocol.ProtocolError, OSError):
+                break
+            req = json.loads(raw_req.decode("utf-8"))
+            assert protocol.verify_request(launch_key, req) is True
+            reqs.append(req)
+            reply_payload = responder(req)
+            reply = protocol.sign_reply(launch_key, req["nonce"], reply_payload)
+            protocol.write_frame(s, reply.to_bytes(), max_bytes=protocol.MAX_REPLY_BYTES)
+            if req["verb"] == "end":
+                break
+            if req["verb"] == "begin" and reply_payload.get("ok") is not True:
+                break
+    return launch_key, reqs
 
-    # On macOS, uses a 0700 private socket dir, delivers the per-launch key only as the first socket frame
-    # (never in argv, env, or disk), sends MAC'd request and verifies MAC'd reply, and cleans up on exit
-    monkeypatch.setattr(machine, "IS_MAC", True)
-    assert not hasattr(protocol, "HELPER_KEY_ENV")
-    assert not hasattr(protocol, "HELPER_KEY_FD_ENV")
+
+def _make_fake_app_and_target(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     app_bundle = tmp_path / "Bosun.app" / "Contents" / "Helpers" / "Bosun Helper.app"
     (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
     (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
     target = tmp_path / "Applications" / "Slack.app"
     target.mkdir(parents=True)
     monkeypatch.setattr("bosun.appguard.roots", lambda home=None: (tmp_path / "Applications",))
+    return app_bundle, target
 
-    seen_reqs: list[dict] = []
+
+def test_helper_client_uses_private_socket_dir_session_protocol_and_skips_off_mac(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", False)
+    with pytest.raises(helper.HelperUnavailable, match="macOS"):
+        helper.call(tmp_path, "trusted")
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    assert not hasattr(protocol, "HELPER_KEY_ENV")
+    assert not hasattr(protocol, "HELPER_KEY_FD_ENV")
+    app_bundle, target = _make_fake_app_and_target(tmp_path, monkeypatch)
+
+    seen_reqs: list[list[dict]] = []
     seen_dirs: list[Path] = []
     seen_keys: list[str] = []
 
@@ -57,14 +87,21 @@ def test_helper_client_uses_private_socket_dir_macs_both_ways_and_skips_off_mac(
         sock_path = Path(argv[argv.index("--sock") + 1])
         assert stat.S_IMODE(os.lstat(sock_path.parent).st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(sock_path).st_mode) == 0o600
-        # Zero files written inside the socket dir other than the socket itself
         assert [p.name for p in sock_path.parent.iterdir()] == [sock_path.name]
         seen_dirs.append(sock_path.parent)
-        key, req = _fake_helper_exchange(str(sock_path), lambda r: {"ok": True, "trusted": True})
+
+        def handle(r: dict) -> dict:
+            if r["verb"] == "begin":
+                return {"ok": True, "confirmed": True, "app_name": "Slack", "pids": [42]}
+            if r["verb"] == "end":
+                return {"ok": True, "ended": True}
+            return {"ok": True, "windows": []}
+
+        key, reqs = _fake_session_helper(str(sock_path), handle)
         assert key not in " ".join(argv)
         assert env is None or all(key not in str(v) for v in env.values())
         seen_keys.append(key)
-        seen_reqs.append(req)
+        seen_reqs.append(reqs)
         return proc.Result(tuple(argv), 0, "", "")
 
     res = helper.call(
@@ -75,97 +112,245 @@ def test_helper_client_uses_private_socket_dir_macs_both_ways_and_skips_off_mac(
         helper_app=app_bundle,
         run=fake_run,
     )
-    assert res == {"ok": True, "trusted": True}
-    assert seen_reqs[0]["verb"] == "state" and seen_reqs[0]["mac"]
-    assert not seen_dirs[0].exists()  # private socket dir and socket removed on exit
-
-
-def test_helper_client_retries_ax_timeouts_and_handles_screen_locked_and_untrusted(tmp_path, monkeypatch):
-    monkeypatch.setattr(machine, "IS_MAC", True)
-    app_bundle = tmp_path / "Bosun Helper.app"
-    (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
-    (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
-    target = tmp_path / "Applications" / "Slack.app"
-    target.mkdir(parents=True)
-    monkeypatch.setattr("bosun.appguard.roots", lambda home=None: (tmp_path / "Applications",))
-
-    # Retries twice on AX timeout, succeeds on 3rd try with fresh per-launch keys
-    attempts = 0
-    keys: list[str] = []
-
-    def flaky_run(argv, timeout=30, env=None, **kw):
-        nonlocal attempts
-        attempts += 1
-        assert env is None
-        sock_path = argv[argv.index("--sock") + 1]
-        reply = {"ok": False, "error": "timeout"} if attempts < 3 else {"ok": True, "windows": []}
-        key, _ = _fake_helper_exchange(sock_path, lambda r: reply)
-        keys.append(key)
-        return proc.Result(tuple(argv), 0, "", "")
-
-    res = helper.call(
-        tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap",
-        bundle_path=target, helper_app=app_bundle, run=flaky_run, retries=3,
-    )
     assert res == {"ok": True, "windows": []}
-    assert attempts == 3 and len(set(keys)) == 3  # fresh key per launch
+    assert [r["verb"] for r in seen_reqs[0]] == ["begin", "state", "end"]
+    assert seen_reqs[0][0]["params"] == {"reason": "in_app_update"}
+    assert not seen_dirs[0].exists()
 
-    # Exhausted timeouts raise HelperTimeout
-    def always_timeout(argv, timeout=30, env=None, **kw):
-        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda r: {"ok": False, "error": "timeout"})
+
+def test_open_session_runs_many_steps_under_one_confirmation_and_retries_ax_timeouts_in_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle, target = _make_fake_app_and_target(tmp_path, monkeypatch)
+
+    launches = 0
+    all_reqs: list[dict] = []
+    tree_attempts = 0
+
+    def fake_run(argv, timeout=300, env=None, **kw):
+        nonlocal launches, tree_attempts
+        launches += 1
+
+        def handle(r: dict) -> dict:
+            nonlocal tree_attempts
+            all_reqs.append(r)
+            if r["verb"] == "begin":
+                return {"ok": True, "confirmed": True, "app_name": "Slack", "pids": [101]}
+            if r["verb"] == "state":
+                return {"ok": True, "running": True, "pids": [101], "windows": []}
+            if r["verb"] == "tree":
+                tree_attempts += 1
+                if tree_attempts < 3:
+                    return {"ok": False, "error": "timeout"}
+                return {"ok": True, "windows": [{"role": "AXWindow"}]}
+            if r["verb"] == "press":
+                return {"ok": True}
+            if r["verb"] == "end":
+                return {"ok": True, "ended": True}
+            return {"ok": False, "error": "unsupported_verb"}
+
+        _fake_session_helper(argv[argv.index("--sock") + 1], handle)
         return proc.Result(tuple(argv), 0, "", "")
 
+    with helper.open_session(
+        tmp_path,
+        bundle_id="com.tinyspeck.slackmacgap",
+        bundle_path=target,
+        reason="in_app_update",
+        helper_app=app_bundle,
+        run=fake_run,
+    ) as sess:
+        assert sess.app_name == "Slack"
+        assert sess.pids == (101,)
+        assert helper.ui_state() is not None and helper.ui_state()["state"] == "running"
+        st = sess.call("state")
+        tr = sess.call("tree", retries=3)
+        pr = sess.call("press", params={"root": "windows", "path": [0], "role": "AXButton", "title": "Update"})
+        assert st["ok"] is True and tr["ok"] is True and pr["ok"] is True
+        # Cannot issue begin, end, or trusted as a step inside an open session
+        with pytest.raises(ValueError, match="session verb"):
+            sess.call("begin")
+        with pytest.raises(ValueError, match="session verb"):
+            sess.call("trusted")
+
+    assert launches == 1  # single helper launch and single confirmation for all steps + retries
+    assert [r["verb"] for r in all_reqs] == ["begin", "state", "tree", "tree", "tree", "press", "end"]
+    assert helper.ui_state() is None
+
+
+def test_dialog_waiting_state_in_ui_and_trace_and_declined_cancels_without_retry(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from conftest import signed_in
+    from bosun import server
+    from bosun.config import load_settings
+    from bosun.store import Store
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle, target = _make_fake_app_and_target(tmp_path, monkeypatch)
+
+    st = Store(tmp_path / "bosun.db")
+    trace.configure(tmp_path / "bosun.db", process="test")
+    app = server.create_app(load_settings(), st, "t" * 32)
+    user = TestClient(app, base_url="http://127.0.0.1:8787", cookies=signed_in())
+
+    dialog_entered = threading.Event()
+    release_dialog = threading.Event()
+    launches = 0
+
+    def declining_run(argv, timeout=300, env=None, **kw):
+        nonlocal launches
+        launches += 1
+
+        def handle(r: dict) -> dict:
+            if r["verb"] == "begin":
+                dialog_entered.set()
+                release_dialog.wait(timeout=5.0)
+                return {"ok": False, "error": "declined", "reason": "cancelled", "message": "Cancelled by user"}
+            return {"ok": False, "error": "unexpected"}
+
+        _fake_session_helper(argv[argv.index("--sock") + 1], handle)
+        return proc.Result(tuple(argv), 0, "", "")
+
+    caught: list[BaseException] = []
+    trace_ids: list[str] = []
+
+    def run_worker() -> None:
+        try:
+            with trace.run("in_app_update", subject="com.tinyspeck.slackmacgap", actor="user") as r:
+                trace_ids.append(r.trace_id)
+                helper.call(
+                    tmp_path,
+                    "state",
+                    bundle_id="com.tinyspeck.slackmacgap",
+                    bundle_path=target,
+                    helper_app=app_bundle,
+                    run=declining_run,
+                    retries=3,
+                )
+        except BaseException as exc:
+            caught.append(exc)
+
+    try:
+        t = threading.Thread(target=run_worker, daemon=True)
+        t.start()
+        assert dialog_entered.wait(timeout=5.0)
+
+        # While waiting on the dialog, /api/state exposes the exact waiting message
+        ui = user.get("/api/state").json()["computer_use"]
+        assert ui is not None
+        assert ui["state"] == "waiting_dialog"
+        assert ui["message"] == "waiting for your OK in the Bosun Helper dialog"
+        assert ui["bundle_id"] == "com.tinyspeck.slackmacgap"
+
+        release_dialog.set()
+        t.join(timeout=5.0)
+
+        assert launches == 1  # NO retry loop on decline
+        assert len(caught) == 1 and isinstance(caught[0], helper.HelperDeclined)
+        assert caught[0].cancelled_by_user is True
+        assert caught[0].reason == "cancelled"
+        assert user.get("/api/state").json()["computer_use"] is None
+
+        # Trace run is marked cancelled (NOT failed) and records the waiting-dialog message in its spans
+        tr = st.trace(trace_ids[0])
+        assert tr is not None
+        assert tr["run"]["status"] == "cancelled"
+        assert tr["run"]["error"] == ""
+        spans = tr["spans"]
+        attrs_blob = " ".join(json.dumps(s["attrs"]) for s in spans)
+        assert "waiting for your OK in the Bosun Helper dialog" in attrs_blob
+        confirm_spans = [s for s in spans if s["name"] == "confirm_dialog"]
+        assert len(confirm_spans) == 1 and confirm_spans[0]["status"] == "cancelled"
+
+        # Rate-limited `begin` raises HelperRateLimited with zero retries
+        rl_launches = 0
+
+        def rate_limited_run(argv, timeout=300, env=None, **kw):
+            nonlocal rl_launches
+            rl_launches += 1
+            _fake_session_helper(
+                argv[argv.index("--sock") + 1],
+                lambda r: {"ok": False, "error": "rate_limited", "message": "Wait a few seconds"},
+            )
+            return proc.Result(tuple(argv), 0, "", "")
+
+        with pytest.raises(helper.HelperRateLimited, match="Wait"):
+            helper.call(
+                tmp_path,
+                "state",
+                bundle_id="com.tinyspeck.slackmacgap",
+                bundle_path=target,
+                helper_app=app_bundle,
+                run=rate_limited_run,
+                retries=3,
+            )
+        assert rl_launches == 1
+    finally:
+        trace.configure(None)
+
+
+def test_helper_client_handles_exhausted_timeouts_screen_locked_and_untrusted(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    app_bundle, target = _make_fake_app_and_target(tmp_path, monkeypatch)
+
+    def make_session_run(step_reply: dict):
+        calls = {"launches": 0, "steps": 0}
+
+        def _run(argv, timeout=300, env=None, **kw):
+            calls["launches"] += 1
+
+            def handle(r: dict) -> dict:
+                if r["verb"] == "begin":
+                    return {"ok": True, "confirmed": True, "app_name": "Slack", "pids": []}
+                if r["verb"] == "end":
+                    return {"ok": True, "ended": True}
+                calls["steps"] += 1
+                return step_reply
+
+            _fake_session_helper(argv[argv.index("--sock") + 1], handle)
+            return proc.Result(tuple(argv), 0, "", "")
+
+        return _run, calls
+
+    # Exhausted AX timeouts retry inside the same session then raise HelperTimeout
+    to_run, to_calls = make_session_run({"ok": False, "error": "timeout"})
     with pytest.raises(helper.HelperTimeout):
         helper.call(
             tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap",
-            bundle_path=target, helper_app=app_bundle, run=always_timeout, retries=2,
+            bundle_path=target, helper_app=app_bundle, run=to_run, retries=2,
         )
+    assert to_calls == {"launches": 1, "steps": 2}
 
     # Screen locked raises ScreenLockedError without retrying
-    locked_calls = 0
-
-    def locked_run(argv, timeout=30, env=None, **kw):
-        nonlocal locked_calls
-        locked_calls += 1
-        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda r: {"ok": False, "error": "screen_locked"})
-        return proc.Result(tuple(argv), 0, "", "")
-
+    lk_run, lk_calls = make_session_run({"ok": False, "error": "screen_locked"})
     with pytest.raises(helper.ScreenLockedError):
         helper.call(
             tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap",
-            bundle_path=target, helper_app=app_bundle, run=locked_run, retries=3,
+            bundle_path=target, helper_app=app_bundle, run=lk_run, retries=3,
         )
-    assert locked_calls == 1
+    assert lk_calls == {"launches": 1, "steps": 1}
 
     # Untrusted raises HelperUntrusted without retrying
-    def untrusted_run(argv, timeout=30, env=None, **kw):
-        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda r: {"ok": False, "error": "untrusted"})
-        return proc.Result(tuple(argv), 0, "", "")
-
+    ut_run, ut_calls = make_session_run({"ok": False, "error": "untrusted"})
     with pytest.raises(helper.HelperUntrusted):
         helper.call(
             tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap",
-            bundle_path=target, helper_app=app_bundle, run=untrusted_run,
+            bundle_path=target, helper_app=app_bundle, run=ut_run, retries=3,
         )
+    assert ut_calls == {"launches": 1, "steps": 1}
 
 
 def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tmp_path, monkeypatch):
     monkeypatch.setattr(machine, "IS_MAC", True)
-    app_bundle = tmp_path / "Bosun Helper.app"
-    (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
-    (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
+    app_bundle, _ = _make_fake_app_and_target(tmp_path, monkeypatch)
 
-    # Missing helper app -> HelperUnavailable
     with pytest.raises(helper.HelperUnavailable):
         helper.call(tmp_path, "trusted", helper_app=tmp_path / "Missing.app")
 
-    # Non-Applications target path -> refused
     with pytest.raises(helper.HelperError, match="bundle"):
         helper.call(tmp_path, "state", bundle_id="com.example.App",
                     bundle_path=tmp_path / "Evil.app", helper_app=app_bundle)
 
-    # Browser bundle id, com.apple.* id, /System and /Library/Apple paths -> refused before run()
-    monkeypatch.setattr("bosun.appguard.roots", lambda home=None: (tmp_path / "Applications",))
     chrome = tmp_path / "Applications" / "Google Chrome.app"
     chrome.mkdir(parents=True)
     apple_app = tmp_path / "Applications" / "TextEdit.app"
@@ -183,8 +368,15 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     with pytest.raises(helper.HelperError, match="bundle"):
         helper.call(tmp_path, "state", bundle_id="com.example.App",
                     bundle_path="/Library/Apple/Something.app", helper_app=app_bundle, run=never_run)
+    with pytest.raises(ValueError, match="reason"):
+        helper.call(tmp_path, "state", bundle_id="com.tinyspeck.slackmacgap",
+                    bundle_path=tmp_path / "Applications" / "Slack.app", reason="free text",
+                    helper_app=app_bundle, run=never_run)
+    with pytest.raises(ValueError, match="open_session"):
+        helper.call(tmp_path, "begin", bundle_id="com.tinyspeck.slackmacgap",
+                    bundle_path=tmp_path / "Applications" / "Slack.app", helper_app=app_bundle, run=never_run)
 
-    # Forged reply MAC -> HelperAuthError
+    # Forged reply MAC on `trusted` -> HelperAuthError
     def forged_reply(argv, timeout=30, env=None, **kw):
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -199,24 +391,23 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     with pytest.raises(helper.HelperAuthError, match="MAC"):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=forged_reply)
 
-    # Peer UID mismatch -> HelperAuthError before sending key or request
+    # Peer UID mismatch -> HelperAuthError before sending key
     def peer_connect(argv, timeout=30, env=None, **kw):
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
-            assert s.recv(64) == b""  # server closes immediately without sending the key
+            assert s.recv(64) == b""
         return proc.Result(tuple(argv), 0, "", "")
 
     with pytest.raises(helper.HelperAuthError, match="peer"):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=peer_connect, verify_peer=lambda _c: False)
 
-    # Unsupported verb and missing bundle_id for non-trusted verb
     with pytest.raises(ValueError, match="unsupported"):
         helper.call(tmp_path, "shell", helper_app=app_bundle)
     with pytest.raises(helper.HelperError, match="bundle_id"):
         helper.call(tmp_path, "state", bundle_id="", bundle_path=tmp_path / "Slack.app", helper_app=app_bundle)
 
-    # Helper returns signed auth_failed -> HelperAuthError
+    # Signed auth_failed -> HelperAuthError
     def auth_failed_run(argv, timeout=30, env=None, **kw):
         _fake_helper_exchange(
             argv[argv.index("--sock") + 1],
@@ -227,7 +418,7 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     with pytest.raises(helper.HelperAuthError, match="bad mac"):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=auth_failed_run)
 
-    # Malformed non-JSON reply frame -> HelperAuthError
+    # Malformed non-JSON reply -> HelperAuthError
     def garbage_reply(argv, timeout=30, env=None, **kw):
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -240,7 +431,6 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     with pytest.raises(helper.HelperAuthError, match="invalid helper reply"):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=garbage_reply)
 
-    # Subprocess exits without connecting (rc 124 -> HelperTimeout, rc 1 -> HelperError)
     with pytest.raises(helper.HelperTimeout):
         helper.call(
             tmp_path, "trusted", helper_app=app_bundle,
@@ -263,24 +453,20 @@ def test_private_dir_and_socket_dir_fallback(tmp_path, monkeypatch):
     priv.mkdir(mode=0o700)
     os.chmod(priv, 0o700)
     assert helper._private_dir(str(priv)) is True
-    # Symlink to a 0700 dir is still rejected
     link = tmp_path / "link"
     link.symlink_to(priv)
     assert helper._private_dir(str(link)) is False
 
-    # Fallback to /tmp/bosun-<uid> when TMPDIR is too long
     monkeypatch.setenv("XDG_RUNTIME_DIR", "")
     monkeypatch.setattr("tempfile.gettempdir", lambda: "/" + "a" * 80)
     base = helper._base_socket_dir()
     assert base == f"/tmp/bosun-{os.getuid()}"
     assert helper._private_dir(base) is True
 
-    # Non-private fallback directory is refused
     monkeypatch.setattr(helper, "_private_dir", lambda _p: False)
     with pytest.raises(helper.HelperError, match="private 0700"):
         helper._base_socket_dir()
 
-    # Helper that connects, reads request, and hangs without replying raises HelperTimeout
     monkeypatch.undo()
     monkeypatch.setattr(machine, "IS_MAC", True)
     app_bundle = tmp_path / "Bosun Helper.app"
@@ -288,8 +474,6 @@ def test_private_dir_and_socket_dir_fallback(tmp_path, monkeypatch):
     (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
 
     def silent_peer(argv, timeout=30, env=None, **kw):
-        import time
-
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
@@ -314,7 +498,6 @@ def test_helper_client_passes_capped_deadline_and_cleans_up_stalled_helper_proce
     seen_argv: list[list[str]] = []
     spawned: list[subprocess.Popen] = []
 
-    # Detached child process mimics LaunchServices (not a child of `open`) that connects and hangs forever
     script = (
         "import socket, struct, sys, time\n"
         "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
@@ -340,7 +523,6 @@ def test_helper_client_passes_capped_deadline_and_cleans_up_stalled_helper_proce
             start_new_session=True,
         )
         spawned.append(child)
-        # Simulate `open -W` timing out after `timeout`
         try:
             child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -353,7 +535,6 @@ def test_helper_client_passes_capped_deadline_and_cleans_up_stalled_helper_proce
         assert "--deadline" in seen_argv[0]
         dl = float(seen_argv[0][seen_argv[0].index("--deadline") + 1])
         assert 0.1 <= dl <= 20.0
-        # Helper process must actually be gone after timeout
         child = spawned[0]
         child.wait(timeout=2.0)
         assert child.poll() is not None
@@ -366,14 +547,11 @@ def test_helper_client_passes_capped_deadline_and_cleans_up_stalled_helper_proce
 
 
 def test_helper_socket_accepts_only_one_peer_checks_pid_and_never_serves_second_connection(tmp_path, monkeypatch):
-    import time
-
     monkeypatch.setattr(machine, "IS_MAC", True)
     app_bundle = tmp_path / "Bosun Helper.app"
     (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
     (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
 
-    # 1. Wrong peer PID when expected_pid is known -> closes socket without sending key and rejects 2nd peer
     second_served = False
 
     def rogue_pid_then_second(argv, timeout=30, env=None, **kw):
@@ -381,7 +559,7 @@ def test_helper_socket_accepts_only_one_peer_checks_pid_and_never_serves_second_
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rogue:
             rogue.connect(sock_path)
-            assert rogue.recv(64) == b""  # closed immediately without leaking launch key
+            assert rogue.recv(64) == b""
         time.sleep(0.05)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as second:
@@ -403,7 +581,6 @@ def test_helper_socket_accepts_only_one_peer_checks_pid_and_never_serves_second_
         )
     assert second_served is False
 
-    # 2. Rogue first peer fails reply MAC -> closes listening socket and never serves a second legitimate peer
     second_served = False
 
     def rogue_mac_then_legit(argv, timeout=30, env=None, **kw):
@@ -431,7 +608,6 @@ def test_helper_socket_accepts_only_one_peer_checks_pid_and_never_serves_second_
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=rogue_mac_then_legit, retries=3)
     assert second_served is False
 
-    # 3. Matching expected_pid succeeds
     def matching_pid_run(argv, timeout=30, env=None, **kw):
         _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda _r: {"ok": True, "trusted": True})
         return proc.Result(tuple(argv), 0, "", "")
@@ -457,15 +633,12 @@ def test_helper_trust_is_owner_only_panel_and_refused_in_demo_or_off_mac(tmp_pat
     user = TestClient(app, base_url="http://127.0.0.1:8787", cookies=signed_in())
     agent = TestClient(app, base_url="http://127.0.0.1:8787")
 
-    # Agents cannot prompt Accessibility
     r = agent.post("/api/computer-use/trust", json={"prompt": True}, auth=auth.AgentAuth(SESSION_KEY))
     assert r.status_code == 403
 
-    # Off macOS: clean 404
     monkeypatch.setattr(machine, "IS_MAC", False)
     assert user.post("/api/computer-use/trust", json={"prompt": False}, headers=headers).status_code == 404
 
-    # On macOS with mocked helper: returns trusted state, opens settings only when untrusted + open_settings=True
     monkeypatch.setattr(machine, "IS_MAC", True)
     seen_calls: list[tuple] = []
     monkeypatch.setattr(
@@ -489,7 +662,6 @@ def test_helper_trust_is_owner_only_panel_and_refused_in_demo_or_off_mac(tmp_pat
         ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]
     ]
 
-    # HelperUnavailable -> 404, HelperError -> 502
     monkeypatch.setattr(
         "bosun.computer_use.helper.call",
         lambda *a, **kw: (_ for _ in ()).throw(helper.HelperUnavailable("not installed")),
@@ -502,7 +674,6 @@ def test_helper_trust_is_owner_only_panel_and_refused_in_demo_or_off_mac(tmp_pat
     )
     assert user.post("/api/computer-use/trust", json={"prompt": False}, headers=headers).status_code == 502
 
-    # Demo mode refuses
     s = load_settings()
     s = type(s)(**{**s.__dict__, "demo": True, "self_update": False, "data_dir": tmp_path})
     dst = Store(tmp_path / "demo.db")
