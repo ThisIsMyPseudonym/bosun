@@ -28,8 +28,6 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
         "AXSecureTextField",
         "CGEvent",
         "postToPid",
-        "BOSUN_HELPER_KEY",
-        "BOSUN_HELPER_KEY_FD",
         "HMAC",
         "SHA256",
         "AF_UNIX",
@@ -41,6 +39,7 @@ def test_helper_swift_source_enforces_mac_bundle_path_timeout_and_peer_creds():
         "SecurityAgent",
     ):
         assert required in src, f"missing {required} in BosunHelper.swift"
+    assert "BOSUN_HELPER_KEY" not in src
     assert "forceTerminate" not in src
     assert "--stdout" not in src
 
@@ -145,25 +144,46 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
         key = protocol.new_launch_key()
         base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
 
-        # 1. Missing key -> exits non-zero immediately without touching Accessibility
-        cp = subprocess.run(
-            [str(out), "--sock", str(sock_dir / "unused.sock")],
-            env=base_env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        assert cp.returncode != 0
+        # 1. Non-0700 parent directory -> refused without connecting
+        bad_dir = Path("/tmp") / f"bosun-swift-world-{os.getpid()}"
+        bad_dir.mkdir(exist_ok=True)
+        os.chmod(bad_dir, 0o755)
+        try:
+            rc, _ = _run_compiled_exchange(
+                out,
+                bad_dir / "world.sock",
+                lambda conn: protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES),
+                env=base_env,
+            )
+            assert rc != 0
+        finally:
+            (bad_dir / "world.sock").unlink(missing_ok=True)
+            bad_dir.rmdir()
 
-        # 2. Bad MAC -> rejected with signed auth_failed reply and non-zero exit (no AX called)
+        # 2. Short key frame -> rejected immediately
+        rc, _ = _run_compiled_exchange(
+            out,
+            sock_dir / "shortkey.sock",
+            lambda conn: protocol.write_frame(conn, b"too-short", max_bytes=protocol.MAX_KEY_FRAME_BYTES),
+            env=base_env,
+        )
+        assert rc != 0
+
+        # 3. Bad MAC -> rejected with signed auth_failed reply and non-zero exit (no key in env)
         bad_req = protocol.sign_request("w" * 64, verb="state", bundle_id="com.example.App",
                                         bundle_path="/Applications/Example.app")
+
+        def send_key_and(frame_bytes: bytes):
+            def _send(conn: socket.socket) -> None:
+                protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+                protocol.write_frame(conn, frame_bytes, max_bytes=protocol.MAX_REQUEST_BYTES)
+            return _send
+
         rc, raw = _run_compiled_exchange(
             out,
             sock_dir / "badmac.sock",
-            lambda conn: protocol.write_frame(conn, bad_req.to_bytes()),
-            env={**base_env, protocol.HELPER_KEY_ENV: key},
+            send_key_and(bad_req.to_bytes()),
+            env=base_env,
         )
         assert rc != 0
         assert raw is not None
@@ -171,7 +191,7 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
         assert protocol.verify_reply(key, bad_req.nonce, parsed) is True
         assert parsed["payload"]["ok"] is False and parsed["payload"]["error"] == "auth_failed"
 
-        # 3. Unknown verb (even with valid HMAC computed with the launch key) -> rejected (no AX called)
+        # 4. Unknown verb (even with valid HMAC computed with the launch key) -> rejected (no AX called)
         bad_verb_req = {
             "verb": "shell",
             "bundle_id": "",
@@ -187,8 +207,8 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
         rc, raw = _run_compiled_exchange(
             out,
             sock_dir / "badverb.sock",
-            lambda conn: protocol.write_frame(conn, protocol.canonical_json(bad_verb_req).encode("utf-8")),
-            env={**base_env, protocol.HELPER_KEY_ENV: key},
+            send_key_and(protocol.canonical_json(bad_verb_req).encode("utf-8")),
+            env=base_env,
         )
         assert rc != 0
         assert raw is not None
@@ -196,43 +216,37 @@ def test_helper_swift_compiles_and_rejects_unauthenticated_or_malformed_ipc_on_m
         assert protocol.verify_reply(key, "n" * 16, parsed) is True
         assert parsed["payload"]["ok"] is False and parsed["payload"]["error"] == "auth_failed"
 
-        # 4. Oversized frame header -> rejected immediately
+        # 5. Oversized frame header after key handshake -> rejected immediately
+        def send_oversize(conn: socket.socket) -> None:
+            protocol.write_frame(conn, key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
+            conn.sendall(struct.pack(">I", protocol.MAX_REQUEST_BYTES + 1))
+
         rc, _ = _run_compiled_exchange(
             out,
             sock_dir / "oversize.sock",
-            lambda conn: conn.sendall(struct.pack(">I", protocol.MAX_REQUEST_BYTES + 1)),
-            env={**base_env, protocol.HELPER_KEY_ENV: key},
+            send_oversize,
+            env=base_env,
         )
         assert rc != 0
 
-        # 5. Inherited FD key passing + valid MAC on quit against a nonexistent bundle -> signed reply verified!
-        r_fd, w_fd = os.pipe()
-        try:
-            os.write(w_fd, key.encode("utf-8"))
-            os.close(w_fd)
-            w_fd = -1
-            quit_req = protocol.sign_request(
-                key,
-                verb="quit",
-                bundle_id="com.bosun.nonexistent.test.bundle",
-                bundle_path="/Applications/NonexistentBosunTestApp.app",
-            )
-            rc, raw = _run_compiled_exchange(
-                out,
-                sock_dir / "fdkey.sock",
-                lambda conn: protocol.write_frame(conn, quit_req.to_bytes()),
-                env={**base_env, protocol.HELPER_KEY_FD_ENV: str(r_fd)},
-                pass_fds=(r_fd,),
-            )
-            assert rc == 0
-            assert raw is not None
-            parsed = json.loads(raw.decode("utf-8"))
-            assert protocol.verify_reply(key, quit_req.nonce, parsed) is True
-            assert parsed["payload"] == {"ok": True, "terminated": 0}
-        finally:
-            os.close(r_fd)
-            if w_fd >= 0:
-                os.close(w_fd)
+        # 6. Socket key handshake (zero key in env or argv) + valid MAC on quit -> signed reply verified!
+        quit_req = protocol.sign_request(
+            key,
+            verb="quit",
+            bundle_id="com.bosun.nonexistent.test.bundle",
+            bundle_path="/Applications/NonexistentBosunTestApp.app",
+        )
+        rc, raw = _run_compiled_exchange(
+            out,
+            sock_dir / "sockkey.sock",
+            send_key_and(quit_req.to_bytes()),
+            env=base_env,
+        )
+        assert rc == 0
+        assert raw is not None
+        parsed = json.loads(raw.decode("utf-8"))
+        assert protocol.verify_reply(key, quit_req.nonce, parsed) is True
+        assert parsed["payload"] == {"ok": True, "terminated": 0}
     finally:
         for p in sock_dir.iterdir():
             p.unlink(missing_ok=True)

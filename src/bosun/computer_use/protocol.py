@@ -1,7 +1,10 @@
 """Authenticated Unix-socket IPC protocol for Bosun Helper.
 
 Every request and reply is framed with a bounded 4-byte big-endian length prefix and authenticated with
-HMAC-SHA256 using a per-launch key passed through the environment or an inherited fd (never argv or disk).
+HMAC-SHA256 using a fresh per-launch key. Because macOS LaunchServices (`/usr/bin/open`) delegates app
+spawning to `launchd` and cannot inherit caller pipe file descriptors, Bosun never puts the key in argv,
+process environment (`KERN_PROCARGS2`), or on disk; instead, Bosun binds a `0600` Unix socket inside a
+`0700` user-owned directory, verifies peer credentials on accept, and sends the key as the first frame.
 """
 
 from __future__ import annotations
@@ -30,11 +33,10 @@ ALLOWED_VERBS: frozenset[str] = frozenset({
     "quit",
 })
 
-HELPER_KEY_ENV = "BOSUN_HELPER_KEY"
-HELPER_KEY_FD_ENV = "BOSUN_HELPER_KEY_FD"
 REQUEST_TTL_S = 30.0
 MAX_CLOCK_SKEW_S = 5.0
 MIN_KEY_LEN = 32
+MAX_KEY_FRAME_BYTES = 256
 MAX_REQUEST_BYTES = 256 * 1024
 MAX_REPLY_BYTES = 16 * 1024 * 1024
 

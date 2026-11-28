@@ -14,17 +14,19 @@ from bosun import machine, proc
 from bosun.computer_use import helper, protocol
 
 
-def _fake_helper_exchange(sock_path: str, launch_key: str, responder) -> dict:
-    """Act as a fake BosunHelper connecting to `--sock`, reading the MAC'd request, and returning a MAC'd reply."""
+def _fake_helper_exchange(sock_path: str, responder) -> tuple[str, dict]:
+    """Act as a fake BosunHelper connecting to `--sock`, reading the key handshake frame + MAC'd request, and replying."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.connect(sock_path)
+        launch_key = protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES).decode("utf-8")
+        assert len(launch_key) >= protocol.MIN_KEY_LEN
         raw_req = protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES)
         req = json.loads(raw_req.decode("utf-8"))
         assert protocol.verify_request(launch_key, req) is True
         reply_payload = responder(req)
         reply = protocol.sign_reply(launch_key, req["nonce"], reply_payload)
         protocol.write_frame(s, reply.to_bytes(), max_bytes=protocol.MAX_REPLY_BYTES)
-    return req
+    return launch_key, req
 
 
 def test_helper_client_uses_private_socket_dir_macs_both_ways_and_skips_off_mac(tmp_path, monkeypatch):
@@ -33,9 +35,11 @@ def test_helper_client_uses_private_socket_dir_macs_both_ways_and_skips_off_mac(
     with pytest.raises(helper.HelperUnavailable, match="macOS"):
         helper.call(tmp_path, "trusted")
 
-    # On macOS, uses a 0700 private socket dir, passes per-launch key only in env (never argv/disk),
-    # sends MAC'd request and verifies MAC'd reply over Unix socket, and cleans up on exit
+    # On macOS, uses a 0700 private socket dir, delivers the per-launch key only as the first socket frame
+    # (never in argv, env, or disk), sends MAC'd request and verifies MAC'd reply, and cleans up on exit
     monkeypatch.setattr(machine, "IS_MAC", True)
+    assert not hasattr(protocol, "HELPER_KEY_ENV")
+    assert not hasattr(protocol, "HELPER_KEY_FD_ENV")
     app_bundle = tmp_path / "Bosun.app" / "Contents" / "Helpers" / "Bosun Helper.app"
     (app_bundle / "Contents" / "MacOS").mkdir(parents=True)
     (app_bundle / "Contents" / "MacOS" / "bosun-helper").write_bytes(b"fake")
@@ -48,18 +52,18 @@ def test_helper_client_uses_private_socket_dir_macs_both_ways_and_skips_off_mac(
     seen_keys: list[str] = []
 
     def fake_run(argv, timeout=30, env=None, **kw):
-        assert "--stdout" not in argv and "--request" not in argv
+        assert "--stdout" not in argv and "--request" not in argv and "--env" not in argv
+        assert env is None or not any("HELPER_KEY" in k for k in env)
         sock_path = Path(argv[argv.index("--sock") + 1])
-        key = (env or {}).get(protocol.HELPER_KEY_ENV, "")
-        assert len(key) >= 32
-        assert key not in " ".join(argv)
         assert stat.S_IMODE(os.lstat(sock_path.parent).st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(sock_path).st_mode) == 0o600
         # Zero files written inside the socket dir other than the socket itself
         assert [p.name for p in sock_path.parent.iterdir()] == [sock_path.name]
         seen_dirs.append(sock_path.parent)
+        key, req = _fake_helper_exchange(str(sock_path), lambda r: {"ok": True, "trusted": True})
+        assert key not in " ".join(argv)
+        assert env is None or all(key not in str(v) for v in env.values())
         seen_keys.append(key)
-        req = _fake_helper_exchange(str(sock_path), key, lambda r: {"ok": True, "trusted": True})
         seen_reqs.append(req)
         return proc.Result(tuple(argv), 0, "", "")
 
@@ -92,11 +96,11 @@ def test_helper_client_retries_ax_timeouts_and_handles_screen_locked_and_untrust
     def flaky_run(argv, timeout=30, env=None, **kw):
         nonlocal attempts
         attempts += 1
-        key = env[protocol.HELPER_KEY_ENV]
-        keys.append(key)
+        assert env is None
         sock_path = argv[argv.index("--sock") + 1]
         reply = {"ok": False, "error": "timeout"} if attempts < 3 else {"ok": True, "windows": []}
-        _fake_helper_exchange(sock_path, key, lambda r: reply)
+        key, _ = _fake_helper_exchange(sock_path, lambda r: reply)
+        keys.append(key)
         return proc.Result(tuple(argv), 0, "", "")
 
     res = helper.call(
@@ -108,8 +112,7 @@ def test_helper_client_retries_ax_timeouts_and_handles_screen_locked_and_untrust
 
     # Exhausted timeouts raise HelperTimeout
     def always_timeout(argv, timeout=30, env=None, **kw):
-        _fake_helper_exchange(argv[argv.index("--sock") + 1], env[protocol.HELPER_KEY_ENV],
-                              lambda r: {"ok": False, "error": "timeout"})
+        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda r: {"ok": False, "error": "timeout"})
         return proc.Result(tuple(argv), 0, "", "")
 
     with pytest.raises(helper.HelperTimeout):
@@ -124,8 +127,7 @@ def test_helper_client_retries_ax_timeouts_and_handles_screen_locked_and_untrust
     def locked_run(argv, timeout=30, env=None, **kw):
         nonlocal locked_calls
         locked_calls += 1
-        _fake_helper_exchange(argv[argv.index("--sock") + 1], env[protocol.HELPER_KEY_ENV],
-                              lambda r: {"ok": False, "error": "screen_locked"})
+        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda r: {"ok": False, "error": "screen_locked"})
         return proc.Result(tuple(argv), 0, "", "")
 
     with pytest.raises(helper.ScreenLockedError):
@@ -137,8 +139,7 @@ def test_helper_client_retries_ax_timeouts_and_handles_screen_locked_and_untrust
 
     # Untrusted raises HelperUntrusted without retrying
     def untrusted_run(argv, timeout=30, env=None, **kw):
-        _fake_helper_exchange(argv[argv.index("--sock") + 1], env[protocol.HELPER_KEY_ENV],
-                              lambda r: {"ok": False, "error": "untrusted"})
+        _fake_helper_exchange(argv[argv.index("--sock") + 1], lambda r: {"ok": False, "error": "untrusted"})
         return proc.Result(tuple(argv), 0, "", "")
 
     with pytest.raises(helper.HelperUntrusted):
@@ -168,6 +169,7 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
+            protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES)
             raw = protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES)
             req = json.loads(raw.decode("utf-8"))
             bad = protocol.sign_reply("z" * 64, req["nonce"], {"ok": True, "trusted": True})
@@ -177,12 +179,12 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     with pytest.raises(helper.HelperAuthError, match="MAC"):
         helper.call(tmp_path, "trusted", helper_app=app_bundle, run=forged_reply)
 
-    # Peer UID mismatch -> HelperAuthError before sending request
+    # Peer UID mismatch -> HelperAuthError before sending key or request
     def peer_connect(argv, timeout=30, env=None, **kw):
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
-            s.recv(16)
+            assert s.recv(64) == b""  # server closes immediately without sending the key
         return proc.Result(tuple(argv), 0, "", "")
 
     with pytest.raises(helper.HelperAuthError, match="peer"):
@@ -197,7 +199,7 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
     # Helper returns signed auth_failed -> HelperAuthError
     def auth_failed_run(argv, timeout=30, env=None, **kw):
         _fake_helper_exchange(
-            argv[argv.index("--sock") + 1], env[protocol.HELPER_KEY_ENV],
+            argv[argv.index("--sock") + 1],
             lambda _r: {"ok": False, "error": "auth_failed", "message": "bad mac"},
         )
         return proc.Result(tuple(argv), 0, "", "")
@@ -210,6 +212,7 @@ def test_helper_client_rejects_bad_reply_mac_bad_peer_uid_and_invalid_targets(tm
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
+            protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES)
             protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES)
             protocol.write_frame(s, b"{not-json", max_bytes=protocol.MAX_REPLY_BYTES)
         return proc.Result(tuple(argv), 0, "", "")
@@ -270,6 +273,7 @@ def test_private_dir_and_socket_dir_fallback(tmp_path, monkeypatch):
         sock_path = argv[argv.index("--sock") + 1]
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.connect(sock_path)
+            protocol.read_frame(s, max_bytes=protocol.MAX_KEY_FRAME_BYTES)
             protocol.read_frame(s, max_bytes=protocol.MAX_REQUEST_BYTES)
             time.sleep(0.7)
         return proc.Result(tuple(argv), 0, "", "")

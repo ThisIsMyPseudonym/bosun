@@ -1,11 +1,14 @@
 // Bosun Helper: a small LSUIElement native helper (com.bosun.helper) that holds macOS Accessibility
 // separately from Python. Every request and reply travels over a private 0700 Unix domain socket (--sock)
-// and is authenticated with HMAC-SHA256 using a per-launch key from the environment or an inherited fd.
+// and is authenticated with HMAC-SHA256 using a per-launch key received as the first socket frame after
+// verifying the 0700 directory and peer UID (LaunchServices `open` cannot pass inherited pipe fds, and
+// keeping the key off argv and env avoids KERN_PROCARGS2 exposure).
 import ApplicationServices
 import Cocoa
 import CryptoKit
 import Darwin
 
+let maxKeyFrameBytes = 256
 let maxRequestBytes = 256 * 1024
 let maxReplyBytes = 16 * 1024 * 1024
 let requestTtlSeconds: Double = 30.0
@@ -14,31 +17,14 @@ let minKeyLength = 32
 let axTimeoutSeconds: Float = 2.0
 let allowedVerbs: Set<String> = ["trusted", "state", "tree", "press", "key", "menu", "quit"]
 
-// --- key loading & canonical JSON / HMAC --------------------------------------------------------------------
+// --- key handshake & canonical JSON / HMAC ------------------------------------------------------------------
 
-func loadLaunchKey() -> String? {
-    let env = ProcessInfo.processInfo.environment
-    if let raw = env["BOSUN_HELPER_KEY"] {
-        unsetenv("BOSUN_HELPER_KEY")
-        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return key.count >= minKeyLength ? key : nil
-    }
-    if let fdStr = env["BOSUN_HELPER_KEY_FD"], let fd = Int32(fdStr), fd >= 3 {
-        unsetenv("BOSUN_HELPER_KEY_FD")
-        var buf = [UInt8](repeating: 0, count: 4096)
-        var data = Data()
-        while data.count < 4096 {
-            let n = Darwin.read(fd, &buf, min(buf.count, 4096 - data.count))
-            if n > 0 { data.append(contentsOf: buf[0..<n]) }
-            else if n == 0 { break }
-            else if errno == EINTR { continue }
-            else { break }
-        }
-        Darwin.close(fd)
-        let key = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return key.count >= minKeyLength ? key : nil
-    }
-    return nil
+func readLaunchKey(fd: Int32) -> String? {
+    guard let data = readFrame(fd: fd, maxBytes: maxKeyFrameBytes),
+          let raw = String(data: data, encoding: .utf8) else { return nil }
+    let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard key.count >= minKeyLength else { return nil }
+    return key
 }
 
 func escapeJSONString(_ s: String) -> String {
@@ -146,7 +132,24 @@ func signReply(key: String, nonce: String, payload: [String: Any]) -> Data? {
 
 // --- Unix domain socket IPC with peer-credential verification -----------------------------------------------
 
+func isPrivateSocketPath(_ path: String) -> Bool {
+    guard path.hasPrefix("/") else { return false }
+    let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+    var dirStat = stat()
+    guard lstat(parent, &dirStat) == 0 else { return false }
+    guard (dirStat.st_mode & S_IFMT) == S_IFDIR,
+          dirStat.st_uid == geteuid(),
+          (dirStat.st_mode & 0o077) == 0 else { return false }
+    var sockStat = stat()
+    guard lstat(path, &sockStat) == 0 else { return false }
+    guard (sockStat.st_mode & S_IFMT) == S_IFSOCK,
+          sockStat.st_uid == geteuid(),
+          (sockStat.st_mode & 0o077) == 0 else { return false }
+    return true
+}
+
 func connectSocket(_ path: String) -> Int32? {
+    guard isPrivateSocketPath(path) else { return nil }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
     var tv = timeval(tv_sec: 15, tv_usec: 0)
@@ -503,9 +506,10 @@ func parseSockArg() -> String? {
 }
 
 func run() -> Int32 {
-    guard let key = loadLaunchKey(), let sockPath = parseSockArg() else { return 2 }
+    guard let sockPath = parseSockArg() else { return 2 }
     guard let fd = connectSocket(sockPath) else { return 3 }
     defer { Darwin.close(fd) }
+    guard let key = readLaunchKey(fd: fd) else { return 2 }
     guard let frame = readFrame(fd: fd, maxBytes: maxRequestBytes),
           let rawObj = try? JSONSerialization.jsonObject(with: frame, options: []),
           let rawDict = rawObj as? [String: Any] else { return 4 }

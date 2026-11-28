@@ -141,6 +141,9 @@ def _exchange(
                 slot["error"] = HelperAuthError("helper socket peer UID mismatch")
                 return
             conn.settimeout(max(0.5, deadline - time.monotonic()))
+            # LaunchServices `open` spawns the app via launchd and cannot inherit a pipe fd; deliver the
+            # per-launch key as frame 1 only after verifying the 0700 directory and socket peer credentials.
+            protocol.write_frame(conn, launch_key.encode("utf-8"), max_bytes=protocol.MAX_KEY_FRAME_BYTES)
             protocol.write_frame(conn, req.to_bytes(), max_bytes=protocol.MAX_REQUEST_BYTES)
             raw = protocol.read_frame(conn, max_bytes=protocol.MAX_REPLY_BYTES)
         parsed = json.loads(raw.decode("utf-8"))
@@ -190,7 +193,7 @@ def _call_once(
         )
         worker.start()
         argv = ["/usr/bin/open", "-W", "-n", "-g", "-a", str(app), "--args", "--sock", str(sock_path)]
-        res = run(argv, timeout=timeout, env={protocol.HELPER_KEY_ENV: launch_key})
+        res = run(argv, timeout=timeout)
         stop.set()
         worker.join(timeout=2.0)
     finally:
@@ -227,7 +230,7 @@ def call(
     verify_peer: PeerCheck = protocol.check_peer_uid,
 ) -> dict[str, Any]:
     """Invoke `Bosun Helper.app` for one verb, retrying AX timeouts up to `retries` times."""
-    _ = data_dir  # reserved for callers passing Settings.data_dir; auth uses a per-launch env key
+    _ = data_dir  # reserved for callers passing Settings.data_dir; auth uses socket key handshake
     if not machine.IS_MAC:
         raise HelperUnavailable(policy.MAC_ONLY_MSG)
     if verb not in protocol.ALLOWED_VERBS:
