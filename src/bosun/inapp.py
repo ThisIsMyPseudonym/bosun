@@ -61,13 +61,13 @@ class _StepOutcome:
 
 @dataclass(frozen=True)
 class _RunnerDeps:
-    open_session: OpenSessionFn = cu_helper.open_session
-    run_cmd: Callable[..., proc.Result] = proc.run
-    read_app: Callable[[Path], App | None] = read_app
-    launch_bg: LaunchFn = lambda p: _default_launch_bg(p)
-    pause: Callable[[float], None] = time.sleep
-    clock: Callable[[], float] = time.monotonic
-    now: Callable[[], float] = time.time
+    open_session: OpenSessionFn
+    run_cmd: Callable[..., proc.Result]
+    read_app: Callable[[Path], App | None]
+    launch_bg: LaunchFn
+    pause: Callable[[float], None]
+    clock: Callable[[], float]
+    now: Callable[[], float]
     home: Path | None = None
     restart_wait_s: float = RESTART_WAIT_S
 
@@ -192,9 +192,9 @@ def _eval_tree(
         clicked, fatal, err = _try_direct_menu(sess, snap.app_name, step, extra)
         if clicked:
             return _StepOutcome(True, "ok", step.name, True, "")
-        if fatal or (idx == 0 and not mutated and not step.optional):
+        if fatal or (idx == 0 and not mutated):
             return _StepOutcome(False, "failed", step.name, mutated, err)
-    elif idx == 0 and not mutated and not step.optional:
+    elif idx == 0 and not mutated:
         return _StepOutcome(False, "failed", step.name, mutated, f"Step {step.name} failed: {m.reason}")
     return None
 
@@ -260,20 +260,11 @@ def _finalize(
     plan_name: str, step: str, version_before: str, version_after: str,
     status: str, restored: bool, reason: str, now_fn: Callable[[], float],
 ) -> RunOutcome:
-    cu_store.finish_run(
-        store, run_id, status=status, step=step, version_after=version_after,
-        reason=reason, restored=restored, now=now_fn(),
-    )
-    if status in ("ok", "not_offered"):
-        tr.note(reason)
-    elif status == "cancelled":
-        tr.cancel(reason)
-    else:
-        tr.fail(reason)
-    return RunOutcome(
-        ok=status == "ok", status=status, run_id=run_id, trace_id=tr.trace_id, plan=plan_name,
-        step=step, version_before=version_before, version_after=version_after, restored=restored, reason=reason,
-    )
+    cu_store.finish_run(store, run_id, status=status, step=step, version_after=version_after,
+                        reason=reason, restored=restored, now=now_fn())
+    tr.note(reason) if status in ("ok", "not_offered") else (tr.cancel(reason) if status == "cancelled" else tr.fail(reason))
+    return RunOutcome(ok=status == "ok", status=status, run_id=run_id, trace_id=tr.trace_id, plan=plan_name,
+                      step=step, version_before=version_before, version_after=version_after, restored=restored, reason=reason)
 
 
 def _after_steps(
@@ -348,13 +339,14 @@ def _execute_in_session(
 def run_tier1(
     store: Store, data_dir: Path, item: Mapping[str, Any], *,
     actor: str = "user", trace_id: str | None = None, run_id: int | None = None, lock_held: bool = False,
-    open_session_fn: OpenSessionFn = cu_helper.open_session, run_cmd: Callable[..., proc.Result] = proc.run,
-    read_app_fn: Callable[[Path], App | None] = read_app, launch_bg_fn: LaunchFn = _default_launch_bg,
+    open_session_fn: OpenSessionFn | None = None, run_cmd: Callable[..., proc.Result] | None = None,
+    read_app_fn: Callable[[Path], App | None] | None = None, launch_bg_fn: LaunchFn | None = None,
     pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
     now_fn: Callable[[], float] = time.time, home: Path | None = None, restart_wait_s: float = RESTART_WAIT_S,
 ) -> RunOutcome:
     """Execute a Tier 1 scripted in-app update with single-run lock, before/after guard, and tracing."""
-    deps = _RunnerDeps(open_session_fn, run_cmd, read_app_fn, launch_bg_fn, pause, clock, now_fn, home, restart_wait_s)
+    deps = _RunnerDeps(open_session_fn or cu_helper.open_session, run_cmd or proc.run, read_app_fn or read_app,
+                       launch_bg_fn or _default_launch_bg, pause, clock, now_fn, home, restart_wait_s)
     item_key, app_name = str(item.get("key") or ""), str(item.get("name") or "")
     v_before, v_wanted = str(item.get("installed") or ""), str(item.get("available") or "")
     bundle_id, is_sparkle = cu_store.resolve_item_bundle(item)

@@ -68,6 +68,21 @@ class AfterResult:
     reason: str
 
 
+@dataclass(frozen=True)
+class _AfterCtx:
+    store: Store | None
+    kept_root: Path
+    run: RunFn
+    read: ReadFn
+    quit_fn: QuitFn | None
+    is_running: IsRunningFn
+    launch_fn: LaunchFn
+    pause: Callable[[float], None]
+    clock: Callable[[], float]
+    wait_running_s: float
+    quit_wait_s: float
+
+
 def kept_root_for(data_dir: Path) -> Path:
     return data_dir / "kept-apps"
 
@@ -80,24 +95,15 @@ def _default_is_running(bundle_path: Path, run: RunFn) -> bool:
 def _default_launch(bundle_path: Path) -> None:
     subprocess.Popen(
         ["/usr/bin/open", "-g", str(bundle_path)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
 
 
 def _wait_for(
-    cond: Callable[[], bool],
-    *,
-    timeout_s: float,
-    pause: Callable[[float], None],
-    clock: Callable[[], float],
+    cond: Callable[[], bool], *, timeout_s: float, pause: Callable[[float], None], clock: Callable[[], float],
 ) -> bool:
-    if cond():
-        return True
-    if timeout_s <= 0:
-        return False
+    if cond() or timeout_s <= 0:
+        return cond()
     end = clock() + timeout_s
     while clock() < end:
         pause(min(POLL_INTERVAL_S, max(0.05, end - clock())))
@@ -106,16 +112,7 @@ def _wait_for(
     return cond()
 
 
-def before(
-    bundle_path: Path | str,
-    *,
-    kept_root: Path,
-    app_name: str = "",
-    run: RunFn = proc.run,
-    read: ReadFn = read_app,
-    home: Path | None = None,
-) -> tuple[BeforeSnapshot | None, str]:
-    """Verify bundle path, read version/signer/Gatekeeper, and keep an APFS copy before clicking."""
+def _validate_before_bundle(bundle_path: Path | str, app_name: str, home: Path | None) -> tuple[Path | None, str]:
     raw = Path(str(bundle_path or ""))
     if raw.is_absolute() and raw.suffix == ".app" and raw.parent in appguard.roots(home):
         appguard.recover(raw)
@@ -127,121 +124,75 @@ def before(
             return None, f"Not run: {app_name or path.stem} belongs to another user and cannot be replaced without admin rights."
     except OSError as exc:
         return None, f"Not run: could not inspect {path.name}: {exc}"
-    was = read(path)
-    if was is None or not was.bundle_id:
-        return None, f"Not run: could not read Info.plist for {app_name or path.stem}."
-    name = app_name or was.name or path.stem
+    return path, ""
+
+
+def _resolve_before_signer(path: Path, name: str, run: RunFn) -> tuple[appguard.Signer | None, str, str]:
+    """Return `(verified_signer, note, error)`. Error is non-empty only when `codesign` itself failed."""
     who, known = appguard.described(path, run)
     if not known:
-        return None, (
+        return None, "", (
             f"Not run: Bosun could not read who signed {name}, so it could not check the update against it. "
             "Nothing was changed."
         )
-    note = ""
     if who is None:
-        note = f"Updating without developer check: {name} had no developer signature to compare with."
-    elif not appguard.signed_by(path, who.team, run):
-        who = None
+        return None, f"Updating without developer check: {name} had no developer signature to compare with.", ""
+    if not appguard.signed_by(path, who.team, run):
         note = (
             f"Updating without developer check: the signature of {name} could not be tied to a developer "
             "(an App Store app, or a damaged signature)."
         )
-    deep_passed = who is not None and appguard.assess(path, run) == ""
+        return None, note, ""
+    return who, "", ""
+
+
+def before(
+    bundle_path: Path | str, *, kept_root: Path, app_name: str = "",
+    run: RunFn | None = None, read: ReadFn | None = None, home: Path | None = None,
+) -> tuple[BeforeSnapshot | None, str]:
+    """Verify bundle path, read version/signer/Gatekeeper, and keep an APFS copy before clicking."""
+    run_fn, read_fn = run or proc.run, read or read_app
+    path, err = _validate_before_bundle(bundle_path, app_name, home)
+    if err or path is None:
+        return None, err
+    was = read_fn(path)
+    if was is None or not was.bundle_id:
+        return None, f"Not run: could not read Info.plist for {app_name or path.stem}."
+    name = app_name or was.name or path.stem
+    who, note, sig_err = _resolve_before_signer(path, name, run_fn)
+    if sig_err:
+        return None, sig_err
+    deep_passed = who is not None and appguard.assess(path, run_fn) == ""
     copy: Path | None = None
     try:
         appguard.prune(kept_root)
-        copy = appguard.keep(path, kept_root, was.bundle_id, was.version, run)
+        copy = appguard.keep(path, kept_root, was.bundle_id, was.version, run_fn)
     except (appguard.GuardError, OSError) as exc:
         log.warning("could not keep a copy of %s %s before in-app update: %s", name, was.version, exc)
-    return (
-        BeforeSnapshot(
-            bundle_path=path,
-            bundle_id=was.bundle_id,
-            app_name=name,
-            version=was.version,
-            build=was.build,
-            team=who.team if who else "",
-            authority=who.authority if who else "",
-            deep_passed=deep_passed,
-            kept_copy=copy,
-            note=note,
-        ),
-        "",
-    )
+    return BeforeSnapshot(
+        bundle_path=path, bundle_id=was.bundle_id, app_name=name, version=was.version, build=was.build,
+        team=who.team if who else "", authority=who.authority if who else "",
+        deep_passed=deep_passed, kept_copy=copy, note=note,
+    ), ""
 
 
-def _quit_for_rollback(
-    snap: BeforeSnapshot,
-    *,
-    quit_fn: QuitFn | None,
-    is_running: IsRunningFn,
-    quit_wait_s: float,
-    pause: Callable[[float], None],
-    clock: Callable[[], float],
-) -> bool:
-    """Ask the app to quit gracefully via the helper and wait until no process inside its bundle is alive."""
-    if not is_running():
+def _quit_for_rollback(snap: BeforeSnapshot, ctx: _AfterCtx) -> bool:
+    if not ctx.is_running():
         return True
-    if quit_fn is not None:
+    if ctx.quit_fn is not None:
         try:
-            quit_fn()
+            ctx.quit_fn()
         except Exception as exc:
             log.warning("helper quit for %s failed during rollback: %s", snap.app_name, exc)
-    return _wait_for(lambda: not is_running(), timeout_s=quit_wait_s, pause=pause, clock=clock)
+    return _wait_for(lambda: not ctx.is_running(), timeout_s=ctx.quit_wait_s, pause=ctx.pause, clock=ctx.clock)
 
 
-def _rollback(
-    snap: BeforeSnapshot,
-    why: str,
-    *,
-    rejected_version: str,
-    store: Store | None,
-    kept_root: Path,
-    run: RunFn,
-    quit_fn: QuitFn | None,
-    is_running: IsRunningFn,
-    quit_wait_s: float,
-    pause: Callable[[float], None],
-    clock: Callable[[], float],
-) -> AfterResult:
-    """Quit the target app, put the kept copy back with before-signer verification, and record in `goback`."""
-    if not _quit_for_rollback(
-        snap, quit_fn=quit_fn, is_running=is_running, quit_wait_s=quit_wait_s, pause=pause, clock=clock,
-    ):
-        return AfterResult(
-            ok=False,
-            status="failed",
-            version_after=rejected_version,
-            restored=False,
-            reason=(
-                f"{why} {snap.app_name} didn't quit so Bosun could not put {snap.version} back. "
-                f"Quit {snap.app_name} and click Go back in Bosun."
-            ),
-        )
-    problem = "Bosun has no kept copy to put back"
-    if snap.kept_copy is not None:
-        try:
-            appguard.restore(snap.kept_copy, snap.bundle_path, run, team=snap.team, deep=snap.deep_passed)
-            if store is not None:
-                goback.remember(store, str(snap.bundle_path), rejected_version or snap.version, snap.version)
-            return AfterResult(
-                ok=False,
-                status="restored",
-                version_after=snap.version,
-                restored=True,
-                reason=f"{why} Bosun put {snap.app_name} {snap.version} back.",
-            )
-        except (appguard.GuardError, OSError) as exc:
-            problem = f"Bosun could not put {snap.version} back ({exc})"
-
+def _set_aside_fallback(snap: BeforeSnapshot, why: str, problem: str, rejected_ver: str, kept_root: Path) -> AfterResult:
     try:
         if snap.bundle_path.exists():
             moved = appguard.set_aside(snap.bundle_path, kept_root)
             return AfterResult(
-                ok=False,
-                status="failed",
-                version_after="",
-                restored=False,
+                ok=False, status="failed", version_after="", restored=False,
                 reason=(
                     f"{why} {problem}, so Bosun moved the new {snap.app_name} out of Applications to {moved}. "
                     f"Reinstall {snap.app_name} from its maker."
@@ -250,20 +201,37 @@ def _rollback(
     except OSError as exc:
         problem += f", and could not move the new one out of Applications ({exc})"
     return AfterResult(
-        ok=False,
-        status="failed",
-        version_after=rejected_version,
-        restored=False,
+        ok=False, status="failed", version_after=rejected_ver, restored=False,
         reason=f"{why} {problem}: do not open {snap.app_name} until you have reinstalled it from its maker.",
     )
 
 
-def _verify_signature_and_gatekeeper(
-    snap: BeforeSnapshot,
-    run: RunFn,
-    pause: Callable[[float], None],
-) -> str:
-    """Return empty string when the updated bundle passes signer and Gatekeeper checks, else why it failed."""
+def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx) -> AfterResult:
+    """Quit the target app, put the kept copy back with before-signer verification, and record in `goback`."""
+    if not _quit_for_rollback(snap, ctx):
+        return AfterResult(
+            ok=False, status="failed", version_after=rejected_ver, restored=False,
+            reason=(
+                f"{why} {snap.app_name} didn't quit so Bosun could not put {snap.version} back. "
+                f"Quit {snap.app_name} and click Go back in Bosun."
+            ),
+        )
+    problem = "Bosun has no kept copy to put back"
+    if snap.kept_copy is not None:
+        try:
+            appguard.restore(snap.kept_copy, snap.bundle_path, ctx.run, team=snap.team, deep=snap.deep_passed)
+            if ctx.store is not None:
+                goback.remember(ctx.store, str(snap.bundle_path), rejected_ver or snap.version, snap.version)
+            return AfterResult(
+                ok=False, status="restored", version_after=snap.version, restored=True,
+                reason=f"{why} Bosun put {snap.app_name} {snap.version} back.",
+            )
+        except (appguard.GuardError, OSError) as exc:
+            problem = f"Bosun could not put {snap.version} back ({exc})"
+    return _set_aside_fallback(snap, why, problem, rejected_ver, ctx.kept_root)
+
+
+def _verify_signature_and_gatekeeper(snap: BeforeSnapshot, run: RunFn, pause: Callable[[float], None]) -> str:
     if not snap.team:
         return ""
     if not appguard.signed_by(snap.bundle_path, snap.team, run, deep=snap.deep_passed):
@@ -282,99 +250,61 @@ def _verify_signature_and_gatekeeper(
     return ""
 
 
-def _check_launch_health(
-    snap: BeforeSnapshot,
-    *,
-    is_running: IsRunningFn,
-    launch_fn: LaunchFn,
-    wait_running_s: float,
-    pause: Callable[[float], None],
-    clock: Callable[[], float],
-) -> bool:
-    """Verify the updated app is running (re-launching it if needed) and stays alive without crashing."""
-    if _wait_for(is_running, timeout_s=min(wait_running_s, 3.0), pause=pause, clock=clock):
+def _check_launch_health(snap: BeforeSnapshot, ctx: _AfterCtx) -> bool:
+    if _wait_for(ctx.is_running, timeout_s=min(ctx.wait_running_s, 3.0), pause=ctx.pause, clock=ctx.clock):
         return True
     try:
-        launch_fn(snap.bundle_path)
+        ctx.launch_fn(snap.bundle_path)
     except OSError as exc:
         log.warning("launching updated %s failed: %s", snap.app_name, exc)
         return False
-    return _wait_for(is_running, timeout_s=wait_running_s, pause=pause, clock=clock)
+    return _wait_for(ctx.is_running, timeout_s=ctx.wait_running_s, pause=ctx.pause, clock=ctx.clock)
+
+
+def _judge_after(snap: BeforeSnapshot, ctx: _AfterCtx, *, ok: bool, mutated: bool, failure_reason: str) -> AfterResult:
+    if not (snap.bundle_path.exists() or snap.bundle_path.is_symlink()):
+        return _rollback(snap, f"Update failed and left no {snap.app_name} in Applications.", "", ctx)
+    now_app = ctx.read(snap.bundle_path)
+    if now_app is None:
+        return _rollback(snap, f"Stopped: the updated {snap.app_name} bundle could not be read.", "", ctx)
+    sig_err = _verify_signature_and_gatekeeper(snap, ctx.run, ctx.pause)
+    if sig_err:
+        return _rollback(snap, sig_err, now_app.version, ctx)
+    if not ok:
+        why = failure_reason or f"Updating {snap.app_name} failed."
+        if mutated:
+            return _rollback(snap, why, now_app.version, ctx)
+        return AfterResult(ok=False, status="failed", version_after=now_app.version, restored=False, reason=why)
+    if not app_is_newer(now_app.version, snap.version, snap.build):
+        return AfterResult(
+            ok=False, status="not_offered", version_after=now_app.version, restored=False,
+            reason=f"{snap.app_name} is still {now_app.version}. Its updater may not offer the newer version yet.",
+        )
+    if not _check_launch_health(snap, ctx):
+        return _rollback(snap, f"Stopped: {snap.app_name} {now_app.version} failed to start after updating.", now_app.version, ctx)
+    return AfterResult(
+        ok=True, status="ok", version_after=now_app.version, restored=False,
+        reason=f"Updated {snap.app_name} from {snap.version} to {now_app.version}.",
+    )
 
 
 def after(
-    snap: BeforeSnapshot,
-    *,
-    store: Store | None,
-    kept_root: Path,
-    ok: bool = True,
-    mutated: bool = True,
-    failure_reason: str = "",
-    quit_fn: QuitFn | None = None,
-    is_running_fn: IsRunningFn | None = None,
-    launch_fn: LaunchFn | None = None,
-    run: RunFn = proc.run,
-    read: ReadFn = read_app,
-    pause: Callable[[float], None] = time.sleep,
-    clock: Callable[[], float] = time.monotonic,
-    wait_running_s: float = DEFAULT_LAUNCH_WAIT_S,
-    quit_wait_s: float = DEFAULT_QUIT_WAIT_S,
+    snap: BeforeSnapshot, *, store: Store | None, kept_root: Path, ok: bool = True, mutated: bool = True,
+    failure_reason: str = "", quit_fn: QuitFn | None = None, is_running_fn: IsRunningFn | None = None,
+    launch_fn: LaunchFn | None = None, run: RunFn | None = None, read: ReadFn | None = None,
+    pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    wait_running_s: float = DEFAULT_LAUNCH_WAIT_S, quit_wait_s: float = DEFAULT_QUIT_WAIT_S,
 ) -> AfterResult:
     """Verify on-disk version, developer signature, Gatekeeper, and launch health; restore kept copy on failure."""
-    is_running = is_running_fn or (lambda: _default_is_running(snap.bundle_path, run))
-    launcher = launch_fn or _default_launch
-
-    def do_rollback(why: str, rejected_ver: str = "") -> AfterResult:
-        return _rollback(
-            snap,
-            why,
-            rejected_version=rejected_ver,
-            store=store,
-            kept_root=kept_root,
-            run=run,
-            quit_fn=quit_fn,
-            is_running=is_running,
-            quit_wait_s=quit_wait_s,
-            pause=pause,
-            clock=clock,
-        )
-
+    run_fn, read_fn = run or proc.run, read or read_app
+    ctx = _AfterCtx(
+        store=store, kept_root=kept_root, run=run_fn, read=read_fn, quit_fn=quit_fn,
+        is_running=is_running_fn or (lambda: _default_is_running(snap.bundle_path, run_fn)),
+        launch_fn=launch_fn or _default_launch, pause=pause, clock=clock,
+        wait_running_s=wait_running_s, quit_wait_s=quit_wait_s,
+    )
     try:
-        if not (snap.bundle_path.exists() or snap.bundle_path.is_symlink()):
-            return do_rollback(f"Update failed and left no {snap.app_name} in Applications.")
-        now_app = read(snap.bundle_path)
-        if now_app is None:
-            return do_rollback(f"Stopped: the updated {snap.app_name} bundle could not be read.")
-        sig_err = _verify_signature_and_gatekeeper(snap, run, pause)
-        if sig_err:
-            return do_rollback(sig_err, rejected_ver=now_app.version)
-        if not ok:
-            why = failure_reason or f"Updating {snap.app_name} failed."
-            if mutated:
-                return do_rollback(why, rejected_ver=now_app.version)
-            return AfterResult(ok=False, status="failed", version_after=now_app.version, restored=False, reason=why)
-        if not app_is_newer(now_app.version, snap.version, snap.build):
-            return AfterResult(
-                ok=False,
-                status="not_offered",
-                version_after=now_app.version,
-                restored=False,
-                reason=f"{snap.app_name} is still {now_app.version}. Its updater may not offer the newer version yet.",
-            )
-        if not _check_launch_health(
-            snap, is_running=is_running, launch_fn=launcher, wait_running_s=wait_running_s, pause=pause, clock=clock,
-        ):
-            return do_rollback(
-                f"Stopped: {snap.app_name} {now_app.version} failed to start after updating.",
-                rejected_ver=now_app.version,
-            )
-        return AfterResult(
-            ok=True,
-            status="ok",
-            version_after=now_app.version,
-            restored=False,
-            reason=f"Updated {snap.app_name} from {snap.version} to {now_app.version}.",
-        )
+        return _judge_after(snap, ctx, ok=ok, mutated=mutated, failure_reason=failure_reason)
     except Exception as exc:
         log.exception("post-update check for %s crashed", snap.app_name)
-        return do_rollback(f"Stopped: Bosun's check of {snap.app_name} failed ({exc.__class__.__name__}).")
+        return _rollback(snap, f"Stopped: Bosun's check of {snap.app_name} failed ({exc.__class__.__name__}).", "", ctx)
