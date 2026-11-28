@@ -234,7 +234,7 @@ def test_agents_get_three_tiers_and_the_user_opens_the_other_two(app):
             return False
 
     gated = {n for n, sp in SPECS.items() if sp.risk in (Risk.SYSTEM, Risk.EXTERNAL)}
-    assert gated == {"relaunch_app", "open_app", "open_os_updates", "open_pr"}
+    assert gated == {"relaunch_app", "open_app", "update_in_app", "open_os_updates", "open_pr"}
     assert {n for n, sp in SPECS.items() if not allowed(sp)} == gated | set(USER_ONLY) | PANEL | YOURS_ALONE
     for sp in SPECS.values():  # you, and Bosun's own automation, are not agents
         actions.permit(sp, ActionContext(actor="user"))

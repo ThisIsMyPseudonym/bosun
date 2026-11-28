@@ -15,17 +15,8 @@ from . import machine, proc, registry, trace
 from .collectors.mac import App, app_is_newer, read_app
 from .computer_use import guard, helper as cu_helper, policy as cu_policy, store as cu_store
 from .computer_use.plans import (
-    DEFAULT_NOT_OFFERED_PHRASES,
-    SPARKLE_PLAN,
-    SQUIRREL_PLAN,
-    MatchResult,
-    Plan,
-    Step,
-    detect_not_offered,
-    match_step,
-    normalize_label,
-    plan_for,
-    sparkle_localized_strings,
+    DEFAULT_NOT_OFFERED_PHRASES, SPARKLE_PLAN, SQUIRREL_PLAN, MatchResult, Plan, Step,
+    detect_not_offered, match_step, normalize_label, plan_for, sparkle_localized_strings,
 )
 from .computer_use.tree import AxTree, prune_tree
 from .store import Store
