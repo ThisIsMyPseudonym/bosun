@@ -10,6 +10,7 @@ enum SessionReason: String {
     case inAppUpdate = "in_app_update"
     case agentInAppUpdate = "agent_in_app_update"
     case aiInAppUpdate = "ai_in_app_update"
+    case recordTree = "record_tree"
 }
 
 // Keep identical to `policy.BROWSER_BUNDLE_IDS` in Python (lowercased for case-insensitive matching).

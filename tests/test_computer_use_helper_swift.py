@@ -562,6 +562,48 @@ def test_helper_swift_session_confirmation_on_disk_name_target_pinning_and_rate_
         assert d_short_data["session_seconds"] == 90
         assert "for up to 1 minute 30 seconds" in d_short_data["message"]
 
+        # 2d. `record_tree` reason uses read-only dialog text and refuses mutating verbs (`quit`, `press`, `key`, `menu`)
+        d_rec = tmp_path / "dialog_record.json"
+        rc, replies = _run_compiled_session(
+            out,
+            sock_dir / "record_tree.sock",
+            key,
+            [
+                protocol.sign_request(
+                    key, verb="begin", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"reason": "record_tree"},
+                ),
+                protocol.sign_request(key, verb="quit", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+                protocol.sign_request(
+                    key, verb="press", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"root": "windows", "path": [0], "role": "AXButton", "title": "OK"},
+                ),
+                protocol.sign_request(
+                    key, verb="key", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"key": "Return"},
+                ),
+                protocol.sign_request(
+                    key, verb="menu", bundle_id="us.zoom.xos", bundle_path=str(zoom_app),
+                    params={"titles": ["zoom.us", "Check for Updates…"]},
+                ),
+                protocol.sign_request(key, verb="end", bundle_id="us.zoom.xos", bundle_path=str(zoom_app)),
+            ],
+            env=make_env(tmp_path / "st_rec", "allow", d_rec),
+            extra_args=("--deadline", "300"),
+        )
+        assert rc == 0 and len(replies) == 6
+        assert replies[0]["ok"] is True and replies[0]["confirmed"] is True
+        for idx in (1, 2, 3, 4):
+            assert replies[idx]["ok"] is False and replies[idx]["error"] == "verb_not_allowed"
+        assert replies[5] == {"ok": True, "ended": True}
+        d_rec_data = json.loads(d_rec.read_text(encoding="utf-8"))
+        assert (
+            d_rec_data["message"]
+            == "Allow Bosun Helper to read Zoom Workplace's windows for up to 5 minutes, to record a test example?"
+        )
+        assert "press its buttons" not in d_rec_data["message"]
+        assert "only read Zoom Workplace" in d_rec_data["informative"]
+
         # 3. `begin` with Allow -> serves matching target verbs, refuses different targets & second `begin`, ends cleanly
         d3 = tmp_path / "dialog3.json"
         session_reqs = [

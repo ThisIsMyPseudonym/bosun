@@ -94,20 +94,28 @@ func buildDialogContent(appName: String, reason: SessionReason, sessionSeconds: 
     let duration = formatSessionDuration(capped)
     let message: String
     let firstLine: String
+    let scopeLine: String
     switch reason {
     case .inAppUpdate:
         message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
         firstLine = "Only click Allow if you just asked Bosun to update \(appName)."
+        scopeLine = "Bosun Helper can only act on \(appName) during this run. "
     case .agentInAppUpdate:
         message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons for up to \(duration), to install \(appName)'s update?"
         firstLine = "An AI agent asked Bosun to update \(appName). Only click Allow if you want this update to run."
+        scopeLine = "Bosun Helper can only act on \(appName) during this run. "
     case .aiInAppUpdate:
         message = "Allow Bosun Helper to read \(appName)'s windows and press its buttons with an AI assistant for up to \(duration), to install \(appName)'s update?"
         firstLine = "Only click Allow if you just asked Bosun to update \(appName) with an AI assistant."
+        scopeLine = "Bosun Helper can only act on \(appName) during this run. "
+    case .recordTree:
+        message = "Allow Bosun Helper to read \(appName)'s windows for up to \(duration), to record a test example?"
+        firstLine = "Only click Allow if you just ran `bosun dev record-ax` for \(appName)."
+        scopeLine = "Bosun Helper can only read \(appName) during this run. "
     }
     let informative =
         "\(firstLine)\n\n" +
-        "Bosun Helper can only act on \(appName) during this run. " +
+        scopeLine +
         "If you do nothing, this request cancels in 60 seconds."
     return DialogContent(
         message: message,

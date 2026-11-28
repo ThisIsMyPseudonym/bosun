@@ -77,6 +77,9 @@ func dispatchSessionVerb(_ req: VerifiedRequest, session: inout ActiveSession, d
     if let refusal = validateTarget(bundleId: session.bundleId, bundlePath: session.bundlePath) {
         return ["ok": false, "error": "target_refused", "message": refusal]
     }
+    if session.reason == .recordTree && req.verb != "tree" && req.verb != "state" {
+        return ["ok": false, "error": "verb_not_allowed", "message": "This session is read-only (record_tree)"]
+    }
     #if BOSUN_TEST_SLOW_PATH
     if let sleepMs = req.params["_test_sleep_ms"] as? Int, sleepMs > 0 {
         usleep(useconds_t(min(sleepMs, 30_000) * 1000))

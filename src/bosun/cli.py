@@ -1031,8 +1031,30 @@ def cmd_automations(args, s) -> int:
     return 0
 
 
+def cmd_dev(args, s) -> int:
+    """Developer-only local utilities (`record-ax`); never exposed via the dashboard API or MCP."""
+    from .computer_use import helper, record
+
+    if args.dev_cmd == "record-ax":
+        out_root = Path(args.out) if args.out else record.DEFAULT_OUT_ROOT
+        try:
+            dest = record.record_ax(
+                s.data_dir,
+                args.bundle_id,
+                out_root=out_root,
+                state=args.state or "",
+                run=proc.run,
+            )
+        except (helper.HelperError, record.RecordError, ValueError) as exc:
+            print(f"bosun dev record-ax: {_printable(exc)}", file=sys.stderr)
+            return 1
+        print(f"Wrote redacted AX fixture: {dest}")
+        return 0
+    return 1
+
+
 _READ_ONLY_CMDS = frozenset({"actions", "doctor", "query", "runs", "trace", "usage", "diagnose", "status"})
-_NO_DB_LOG_CMDS = frozenset({"open", "install-launcher", "mcp"})
+_NO_DB_LOG_CMDS = frozenset({"open", "install-launcher", "mcp", "dev"})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1099,6 +1121,12 @@ def main(argv: list[str] | None = None) -> int:
     au.add_argument("action", nargs="?", choices=("status", "pause", "resume"), default="status",
                     help="status (read-only, default), pause (freeze all automations), or resume")
     au.add_argument("--json", action="store_true", help="machine-readable JSON")
+    dev = sub.add_parser("dev", help="developer-only local tools (never reachable from the API or agents)")
+    dev_sub = dev.add_subparsers(dest="dev_cmd", required=True)
+    rax = dev_sub.add_parser("record-ax", help="record a pruned, redacted Accessibility tree fixture for a Mac app")
+    rax.add_argument("bundle_id", help="target app bundle identifier (e.g. com.tinyspeck.slackmacgap)")
+    rax.add_argument("--out", help="destination fixture root directory (default: tests/fixtures/ax)")
+    rax.add_argument("--state", default="", help="optional state label suffix (e.g. before, offered, ready)")
     args = p.parse_args(argv)
     if args.cmd == "serve":  # before the settings, the log and the database: any of them may be what broke
         args.on_probation = startguard.guard_serve()
@@ -1137,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
                "open": cmd_open, "install-tasks": cmd_install_tasks, "install-launcher": cmd_install_launcher,
                "mcp": cmd_mcp, "actions": cmd_actions, "db": cmd_db, "query": cmd_query, "runs": cmd_runs,
                "trace": cmd_trace, "diagnose": cmd_diagnose, "usage": cmd_usage,
-               "automations": cmd_automations}[args.cmd]
+               "automations": cmd_automations, "dev": cmd_dev}[args.cmd]
     from .migrations import MigrationRefused
     try:
         code = handler(args, s)

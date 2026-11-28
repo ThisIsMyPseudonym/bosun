@@ -40,6 +40,7 @@ ALLOWED_REASONS: frozenset[str] = frozenset({
     "in_app_update",
     "agent_in_app_update",
     "ai_in_app_update",
+    "record_tree",
 })
 
 REQUEST_TTL_S = 30.0
