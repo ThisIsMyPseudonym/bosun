@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-import inspect
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from .. import config, relaunch, trace
 from ..store import Store
@@ -16,8 +15,15 @@ from .tree import AxTree, prune_tree
 
 POLL_SLEEP_S = 1.0
 StagedFn = Callable[[str, Path], str | None]
-RelaunchFn = Callable[..., tuple[bool, str]]
 VerifyBundleFn = Callable[[guard.BeforeSnapshot], str]
+
+
+class RelaunchFn(Protocol):
+    """Bundle-scoped relaunch handler that MUST accept a pre-launch `verify_fn` callback."""
+
+    def __call__(
+        self, app_id: str, bundle_path: Path, *, verify_fn: relaunch.VerifyFn,
+    ) -> tuple[bool, str]: ...
 
 
 @dataclass(frozen=True)
@@ -250,16 +256,6 @@ def _poll_chromium_staged(
         pause(min(POLL_SLEEP_S, max(0.05, overall_deadline - now)))
 
 
-def _call_relaunch(
-    relaunch_fn: RelaunchFn, app_id: str, bundle_path: Path, verify_fn: relaunch.VerifyFn,
-) -> tuple[bool, str]:
-    params = inspect.signature(relaunch_fn).parameters.values()
-    accepts_verify = any(p.name == "verify_fn" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-    if accepts_verify:
-        return relaunch_fn(app_id, bundle_path, verify_fn=verify_fn)
-    return relaunch_fn(app_id, bundle_path)
-
-
 def _relaunch_with_verify(
     plan: Plan, snap: guard.BeforeSnapshot, state: dict[str, Any],
     app_id: str, relaunch_fn: RelaunchFn, verify_cb: VerifyBundleFn,
@@ -273,7 +269,7 @@ def _relaunch_with_verify(
         return err
 
     with trace.span("inapp", "relaunch", plan=plan.family, bundle_id=snap.bundle_id) as sp:
-        ok_rel, msg_rel = _call_relaunch(relaunch_fn, app_id, snap.bundle_path, _pre_launch_verify)
+        ok_rel, msg_rel = relaunch_fn(app_id, snap.bundle_path, verify_fn=_pre_launch_verify)
         sp.set(ok=ok_rel)
         if not ok_rel and pre_launch_failed[0]:
             state["last_step"] = "verify_staged"

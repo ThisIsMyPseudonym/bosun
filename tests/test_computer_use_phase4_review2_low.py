@@ -113,14 +113,22 @@ def test_n9_relaunch_reruns_verify_fn_immediately_before_launch_and_refuses_on_f
     assert events == ["quit", "verify:Google Chrome.app"]
     assert launched == []
 
-    # End-to-end via inapp.run_tier1: tampering during quit wait blocks launch and triggers rollback
+
+def test_n9_inapp_tamper_during_quit_blocks_launch_and_rolls_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    monkeypatch.setattr(machine, "IS_WINDOWS", False)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    chrome = _make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0.6778.85")
+    exe = f"{chrome}/Contents/MacOS/Google Chrome"
     teams = {str(chrome): TEAM_A, "default": TEAM_A}
     live2 = {5200: exe}
     run_cmd, kill_fn, _ = _make_env(teams, live2)
     monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
     launched2: list[str] = []
+    clock, pause = _make_clock(0.2)
 
-    def relaunch_tamper_during_quit(app_id: str, bp: Path, *, verify_fn=None) -> tuple[bool, str]:
+    def relaunch_tamper_during_quit(app_id: str, bp: Path, *, verify_fn) -> tuple[bool, str]:
         assert verify_fn is not None
         _make_app(chrome, bundle_id="com.google.Chrome", version="131.0.6778.90")
         teams[str(chrome)] = TEAM_B
@@ -134,8 +142,7 @@ def test_n9_relaunch_reruns_verify_fn_immediately_before_launch_and_refuses_on_f
     out = inapp.run_tier1(
         Store(tmp_path / "n9.db"), tmp_path / "d_n9", _chrome_item(chrome),
         open_session_fn=lambda *a, **kw: _FakeSession([
-            _fx("chromium/131.0.6778.85_before.json"),
-            _fx("chromium/131.0.6778.85_offered.json"),
+            _fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json"),
         ]),
         run_cmd=run_cmd, staged_fn=lambda *a: "131.0.6778.90",
         relaunch_fn=relaunch_tamper_during_quit, pause=pause, clock=clock, restart_wait_s=0.0,

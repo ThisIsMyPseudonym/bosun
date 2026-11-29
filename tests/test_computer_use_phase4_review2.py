@@ -203,7 +203,7 @@ def test_n6_chromium_no_staged_timeout_returns_no_update_staged_without_verdict(
             {"ok": True, "bundle_id": "com.google.Chrome", "windows": []},
         ]),
         run_cmd=run_cmd, staged_fn=lambda *a: None,
-        relaunch_fn=lambda app_id, _bp: relaunched.append(app_id) or (True, ""),
+        relaunch_fn=lambda app_id, _bp, *, verify_fn: relaunched.append(app_id) or (True, ""),
         pause=pause, clock=clock,
     )
     assert out.status == "no_update_staged" and relaunched == []

@@ -43,7 +43,7 @@ def _default_staged(app_id: str, bundle_path: Path) -> str | None:
 
 
 def _default_relaunch(
-    app_id: str, bundle_path: Path, *, verify_fn: relaunch.VerifyFn | None = None,
+    app_id: str, bundle_path: Path, *, verify_fn: relaunch.VerifyFn,
 ) -> tuple[bool, str]:
     return relaunch.relaunch(app_id, bundle_path=bundle_path, verify_fn=verify_fn)
 
@@ -98,6 +98,10 @@ def _after_stopped_or_not_offered(
                 run=deps.run_cmd, read=deps.read_app, pause=deps.pause, clock=deps.clock,
             )
             sp.set(status=res.status, restored=res.restored, version_after=res.version_after)
+        if res.status == "needs_password":
+            return _pending_verify_stop(
+                store, tr, run_id, plan, snap, res.reason, deps.now, version_after=res.version_after,
+            )
         return _finalize(
             store, tr, run_id, plan_name=plan.family, step="after_check" if res.restored else step_out.step,
             version_before=snap.version, version_after=res.version_after, status=res.status,

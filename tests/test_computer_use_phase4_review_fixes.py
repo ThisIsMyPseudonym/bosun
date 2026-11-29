@@ -81,7 +81,7 @@ def test_h2_chromium_verifies_signer_and_bundle_id_before_relaunch(tmp_path, mon
         Store(tmp_path / "h2a.db"), tmp_path / "d_h2a", item,
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json")]),
         run_cmd=run_cmd, staged_fn=stage_tampered,
-        relaunch_fn=lambda app_id, bp: relaunched.append(app_id) or (True, ""),
+        relaunch_fn=lambda app_id, bp, *, verify_fn: relaunched.append(app_id) or (True, ""),
         pause=pause, clock=clock, restart_wait_s=0.0,
     )
     assert relaunched == [] and out.status == "restored" and out.restored is True
@@ -94,7 +94,7 @@ def test_h2_chromium_verifies_signer_and_bundle_id_before_relaunch(tmp_path, mon
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json")]),
         run_cmd=run_cmd,
         staged_fn=lambda *a: _make_app(chrome, bundle_id="com.evil.impostor", version="131.0.6778.90") and "131.0.6778.90",
-        relaunch_fn=lambda app_id, bp: relaunched.append(app_id) or (True, ""),
+        relaunch_fn=lambda app_id, bp, *, verify_fn: relaunched.append(app_id) or (True, ""),
         pause=pause, clock=clock, restart_wait_s=0.0,
     )
     assert relaunched == [] and out_id.status == "restored" and out_id.restored is True
@@ -112,7 +112,7 @@ def test_h2_mutated_stopped_keeps_good_newer_and_rolls_back_bad(tmp_path, monkey
     monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
     clock, pause = _make_clock(1.0)
 
-    def relaunch_good_stopped(app_id: str, bp: Path) -> tuple[bool, str]:
+    def relaunch_good_stopped(app_id: str, bp: Path, *, verify_fn) -> tuple[bool, str]:
         _make_app(chrome, bundle_id="com.google.Chrome", version="131.0.6778.90")
         return False, "Google Chrome didn't close; close it yourself."
 
@@ -127,7 +127,7 @@ def test_h2_mutated_stopped_keeps_good_newer_and_rolls_back_bad(tmp_path, monkey
 
     _make_app(chrome, bundle_id="com.google.Chrome", version="131.0.6778.85")
 
-    def relaunch_bad_stopped(app_id: str, bp: Path) -> tuple[bool, str]:
+    def relaunch_bad_stopped(app_id: str, bp: Path, *, verify_fn) -> tuple[bool, str]:
         _make_app(chrome, bundle_id="com.google.Chrome", version="131.0.6778.90")
         teams[str(chrome)] = TEAM_B
         return False, "Google Chrome didn't close."
@@ -228,7 +228,7 @@ def test_h4_chromium_stable_version_returns_not_offered_at_bounded_window(tmp_pa
         st, tmp_path / "d_h4", _chrome_item(chrome),
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), {"ok": True, "bundle_id": "com.google.Chrome", "windows": []}]),
         run_cmd=run_cmd, staged_fn=lambda *a: None,
-        relaunch_fn=lambda app_id, _bp: relaunched.append(app_id) or (True, ""),
+        relaunch_fn=lambda app_id, _bp, *, verify_fn: relaunched.append(app_id) or (True, ""),
         pause=pause, clock=clock,
     )
     assert out.status == "no_update_staged" and relaunched == []
