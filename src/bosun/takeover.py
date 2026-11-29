@@ -44,7 +44,7 @@ def kept_root(data_dir: Path) -> Path:
 class Guard:
     item: Item
     root: Path  # where kept copies live
-    run: Callable[..., proc.Result] = proc.run
+    run: Callable[..., proc.Result] | None = None
     read: Callable[[Path], App | None] = read_app
     sign: Callable[[Path], appguard.Signer | None] | None = None
     assess: Callable[[Path], str] | None = None
@@ -60,18 +60,21 @@ class Guard:
         self.path = Path(self.item.location or "")
         self.name = self.item.name
 
+    def _run(self) -> Callable[..., proc.Result]:
+        return self.run or proc.run
+
     def _sign(self, path: Path) -> appguard.Signer | None:
-        return self.sign(path) if self.sign else appguard.signer(path, self.run)
+        return self.sign(path) if self.sign else appguard.signer(path, self._run())
 
     def _holds(self, path: Path, team: str) -> bool:
-        return self.holds(path, team) if self.holds else appguard.signed_by(path, team, self.run)
+        return self.holds(path, team) if self.holds else appguard.signed_by(path, team, self._run())
 
     def _assess(self, path: Path) -> str:
-        return self.assess(path) if self.assess else appguard.assess(path, self.run)
+        return self.assess(path) if self.assess else appguard.assess(path, self._run())
 
     def open_app(self) -> str:
         """What to do first when the app is running, else "". Homebrew would delete it from under the open app."""
-        ps = self.run([PS, "-axo", "comm="], timeout=30)
+        ps = self._run()([PS, "-axo", "comm="], timeout=30)
         if ps.ok and appguard.running(self.path, ps.stdout):
             return f"Quit {self.name} first (save your work), then update it."
         return ""
@@ -101,7 +104,7 @@ class Guard:
                     f"the same developer. {untouched}")
         try:
             appguard.prune(self.root)
-            self.copy = appguard.keep(path, self.root, app.bundle_id, app.version, self.run)
+            self.copy = appguard.keep(path, self.root, app.bundle_id, app.version, self._run())
         except (appguard.GuardError, OSError) as exc:
             return f"Bosun could not keep a copy of {self.name} {app.version} ({exc}). {untouched}"
         log.info("kept %s %s (signed by %s) at %s", self.name, app.version, self.who.team, self.copy)
@@ -129,17 +132,18 @@ class Guard:
 
     def _undo(self, why: str) -> str:
         """Take the cask out of Homebrew's records (never --zap: settings stay), then put the kept copy back."""
+        run_fn = self._run()
         brew = brew_bin()
         left = ""
-        if self.run([brew, "list", "--cask", self.token], timeout=120, env=ENV).ok:
-            gone = self.run([brew, "uninstall", "--cask", self.token], timeout=600, env=ENV)
+        if run_fn([brew, "list", "--cask", self.token], timeout=120, env=ENV).ok:
+            gone = run_fn([brew, "uninstall", "--cask", self.token], timeout=600, env=ENV)
             if not gone.ok:
                 left = f" Homebrew still lists it: run `brew uninstall --cask {self.token}` to clear that."
         if self.copy is None:
             return f"{why} There is no kept copy to put back.{left}"
         try:
             # the kept copy is checked as it lands (unless a test stands in for codesign)
-            appguard.restore(self.copy, self.path, self.run, team=self.who.team if self.who and self.holds is None else "")
+            appguard.restore(self.copy, self.path, run_fn, team=self.who.team if self.who and self.holds is None else "")
         except (appguard.GuardError, OSError) as exc:
             return f"{why} Bosun could not put {self.item.installed} back ({exc}). The copy is at {self.copy}.{left}"
         return f"{why} Bosun put {self.name} {self.item.installed} back.{left}"

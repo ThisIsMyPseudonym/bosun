@@ -47,7 +47,7 @@ class UpgradeGuard:
     name: str
     path: Path
     root: Path
-    run: Callable[..., proc.Result] = proc.run
+    run: Callable[..., proc.Result] | None = None
     read: Callable[[Path], App | None] = read_app
     was: App | None = field(default=None, init=False)
     who: appguard.Signer | None = field(default=None, init=False)
@@ -58,25 +58,29 @@ class UpgradeGuard:
     note: str = field(default="", init=False)  # for the job's record when the upgrade ran without the check
     pause: Callable[[float], None] = time.sleep
 
+    def _run(self) -> Callable[..., proc.Result]:
+        return self.run or proc.run
+
     def before(self) -> str:
         """Why the upgrade must not start, or "". It stops only when Bosun cannot tell who signed the app that
         is there: without that there is nothing to hold the new one to, and it would become the reference."""
+        run_fn = self._run()
         self.was = self.read(self.path)
-        self.who, known = appguard.described(self.path, self.run)
+        self.who, known = appguard.described(self.path, run_fn)
         if not known:
             return (f"Not run: Bosun could not read who signed {self.name}, so it could not check the update "
                     "against it. Nothing was changed.")
         if self.who is None:
             self.note = f"Upgraded without the developer check: {self.name} had no developer signature to compare with."
-        elif not appguard.signed_by(self.path, self.who.team, self.run):
+        elif not appguard.signed_by(self.path, self.who.team, run_fn):
             self.who = None  # it names a developer its signature does not bear out: no reference to hold to
             self.note = (f"Upgraded without the developer check: the signature of the {self.name} that was installed "
                          "could not be tied to a developer (an App Store app, or a damaged signature).")
-        self.passed = self.who is not None and appguard.assess(self.path, self.run) == ""
+        self.passed = self.who is not None and appguard.assess(self.path, run_fn) == ""
         if self.was is not None:
             try:
                 appguard.prune(self.root)
-                self.copy = appguard.keep(self.path, self.root, self.was.bundle_id, self.was.version, self.run)
+                self.copy = appguard.keep(self.path, self.root, self.was.bundle_id, self.was.version, run_fn)
             except (appguard.GuardError, OSError) as exc:
                 log.warning("could not keep a copy of %s %s before its upgrade: %s", self.name, self.was.version, exc)
         return ""
@@ -92,6 +96,7 @@ class UpgradeGuard:
                               f"({exc.__class__.__name__}).")
 
     def _judge(self, ok: bool) -> str:
+        run_fn = self._run()
         if not (self.path.exists() or self.path.is_symlink()):
             # a cask may move its app, so a missing bundle after a success is not judged; after a failure it is
             # Homebrew having removed the old app without placing the new one
@@ -102,27 +107,28 @@ class UpgradeGuard:
         self.rejected = now.version if now else ""
         # the signature must verify and chain to the same team: not only a Team ID printed by a bundle that says so
         # (in full, nested code too, when the old copy passed that: like for like)
-        if not appguard.signed_by(self.path, self.who.team, self.run, deep=self.passed):
-            claims = appguard.signer(self.path, self.run)
+        if not appguard.signed_by(self.path, self.who.team, run_fn, deep=self.passed):
+            claims = appguard.signer(self.path, run_fn)
             return self._back(f"Stopped: the new {self.name} is signed by {claims.team if claims else 'nobody'}, not by "
                               f"{self.who.team} as your copy was, or its signature does not verify.")
         if self.passed:
-            bad = appguard.assess(self.path, self.run)
+            bad = appguard.assess(self.path, run_fn)
             if bad:  # Gatekeeper may need the network for a notarisation ticket: one more try before undoing an update
                 self.pause(8)
-                bad = appguard.assess(self.path, self.run)
+                bad = appguard.assess(self.path, run_fn)
             if bad:
                 return self._back(f"Stopped: the new {self.name} did not check out: {bad}.")
         self.rejected = ""
         return ""
 
     def _back(self, why: str) -> str:
+        run_fn = self._run()
         old = self.was.version if self.was else "the previous version"
         left = "Homebrew's own record now says the new version; Bosun lists the update again as a reinstall, for you to decide."
         self.note = ""
         try:
             if self.copy is not None:
-                appguard.restore(self.copy, self.path, self.run, team=self.who.team if self.who else "", deep=self.passed)
+                appguard.restore(self.copy, self.path, run_fn, team=self.who.team if self.who else "", deep=self.passed)
                 self.put_back = True
                 return f"{why} Bosun put {self.name} {old} back. {left}"
             problem = "Bosun has no kept copy to put back"
