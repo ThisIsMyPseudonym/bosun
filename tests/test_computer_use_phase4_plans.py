@@ -152,7 +152,7 @@ def test_chromium_chrome_happy_path_relaunch_new_pid(tmp_path, monkeypatch):
         polls["n"] += 1
         return "131.0.6778.90" if polls["n"] >= 2 else None
 
-    def relaunch_c(app_id: str, bundle_path: Path) -> tuple[bool, str]:
+    def relaunch_c(app_id: str, bundle_path: Path, *, verify_fn) -> tuple[bool, str]:
         relaunched.append(app_id)
         _make_app(chrome_bundle, bundle_id="com.google.Chrome", version="131.0.6778.90")
         live_c.pop(1001, None)
@@ -195,7 +195,7 @@ def test_chromium_brave_happy_path_relaunch_new_pid(tmp_path, monkeypatch):
     }
     brave_relaunched: list[str] = []
 
-    def relaunch_b(app_id: str, bundle_path: Path) -> tuple[bool, str]:
+    def relaunch_b(app_id: str, bundle_path: Path, *, verify_fn) -> tuple[bool, str]:
         brave_relaunched.append(app_id)
         _make_app(brave_bundle, bundle_id="com.brave.Browser", version="132.1.74.50")
         live_b.pop(1101, None)
@@ -233,7 +233,7 @@ def test_chromium_up_to_date_unexpected_tree_and_password_stop(tmp_path, monkeyp
         st_utd, tmp_path / "d_utd", item_c,
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_up_to_date.json")]),
         run_cmd=run_c, staged_fn=lambda *a: None,
-        relaunch_fn=lambda app_id, _bp: relaunched_utd.append(app_id) or (True, ""),
+        relaunch_fn=lambda app_id, _bp, *, verify_fn: relaunched_utd.append(app_id) or (True, ""),
         pause=pause, clock=clock,
     )
     assert out_utd.status == "no_update_staged" and relaunched_utd == []
@@ -245,7 +245,7 @@ def test_chromium_up_to_date_unexpected_tree_and_password_stop(tmp_path, monkeyp
         open_session_fn=lambda *a, **kw: _FakeSession([
             {"ok": True, "bundle_id": "com.google.Chrome", "menu_bar": [{"id": "e1", "role": "AXMenuBarItem", "title": "Chrome", "children": []}], "windows": []},
         ]),
-        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a: (True, ""), pause=pause, clock=clock,
+        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a, **kw: (True, ""), pause=pause, clock=clock,
     )
     assert out_unexp.status == "failed" and out_unexp.step == "open_about"
 
@@ -254,7 +254,7 @@ def test_chromium_up_to_date_unexpected_tree_and_password_stop(tmp_path, monkeyp
     out_pw = inapp.run_tier1(
         Store(tmp_path / "c_pw.db"), tmp_path / "d_pw", item_c,
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), pw_tree]),
-        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a: (True, ""), pause=pause, clock=clock,
+        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a, **kw: (True, ""), pause=pause, clock=clock,
     )
     assert out_pw.status == "stopped" and "password" in out_pw.reason.lower()
 
@@ -271,7 +271,7 @@ def test_chromium_different_signer_after_relaunch_rolls_back(tmp_path, monkeypat
     monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_bad)
     clock, pause = _make_clock(1.0)
 
-    def relaunch_bad(app_id: str, bundle_path: Path) -> tuple[bool, str]:
+    def relaunch_bad(app_id: str, bundle_path: Path, *, verify_fn) -> tuple[bool, str]:
         _make_app(chrome_bundle, bundle_id="com.google.Chrome", version="131.0.6778.90")
         teams_bad[str(chrome_bundle)] = TEAM_B
         live_bad.pop(1005, None)

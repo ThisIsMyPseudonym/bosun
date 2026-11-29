@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from bosun import appguard, appupdaters, caskguard, goback, proc, takeover
+from bosun import appguard, appupdaters, caskguard, goback, inapp, machine, proc, takeover
+from bosun.computer_use import guard, steps as cu_steps, store as cu_store
 from bosun.models import Item, Source
-from test_computer_use_phase4_plans import _make_app
+from bosun.store import Store
+from test_computer_use_phase4_plans import TEAM_A, _FakeSession, _chrome_item, _fx, _make_app, _make_clock, _make_env
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "bosun"
 
@@ -55,3 +57,62 @@ def test_r3_deferred_proc_run_hits_conftest_guard_and_blocks_msupdate_killall(tm
     (kept_copy.parent / appguard.ORIGIN).write_text(str(app), encoding="utf-8")
     with pytest.raises(AssertionError, match="Tests must not invoke real ps"):
         goback.restore(kept, "com.example.demo")
+
+
+def test_r4_relaunch_fn_requires_verify_fn_without_inspect_fallback(tmp_path, monkeypatch):
+    steps_src = (SRC_ROOT / "computer_use" / "steps.py").read_text(encoding="utf-8")
+    assert "inspect" not in steps_src and "_call_relaunch" not in steps_src
+
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    chrome = _make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0.6778.85")
+    run_cmd, kill_fn, _ = _make_env({"default": TEAM_A}, {1001: f"{chrome}/Contents/MacOS/Google Chrome"})
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
+    clock, pause = _make_clock(1.0)
+
+    def legacy_relaunch_no_verify(app_id: str, bp: Path) -> tuple[bool, str]:
+        return True, "reopened"
+
+    with pytest.raises(TypeError, match="verify_fn"):
+        inapp.run_tier1(
+            Store(tmp_path / "r4.db"), tmp_path / "d_r4", _chrome_item(chrome),
+            open_session_fn=lambda *a, **kw: _FakeSession([
+                _fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json"),
+            ]),
+            run_cmd=run_cmd, staged_fn=lambda *a: "131.0.6778.90",
+            relaunch_fn=legacy_relaunch_no_verify,  # type: ignore[arg-type]
+            pause=pause, clock=clock,
+        )
+
+
+def test_r9_after_stopped_mutated_handles_needs_password_explicitly(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    chrome = _make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0.6778.85")
+    run_cmd, kill_fn, _ = _make_env({"default": TEAM_A}, {1001: f"{chrome}/Contents/MacOS/Google Chrome"})
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
+    clock, pause = _make_clock(1.0)
+    st = Store(tmp_path / "r9.db")
+
+    monkeypatch.setattr(
+        guard, "after",
+        lambda *a, **kw: guard.AfterResult(
+            ok=False, status="needs_password", version_after="131.0.6778.90",
+            restored=False, reason="Google Chrome is asking for your administrator password.",
+        ),
+    )
+    out = inapp.run_tier1(
+        st, tmp_path / "d_r9", _chrome_item(chrome),
+        open_session_fn=lambda *a, **kw: _FakeSession([
+            _fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json"),
+        ]),
+        run_cmd=run_cmd, staged_fn=lambda *a: "131.0.6778.90",
+        relaunch_fn=lambda app_id, _bp, *, verify_fn: (False, "Stopped waiting for password"),
+        pause=pause, clock=clock,
+    )
+    assert out.status == "stopped" and out.step == "needs_password" and out.restored is False
+    row = cu_store.get_run(st, out.run_id)
+    assert row is not None and row["status"] == "pending_verify"
+    assert cu_steps.RelaunchFn is not None

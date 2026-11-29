@@ -155,7 +155,7 @@ def test_chromium_relaunch_stuck_timeout_and_tree_error(tmp_path, monkeypatch):
         Store(tmp_path / "cs1.db"), tmp_path / "cd1", item_c,
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json")]),
         run_cmd=run_c, staged_fn=lambda *a: "131.0.6778.90",
-        relaunch_fn=lambda *a: (False, "Google Chrome didn't close; close it yourself."),
+        relaunch_fn=lambda *a, **kw: (False, "Google Chrome didn't close; close it yourself."),
         pause=pause1, clock=clock1,
     )
     assert out_stuck.status == "stopped" and "didn't close" in out_stuck.reason
@@ -166,7 +166,7 @@ def test_chromium_relaunch_stuck_timeout_and_tree_error(tmp_path, monkeypatch):
     out_to = inapp.run_tier1(
         Store(tmp_path / "cs2.db"), tmp_path / "cd2", item_c,
         open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json")]),
-        run_cmd=run_c, staged_fn=lambda *a: next(seq, "131.0.5"), relaunch_fn=lambda *a: (True, ""),
+        run_cmd=run_c, staged_fn=lambda *a: next(seq, "131.0.5"), relaunch_fn=lambda *a, **kw: (True, ""),
         pause=pause2, clock=clock2,
     )
     assert out_to.status == "failed" and out_to.step == "wait_staged" and "timed out" in out_to.reason.lower()
@@ -176,7 +176,7 @@ def test_chromium_relaunch_stuck_timeout_and_tree_error(tmp_path, monkeypatch):
         open_session_fn=lambda *a, **kw: _FakeSession([
             _fx("chromium/131.0.6778.85_before.json"), {"ok": False, "error": "app_not_running", "message": "Chrome closed"},
         ]),
-        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a: (True, ""), pause=lambda _s: None,
+        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a, **kw: (True, ""), pause=lambda _s: None,
     )
     assert out_err.status == "failed" and out_err.step == "wait_staged"
 
@@ -193,7 +193,7 @@ def test_default_staged_and_relaunch_helpers(tmp_path, monkeypatch):
     seen_launch_bundles: list[str] = []
     monkeypatch.setattr(relaunch, "_running", lambda _app: False)
     monkeypatch.setattr(relaunch, "_launch", lambda app: seen_launch_bundles.append(app.mac_bundle))
-    ok_rel, msg_rel = inapp._default_relaunch("chrome", chrome_bundle)
+    ok_rel, msg_rel = inapp._default_relaunch("chrome", chrome_bundle, verify_fn=lambda _p: "")
     assert ok_rel is True and "reopened" in msg_rel and seen_launch_bundles == [str(chrome_bundle)]
 
 

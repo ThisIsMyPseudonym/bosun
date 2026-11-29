@@ -151,7 +151,7 @@ def test_m6_mac_staged_filters_by_bundle_path_and_requires_bundle_stable_s(tmp_p
         polls["n"] += 1
         return "131.0.6778.90" if polls["n"] != 2 else None
 
-    def on_relaunch(app_id: str, _bp: Path) -> tuple[bool, str]:
+    def on_relaunch(app_id: str, _bp: Path, *, verify_fn) -> tuple[bool, str]:
         relaunch_at.append(clock())
         _make_app(bundle, bundle_id="com.google.Chrome", version="131.0.6778.90")
         return True, "Google Chrome reopened."
