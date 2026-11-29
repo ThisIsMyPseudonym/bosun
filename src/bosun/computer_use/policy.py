@@ -122,6 +122,8 @@ def check_browser_verb(bundle_id: str, verb: str, params: Mapping[str, Any] | No
         return ""
     if verb in TIER1_BROWSER_DENIED_VERBS:
         return f"Verb {verb} is not allowed in browser sessions"
+    if verb == "press" and is_chromium(bundle_id):
+        return "Verb press is not allowed in Chromium browser sessions"
     if verb == "menu":
         titles = (params or {}).get("titles")
         if not isinstance(titles, (list, tuple)) or not is_allowed_browser_menu_path(titles, bundle_id):

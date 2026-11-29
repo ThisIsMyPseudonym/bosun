@@ -310,10 +310,13 @@ def validate_plan(plan: Plan) -> None:
     if not plan.steps:
         raise ValueError(f"plan {plan.family!r} must have at least one step")
     seen_names: set[str] = set()
+    is_chromium_plan = plan.family == "chromium" or plan.post_action == "chromium_relaunch"
     for step in plan.steps:
         if step.name in seen_names:
             raise ValueError(f"plan {plan.family!r} has duplicate step name {step.name!r}")
         seen_names.add(step.name)
+        if is_chromium_plan and step.action == "press":
+            raise ValueError(f"chromium plan {plan.family!r} must not contain press step {step.name!r}")
         validate_step(step, plan_family=plan.family, plan_timeout_s=plan.timeout_s)
 
 

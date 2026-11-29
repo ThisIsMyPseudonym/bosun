@@ -106,6 +106,9 @@ private func syntheticPressResponse(_ req: VerifiedRequest) -> [String: Any]? {
 #endif
 
 func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
+    if let denial = checkBrowserVerbAllowed(verb: "press", params: req.params, bundleId: req.bundleId, reason: reason) {
+        return ["ok": false, "error": "verb_not_allowed", "message": denial]
+    }
     #if BOSUN_TEST_DIALOG
     if let synthetic = syntheticPressResponse(req) { return synthetic }
     #endif
