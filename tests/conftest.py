@@ -128,7 +128,7 @@ def _no_real_launch_relaunch_or_launchctl(monkeypatch):
     import functools
     from pathlib import Path
 
-    from bosun import inapp, proc, relaunch
+    from bosun import askpass, inapp, proc, relaunch
 
     def _forbid(name: str):
         def _boom(*args, **kwargs):
@@ -148,6 +148,9 @@ def _no_real_launch_relaunch_or_launchctl(monkeypatch):
             raise AssertionError(f"Tests must not invoke real {exe}: {argv!r}")
         return real_proc_run(argv, *args, **kwargs)
 
+    # askpass asks launchctl whether a GUI session could show a password dialog. Answer
+    # "Background" so no test can reach real launchctl or a password prompt on a desktop Mac.
+    monkeypatch.setattr(askpass, "_manager", lambda: "Background")
     monkeypatch.setattr(inapp, "_default_launch_bg", _forbid("inapp._default_launch_bg"))
     monkeypatch.setattr(relaunch, "_launch", _forbid("relaunch._launch"))
     monkeypatch.setattr(proc, "run", _guarded_proc_run)
