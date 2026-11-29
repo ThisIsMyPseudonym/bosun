@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from .. import proc, trace
-from . import bundle as helper_bundle, protocol
+from . import bundle as helper_bundle, policy, protocol
 
 RunFn = Callable[..., proc.Result]
 PeerCheck = Callable[[socket.socket], bool]
@@ -345,6 +345,8 @@ class HelperSession:
         """Run one target-scoped verb inside this confirmed session, retrying AX timeouts without re-prompting."""
         if verb not in protocol.SESSION_VERBS:
             raise ValueError(f"unsupported session verb: {verb!r}")
+        if (denial := policy.check_browser_verb(self.bundle_id, verb, params)):
+            raise HelperError(denial)
         if self._closed or not self._confirmed or self._conn is None:
             raise HelperError("Bosun Helper session is not open")
         attempts = max(1, retries)

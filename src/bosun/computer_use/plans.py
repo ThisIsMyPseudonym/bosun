@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from .catalog import (
+    ALL_PLANS,
     CHROMIUM_PLAN,
     DEFAULT_NOT_OFFERED_PHRASES,
     DOCKER_PLAN,
@@ -21,6 +22,8 @@ from .catalog import (
     Plan,
     Step,
     plan_for,
+    validate_catalog,
+    validate_plan,
 )
 from .tree import AxNode, AxTree
 
@@ -29,6 +32,7 @@ MAX_NOT_OFFERED_CHARS = 100
 _STRINGS_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
 _SPACE_RE = re.compile(r"\s+")
 _SKIP_NOT_OFFERED_ROLES: frozenset[str] = frozenset({"AXScrollArea", "AXWebArea", "AXTextArea", "AXTextField"})
+_DIALOG_ROLES: frozenset[str] = frozenset({"AXSheet", "AXDialog"})
 _TITLE_NOT_OFFERED_ROLES: frozenset[str] = frozenset({"AXWindow", "AXSheet", "AXDialog"})
 
 
@@ -139,6 +143,11 @@ def sparkle_localized_strings(bundle_path: Path | str | None, keys: tuple[str, .
     return sparkle_localized_map(bundle_path, {"_": keys}).get("_", ())
 
 
+def _is_dialog_root(node: AxNode) -> bool:
+    """True only for sheet/dialog roots or AXWindow with AXDialog/AXSheet subrole (never content windows)."""
+    return node.role in _DIALOG_ROLES or node.subrole in _DIALOG_ROLES
+
+
 def _collect_not_offered_texts(node: AxNode, out: list[str]) -> None:
     if node.role in _SKIP_NOT_OFFERED_ROLES:
         return
@@ -154,15 +163,18 @@ def _collect_not_offered_texts(node: AxNode, out: list[str]) -> None:
 
 
 def _tree_texts(tree: AxTree) -> tuple[str, ...]:
+    """Collect short static/title text strictly from dialog and sheet roots (never main content windows)."""
     out: list[str] = []
-    for section in (tree.windows, tree.sheets):
-        for root in section:
+    for root in tree.sheets:
+        _collect_not_offered_texts(root, out)
+    for root in tree.windows:
+        if _is_dialog_root(root):
             _collect_not_offered_texts(root, out)
     return tuple(out)
 
 
 def detect_not_offered(tree: AxTree, phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES) -> str:
-    """Return the matched 'up to date' phrase from short static text or dialog titles, else empty string."""
+    """Return the matched 'up to date' phrase from dialog/sheet static text or titles, else empty string."""
     norm_phrases = tuple(normalize_label(p) for p in phrases if p.strip())
     for text in _tree_texts(tree):
         norm = normalize_label(text)
@@ -207,12 +219,21 @@ def _node_matches(node: AxNode, step: Step, allowed_titles: set[str]) -> bool:
     return bool(node.title) and normalize_label(node.title) in allowed_titles
 
 
+def _root_matches_window_scope(root: AxNode, allowed_windows: set[str]) -> bool:
+    if not allowed_windows:
+        return True
+    return bool(root.title) and normalize_label(root.title) in allowed_windows
+
+
 def _find_step_node(
     tree: AxTree, step: Step, extra_titles: tuple[str, ...] = (),
 ) -> tuple[MatchResult | None, tuple[AxNode, tuple[AxNode, ...]] | None]:
     allowed_titles = {normalize_label(t) for t in (*step.titles, *extra_titles) if t.strip()}
+    allowed_windows = {normalize_label(t) for t in step.window_titles if t.strip()}
     disabled_hit: tuple[AxNode, tuple[AxNode, ...]] | None = None
     for root in _roots_for_section(tree, step.section):
+        if not _root_matches_window_scope(root, allowed_windows):
+            continue
         for node, parents in _walk_with_parents(root, ()):
             if not _node_matches(node, step, allowed_titles):
                 continue
@@ -231,6 +252,7 @@ def match_step(
     extra_titles: tuple[str, ...] = (),
     not_offered_phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES,
     install_steps: tuple[tuple[Step, tuple[str, ...]], ...] = (),
+    allow_not_offered: bool = True,
 ) -> MatchResult:
     """Match a pruned `AxTree` against one planned `Step` with password, install-first, and up-to-date checks."""
     if tree.has_password_field or tree.security_agent_active:
@@ -238,11 +260,12 @@ def match_step(
     matched, disabled_hit = _find_step_node(tree, step, extra_titles)
     if matched is not None:
         return matched
-    has_install = any(_find_step_node(tree, st, ex)[0] is not None for st, ex in install_steps)
-    if not has_install:
-        up_to_date = detect_not_offered(tree, not_offered_phrases)
-        if up_to_date:
-            return MatchResult("not_offered", reason=up_to_date)
+    if allow_not_offered:
+        has_install = any(_find_step_node(tree, st, ex)[0] is not None for st, ex in install_steps)
+        if not has_install:
+            up_to_date = detect_not_offered(tree, not_offered_phrases)
+            if up_to_date:
+                return MatchResult("not_offered", reason=up_to_date)
     if disabled_hit is not None:
         node, parents = disabled_hit
         menu_titles = _menu_path(node, parents) if step.action == "menu" else ()
@@ -261,6 +284,7 @@ def match_step(
 
 
 __all__ = [
+    "ALL_PLANS",
     "CHROMIUM_PLAN",
     "DEFAULT_NOT_OFFERED_PHRASES",
     "DOCKER_PLAN",
@@ -280,4 +304,6 @@ __all__ = [
     "plan_for",
     "sparkle_localized_map",
     "sparkle_localized_strings",
+    "validate_catalog",
+    "validate_plan",
 ]
