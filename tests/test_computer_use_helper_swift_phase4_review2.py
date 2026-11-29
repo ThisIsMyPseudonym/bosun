@@ -115,25 +115,70 @@ def test_n1_is_web_area_node_is_called_not_dead_code():
     assert total_calls >= 2
 
 
-def test_n2_press_refuses_disallowed_ancestors_and_non_allowlisted_chromium_buttons(compiled_helper, tmp_path):
+def test_r6_chromium_refuses_all_press_verbs_and_matches_python_parity(compiled_helper, tmp_path):
+    swift_src = (cu_bundle.HELPER_SOURCE_DIR / "BrowserPolicy.swift").read_text(encoding="utf-8")
+    m = re.search(r"chromiumBrowserBundleIds\s*:\s*Set<String>\s*=\s*\[(.*?)\n\]", swift_src, re.DOTALL)
+    assert m is not None
+    swift_chromium = {s.lower() for s in re.findall(r'"([^"]+)"', m.group(1))}
+    py_chromium = {k.lower() for k in cu_policy.CHROMIUM_APPS}
+    assert swift_chromium == py_chromium
+
+    apps = _make_fake_apps(tmp_path / "Applications")
+    sock_dir = Path("/tmp") / f"bosun-swift-r6-{os.getpid()}"
+    sock_dir.mkdir(mode=0o700, exist_ok=True)
+    tree = {
+        "windows": [{
+            "role": "AXWindow", "subrole": "AXStandardWindow", "title": "About Chrome", "path": [0],
+            "children": [{"role": "AXGroup", "title": "", "children": [
+                {"role": "AXButton", "title": "Relaunch", "actions": ["AXPress"], "children": []},
+                {"role": "AXButton", "title": "Update", "actions": ["AXPress"], "children": []},
+            ]}],
+        }],
+        "sheets": [],
+    }
+    try:
+        for slug, bid in (("chrome", "com.google.Chrome"), ("brave", "com.brave.Browser")):
+            assert cu_policy.check_browser_verb(bid, "press", {}) != ""
+            key = protocol.new_launch_key()
+            bp = str(apps[slug])
+            rc, replies = _run_compiled_session(
+                compiled_helper, sock_dir / f"r6_{slug}.sock", key,
+                [
+                    protocol.sign_request(key, verb="begin", bundle_id=bid, bundle_path=bp, params={"reason": "in_app_update"}),
+                    protocol.sign_request(key, verb="press", bundle_id=bid, bundle_path=bp,
+                                          params={"root": "windows", "path": [0, 0, 0], "role": "AXButton", "title": "Relaunch"}),
+                    protocol.sign_request(key, verb="press", bundle_id=bid, bundle_path=bp,
+                                          params={"root": "windows", "path": [0, 0, 1], "role": "AXButton", "title": "Update"}),
+                    protocol.sign_request(key, verb="end", bundle_id=bid, bundle_path=bp),
+                ],
+                env=_env(tmp_path / "Applications", tmp_path, f"r6_{slug}", BOSUN_TEST_SYNTHETIC_TREE_JSON=json.dumps(tree)),
+            )
+            assert rc == 0 and len(replies) == 4
+            assert replies[1]["ok"] is False and replies[1]["error"] == "verb_not_allowed"
+            assert replies[2]["ok"] is False and replies[2]["error"] == "verb_not_allowed"
+    finally:
+        _cleanup_sock_dir(sock_dir)
+
+
+def test_n2_firefox_press_refuses_disallowed_ancestors_and_allows_dialog_button(compiled_helper, tmp_path):
+    assert cu_policy.check_browser_verb("org.mozilla.firefox", "press", {}) == ""
     apps = _make_fake_apps(tmp_path / "Applications")
     sock_dir = Path("/tmp") / f"bosun-swift-n2-{os.getpid()}"
     sock_dir.mkdir(mode=0o700, exist_ok=True)
     key = protocol.new_launch_key()
-    chrome = str(apps["chrome"])
+    ff = str(apps["firefox"])
     tree = {
         "windows": [{
-            "role": "AXWindow", "subrole": "AXStandardWindow", "title": "About Chrome", "path": [0],
+            "role": "AXWindow", "subrole": "AXDialog", "title": "About Firefox", "path": [0],
             "children": [
                 {"role": "AXWebArea", "title": "Page", "children": [
-                    {"role": "AXButton", "title": "Relaunch", "actions": ["AXPress"], "children": []},
+                    {"role": "AXButton", "title": "Restart to Update Firefox", "actions": ["AXPress"], "children": []},
                 ]},
                 {"role": "AXToolbar", "title": "Bookmarks", "children": [
-                    {"role": "AXButton", "title": "Relaunch", "actions": ["AXPress"], "children": []},
+                    {"role": "AXButton", "title": "Restart to Update Firefox", "actions": ["AXPress"], "children": []},
                 ]},
                 {"role": "AXGroup", "title": "", "children": [
-                    {"role": "AXButton", "title": "My Bank", "actions": ["AXPress"], "children": []},
-                    {"role": "AXButton", "title": "Relaunch", "actions": ["AXPress"], "children": []},
+                    {"role": "AXButton", "title": "Restart to Update Firefox", "actions": ["AXPress"], "children": []},
                 ]},
             ],
         }],
@@ -143,33 +188,25 @@ def test_n2_press_refuses_disallowed_ancestors_and_non_allowlisted_chromium_butt
         rc, replies = _run_compiled_session(
             compiled_helper, sock_dir / "n2.sock", key,
             [
-                protocol.sign_request(key, verb="begin", bundle_id="com.google.Chrome", bundle_path=chrome, params={"reason": "in_app_update"}),
-                protocol.sign_request(key, verb="press", bundle_id="com.google.Chrome", bundle_path=chrome,
-                                      params={"root": "windows", "path": [0, 0, 0], "role": "AXButton", "title": "Relaunch"}),
-                protocol.sign_request(key, verb="press", bundle_id="com.google.Chrome", bundle_path=chrome,
-                                      params={"root": "windows", "path": [0, 1, 0], "role": "AXButton", "title": "Relaunch"}),
-                protocol.sign_request(key, verb="press", bundle_id="com.google.Chrome", bundle_path=chrome,
-                                      params={"root": "windows", "path": [0, 2, 0], "role": "AXButton", "title": "My Bank"}),
-                protocol.sign_request(key, verb="press", bundle_id="com.google.Chrome", bundle_path=chrome,
-                                      params={"root": "windows", "path": [0, 2, 1], "role": "AXButton", "title": "Relaunch"}),
-                protocol.sign_request(key, verb="end", bundle_id="com.google.Chrome", bundle_path=chrome),
+                protocol.sign_request(key, verb="begin", bundle_id="org.mozilla.firefox", bundle_path=ff, params={"reason": "in_app_update"}),
+                protocol.sign_request(key, verb="press", bundle_id="org.mozilla.firefox", bundle_path=ff,
+                                      params={"root": "windows", "path": [0, 0, 0], "role": "AXButton", "title": "Restart to Update Firefox"}),
+                protocol.sign_request(key, verb="press", bundle_id="org.mozilla.firefox", bundle_path=ff,
+                                      params={"root": "windows", "path": [0, 1, 0], "role": "AXButton", "title": "Restart to Update Firefox"}),
+                protocol.sign_request(key, verb="press", bundle_id="org.mozilla.firefox", bundle_path=ff,
+                                      params={"root": "windows", "path": [0, 2, 0], "role": "AXButton", "title": "Restart to Update Firefox"}),
+                protocol.sign_request(key, verb="end", bundle_id="org.mozilla.firefox", bundle_path=ff),
             ],
-            env=_env(
-                tmp_path / "Applications", tmp_path, "n2",
-                BOSUN_TEST_SYNTHETIC_TREE_JSON=json.dumps(tree),
-            ),
+            env=_env(tmp_path / "Applications", tmp_path, "n2", BOSUN_TEST_SYNTHETIC_TREE_JSON=json.dumps(tree)),
         )
-        assert rc == 0 and len(replies) == 6
+        assert rc == 0 and len(replies) == 5
         assert replies[1]["ok"] is False and replies[1]["error"] == "target_refused"
         assert replies[2]["ok"] is False and replies[2]["error"] == "target_refused"
-        assert replies[3]["ok"] is False and replies[3]["error"] == "target_refused"
-        assert replies[4]["ok"] is True
+        assert replies[3]["ok"] is True
     finally:
         _cleanup_sock_dir(sock_dir)
-
     actions_src = (cu_bundle.HELPER_SOURCE_DIR / "AXActions.swift").read_text(encoding="utf-8")
-    assert "kAXParentAttribute" in actions_src
-    assert "validateBrowserPressPolicy" in actions_src
+    assert "kAXParentAttribute" in actions_src and "validateBrowserPressPolicy" in actions_src
 
 
 def test_m1_residual_browser_menu_requires_exact_app_root_and_about_item(compiled_helper, tmp_path):

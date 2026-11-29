@@ -106,6 +106,9 @@ func validateBrowserPressPolicy(
     ancestorRoles: [(role: String, subrole: String)],
     bundleId: String
 ) -> String? {
+    if isChromiumBundle(bundleId) {
+        return "Press is not allowed in Chromium browser sessions"
+    }
     guard isAllowedBrowserUpdateWindow(
         title: windowTitle, role: windowRole, subrole: windowSubrole, bundleId: bundleId
     ) else {
@@ -187,6 +190,9 @@ func checkBrowserVerbAllowed(
     }
     if verb == "key" || verb == "quit" {
         return "Verb \(verb) is not allowed in browser sessions"
+    }
+    if verb == "press" && isChromiumBundle(bundleId) {
+        return "Verb press is not allowed in Chromium browser sessions"
     }
     if verb == "menu" {
         guard let titles = params["titles"] as? [String],

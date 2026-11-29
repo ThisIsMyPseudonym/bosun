@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from bosun import appguard, appupdaters, caskguard, goback, inapp, machine, proc, takeover
-from bosun.computer_use import guard, steps as cu_steps, store as cu_store
+from bosun.computer_use import catalog as cu_catalog, guard, policy as cu_policy, session as cu_session, steps as cu_steps, store as cu_store
 from bosun.models import Item, Source
 from bosun.store import Store
 from test_computer_use_phase4_plans import TEAM_A, _FakeSession, _chrome_item, _fx, _make_app, _make_clock, _make_env
@@ -116,3 +116,29 @@ def test_r9_after_stopped_mutated_handles_needs_password_explicitly(tmp_path, mo
     row = cu_store.get_run(st, out.run_id)
     assert row is not None and row["status"] == "pending_verify"
     assert cu_steps.RelaunchFn is not None
+
+
+def test_r6_catalog_validator_rejects_chromium_press_and_policy_refuses_press(tmp_path):
+    assert all(s.action != "press" for s in cu_catalog.CHROMIUM_PLAN.steps)
+    bad_plan = cu_catalog.Plan(
+        family="chromium", post_action="chromium_relaunch",
+        steps=(
+            cu_catalog.CHROMIUM_PLAN.steps[0],
+            cu_catalog.Step(name="bad_press", action="press", role="AXButton", titles=("Relaunch",)),
+        ),
+    )
+    with pytest.raises(ValueError, match="press"):
+        cu_catalog.validate_plan(bad_plan)
+
+    for bid in ("com.google.Chrome", "com.brave.Browser"):
+        assert "press" in cu_policy.check_browser_verb(bid, "press", {}).lower()
+    assert cu_policy.check_browser_verb("org.mozilla.firefox", "press", {}) == ""
+
+    sess = cu_session.HelperSession(
+        data_dir=tmp_path, app=tmp_path / "H.app", bundle_id="com.google.Chrome",
+        bundle_path="/Applications/Google Chrome.app", reason="in_app_update",
+        call_dir=tmp_path, sock_path=tmp_path / "s", run=proc.run, timeout=10.0,
+        verify_peer=lambda _s: True, expected_pid=None,
+    )
+    with pytest.raises(cu_session.HelperError, match="press"):
+        sess.call("press", params={"root": "windows", "path": [0, 0], "role": "AXButton", "title": "Relaunch"})
