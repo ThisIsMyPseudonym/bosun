@@ -74,11 +74,13 @@ def _no_real_lock_scan(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _no_notification_loop(monkeypatch):
+def _no_notification_loop(request, monkeypatch):
     """Every dashboard a test builds would start the notifier's loop, a daemon thread that outlives the test and
     ticks every two minutes: listing processes and reading apps while a later test has swapped proc.run for a
     recorder. Tests call Notifier.tick themselves (tests/test_notify.py)."""
     monkeypatch.setattr("bosun.notify.Notifier.run", lambda self, interval=0: None)
+    if request.path.name != "test_notify.py":
+        monkeypatch.setattr("bosun.notify.deliver", lambda note, url: False)
 
 
 @pytest.fixture(autouse=True)
