@@ -231,6 +231,6 @@ def test_h4_chromium_stable_version_returns_not_offered_at_bounded_window(tmp_pa
         relaunch_fn=lambda app_id, _bp: relaunched.append(app_id) or (True, ""),
         pause=pause, clock=clock,
     )
-    assert out.status == "not_offered" and relaunched == []
+    assert out.status == "no_update_staged" and relaunched == []
     assert config.CHROMIUM_NO_UPDATE_WAIT_S <= clock() < 200.0
-    assert cu_store.is_not_offered(st, "com.google.Chrome", "131.0.6778.85", "131.0.6778.90") is True
+    assert cu_store.is_not_offered(st, "com.google.Chrome", "131.0.6778.85", "131.0.6778.90") is False

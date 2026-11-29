@@ -227,7 +227,7 @@ def test_chromium_up_to_date_unexpected_tree_and_password_stop(tmp_path, monkeyp
     item_c = _chrome_item(chrome_bundle)
     clock, pause = _make_clock(30.0)
 
-    # 1. No update staged within bounded 90s window -> not_offered + verdict, never relaunches
+    # 1. No update staged within bounded 90s window -> no_update_staged (no 24h verdict), never relaunches
     st_utd, relaunched_utd = Store(tmp_path / "c_utd.db"), []
     out_utd = inapp.run_tier1(
         st_utd, tmp_path / "d_utd", item_c,
@@ -236,8 +236,8 @@ def test_chromium_up_to_date_unexpected_tree_and_password_stop(tmp_path, monkeyp
         relaunch_fn=lambda app_id, _bp: relaunched_utd.append(app_id) or (True, ""),
         pause=pause, clock=clock,
     )
-    assert out_utd.status == "not_offered" and relaunched_utd == []
-    assert cu_store.is_not_offered(st_utd, "com.google.Chrome", "131.0.6778.85", "131.0.6778.90") is True
+    assert out_utd.status == "no_update_staged" and relaunched_utd == []
+    assert cu_store.is_not_offered(st_utd, "com.google.Chrome", "131.0.6778.85", "131.0.6778.90") is False
 
     # 2. Unexpected tree -> fails cleanly at open_about
     out_unexp = inapp.run_tier1(

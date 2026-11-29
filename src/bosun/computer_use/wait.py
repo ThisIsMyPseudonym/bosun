@@ -31,7 +31,11 @@ def wait_for_install_completion(
     stable_s: float = config.BUNDLE_STABLE_S,
     check_auth: SecurityAgentFn | None = None,
 ) -> str:
-    """Poll until a changed bundle stays stable, an auth prompt appears (`needs_password`), or deadline hits."""
+    """Poll until a changed bundle stays stable, an auth prompt appears (`needs_password`), or deadline hits.
+
+    `check_auth` is intentionally a system-wide fail-safe check so Bosun pauses whenever any macOS
+    SecurityAgent/Touch ID prompt is active rather than timing out or rolling back underneath it.
+    """
     now_t = clock()
     end = overall_deadline if restart_wait_s is None else min(overall_deadline, now_t + restart_wait_s)
     need_stable = stable_s if end > now_t else 0.0

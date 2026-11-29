@@ -13,7 +13,8 @@ from . import machine
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BUNDLED_OSV_SCANNER = PROJECT_ROOT / "bin" / ("osv-scanner.exe" if machine.IS_WINDOWS else "osv-scanner")
 BUNDLE_STABLE_S = 3.0  # how long a changed/staged bundle must remain stable before relaunch or verification
-CHROMIUM_NO_UPDATE_WAIT_S = 90.0  # bounded wait before treating unchanged Chromium as not_offered
+CHROMIUM_NO_UPDATE_WAIT_S = 90.0  # bounded wait before reporting Chromium has no_update_staged
+PENDING_VERIFY_TTL_S = 24 * 3600.0  # max retention for a kept copy awaiting post-password verification
 
 
 def _env_path(name: str, default: Path) -> Path:

@@ -44,6 +44,7 @@ QuitFn = Callable[[], Any]
 IsRunningFn = Callable[[], bool]
 LaunchFn = Callable[[Path], None]
 KillFn = Callable[[int, int], None]
+CheckAuthFn = Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,7 @@ class AfterResult:
     """Final verdict produced by Bosun's own post-update check (never the agent's word)."""
 
     ok: bool
-    status: Literal["ok", "not_offered", "restored", "failed", "partial", "stopped"]
+    status: Literal["ok", "not_offered", "restored", "failed", "partial", "stopped", "needs_password"]
     version_after: str
     restored: bool
     reason: str
@@ -86,6 +87,7 @@ class _AfterCtx:
     clock: Callable[[], float]
     wait_running_s: float
     quit_wait_s: float
+    check_auth: CheckAuthFn | None = None
 
 
 def kept_root_for(data_dir: Path) -> Path:
@@ -259,15 +261,36 @@ def _rollback(snap: BeforeSnapshot, why: str, rejected_ver: str, ctx: _AfterCtx)
     return _set_aside_fallback(snap, why, problem, rejected_ver, ctx.kept_root)
 
 
-def _check_launch_health(snap: BeforeSnapshot, ctx: _AfterCtx) -> bool:
-    if _wait_for(ctx.is_running, timeout_s=min(ctx.wait_running_s, 3.0), pause=ctx.pause, clock=ctx.clock):
-        return True
+def _wait_running_or_auth(ctx: _AfterCtx, timeout_s: float) -> Literal["running", "needs_password", "timeout"]:
+    if ctx.check_auth is not None and ctx.check_auth():
+        return "needs_password"
+    if ctx.is_running():
+        return "running"
+    if timeout_s <= 0:
+        return "timeout"
+    end = ctx.clock() + timeout_s
+    while ctx.clock() < end:
+        ctx.pause(min(POLL_INTERVAL_S, max(0.05, end - ctx.clock())))
+        if ctx.check_auth is not None and ctx.check_auth():
+            return "needs_password"
+        if ctx.is_running():
+            return "running"
+    if ctx.check_auth is not None and ctx.check_auth():
+        return "needs_password"
+    return "running" if ctx.is_running() else "timeout"
+
+
+def _check_launch_health(snap: BeforeSnapshot, ctx: _AfterCtx) -> Literal["running", "needs_password", "failed"]:
+    initial = _wait_running_or_auth(ctx, min(ctx.wait_running_s, 3.0))
+    if initial in ("running", "needs_password"):
+        return initial
     try:
         ctx.launch_fn(snap.bundle_path)
     except OSError as exc:
         log.warning("launching updated %s failed: %s", snap.app_name, exc)
-        return False
-    return _wait_for(ctx.is_running, timeout_s=ctx.wait_running_s, pause=ctx.pause, clock=ctx.clock)
+        return "failed"
+    after_launch = _wait_running_or_auth(ctx, ctx.wait_running_s)
+    return after_launch if after_launch in ("running", "needs_password") else "failed"
 
 
 def _judge_after(
@@ -311,7 +334,13 @@ def _judge_after(
 
 
 def _finish_newer(snap: BeforeSnapshot, new_ver: str, ctx: _AfterCtx) -> AfterResult:
-    if not _check_launch_health(snap, ctx):
+    health = _check_launch_health(snap, ctx)
+    if health == "needs_password":
+        return AfterResult(
+            ok=False, status="needs_password", version_after=new_ver, restored=False,
+            reason=f"{snap.app_name} is asking for your administrator password; finish launching {snap.app_name}.",
+        )
+    if health != "running":
         return _rollback(snap, f"Stopped: {snap.app_name} {new_ver} failed to start after updating.", new_ver, ctx)
     staging.promote_copy(
         snap.kept_copy, ctx.kept_root,
@@ -326,8 +355,9 @@ def _finish_newer(snap: BeforeSnapshot, new_ver: str, ctx: _AfterCtx) -> AfterRe
 def after(
     snap: BeforeSnapshot, *, store: Store | None, kept_root: Path, ok: bool = True, mutated: bool = True,
     failure_reason: str = "", helper_died: bool = False, verify_only: bool = False, quit_fn: QuitFn | None = None,
-    is_running_fn: IsRunningFn | None = None, launch_fn: LaunchFn | None = None, run: RunFn | None = None,
-    read: ReadFn | None = None, pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+    is_running_fn: IsRunningFn | None = None, launch_fn: LaunchFn | None = None,
+    check_auth: CheckAuthFn | None = None, run: RunFn | None = None, read: ReadFn | None = None,
+    pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
     wait_running_s: float = DEFAULT_LAUNCH_WAIT_S, quit_wait_s: float = DEFAULT_QUIT_WAIT_S,
 ) -> AfterResult:
     """Verify on-disk version, developer signature, Gatekeeper, and launch health; restore kept copy on failure."""
@@ -337,7 +367,7 @@ def after(
         is_running=is_running_fn or (lambda: _default_is_running(snap.bundle_path, run_fn, on_error=False)),
         is_running_strict=is_running_fn or (lambda: _default_is_running(snap.bundle_path, run_fn, on_error=True)),
         launch_fn=launch_fn or _default_launch, pause=pause, clock=clock,
-        wait_running_s=wait_running_s, quit_wait_s=quit_wait_s,
+        wait_running_s=wait_running_s, quit_wait_s=quit_wait_s, check_auth=check_auth,
     )
     try:
         return _judge_after(

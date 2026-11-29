@@ -8,10 +8,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .. import appguard, goback, proc
+from .. import appguard, config, goback, proc
 from ..collectors.mac import App, app_is_newer, read_app
 from ..store import Store
-from . import guard, staging, store as cu_store
+from . import guard, staging, store as cu_store, verify
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +136,75 @@ def _recover_one(
     )
 
 
+def _reconcile_one_pending(
+    store: Store, row: dict[str, Any], kept_root: Path, *,
+    run: RunFn, read: ReadFn, is_running: IsRunningPathFn, home: Path | None,
+    pause: Callable[[float], None], ts: float, ttl_s: float, force_settle: bool,
+) -> bool:
+    row_id = int(row["id"])
+    snap = _snapshot_from_kept(row, kept_root, run=run, read=read, home=home)
+    if snap is None:
+        cu_store.finish_run(
+            store, row_id, status="stopped", step="pending_verify",
+            reason=str(row.get("reason") or "Kept copy no longer available for verification."),
+            restored=False, now=ts,
+        )
+        return True
+    now_app, verify_err = verify.inspect_and_verify(snap, run=run, read=read, pause=pause)
+    if verify_err or now_app is None:
+        why = verify_err or f"Stopped: {snap.app_name} failed post-password verification."
+        _handle_bad_bundle(
+            store, row_id, snap, kept_root, why=why,
+            rejected_ver=now_app.version if now_app else "", run=run, is_running=is_running, ts=ts,
+        )
+        return True
+    if app_is_newer(now_app.version, snap.version, snap.build):
+        staging.promote_copy(
+            snap.kept_copy, kept_root, bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
+        )
+        cu_store.finish_run(
+            store, row_id, status="ok", step="pending_verify", version_after=now_app.version,
+            reason=f"Verified update of {snap.app_name} from {snap.version} to {now_app.version}.",
+            restored=False, now=ts,
+        )
+        return True
+    recorded_at = float(row.get("finished") or row.get("created") or 0.0)
+    if force_settle or (ts - recorded_at >= ttl_s):
+        staging.discard_copy(snap.kept_copy)
+        cu_store.finish_run(
+            store, row_id, status="stopped", step="pending_verify", version_after=now_app.version,
+            reason=str(row.get("reason") or f"{snap.app_name} remained at {now_app.version}; discarded kept copy."),
+            restored=False, now=ts,
+        )
+        return True
+    return False
+
+
+def reconcile_pending_verifications(
+    store: Store, *, kept_root: Path, bundle_id: str | None = None, now: float | None = None,
+    ttl_s: float = config.PENDING_VERIFY_TTL_S, run_cmd: RunFn | None = None,
+    read_app_fn: ReadFn | None = None, is_running_fn: IsRunningPathFn | None = None,
+    home: Path | None = None, pause: Callable[[float], None] = time.sleep, force_settle: bool = False,
+) -> int:
+    """Verify pending post-password updates (promote or roll back) and clean up expired kept copies."""
+    if store.read_only:
+        return 0
+    ts = time.time() if now is None else now
+    rows = cu_store.pending_verifications(store, bundle_id=bundle_id)
+    settled = 0
+    if rows:
+        run, read = run_cmd or proc.run, read_app_fn or read_app
+        running_check: IsRunningPathFn = is_running_fn or (lambda p: guard._default_is_running(p, run, on_error=True))
+        for row in rows:
+            if _reconcile_one_pending(
+                store, row, kept_root, run=run, read=read, is_running=running_check,
+                home=home, pause=pause, ts=ts, ttl_s=ttl_s, force_settle=force_settle,
+            ):
+                settled += 1
+    staging.prune_expired_staging(kept_root, max_age_s=ttl_s, now=ts)
+    return settled
+
+
 def recover_interrupted_runs(
     store: Store, *, kept_root: Path, now: float | None = None,
     run_cmd: RunFn | None = None, read_app_fn: ReadFn | None = None,
@@ -152,4 +221,8 @@ def recover_interrupted_runs(
         rows = [dict(r) for r in db.execute("SELECT * FROM in_app_runs WHERE status = 'running'").fetchall()]
     for row in rows:
         _recover_one(store, row, kept_root, run=run, read=read, is_running=running_check, home=home, pause=pause, ts=ts)
+    reconcile_pending_verifications(
+        store, kept_root=kept_root, now=ts, run_cmd=run, read_app_fn=read,
+        is_running_fn=running_check, home=home, pause=pause,
+    )
     return len(rows)

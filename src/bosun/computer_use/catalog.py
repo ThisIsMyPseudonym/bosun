@@ -224,6 +224,7 @@ DOCKER_PLAN = Plan(
             section="windows",
             timeout_s=60.0,
             optional=True,
+            window_titles=("Software Update", "Docker Desktop Update", "Check for Updates"),
         ),
         Step(
             name="update_and_restart",
@@ -234,6 +235,7 @@ DOCKER_PLAN = Plan(
             section="windows",
             timeout_s=510.0,
             mutates=True,
+            window_titles=("Software Update", "Docker Desktop Update", "Check for Updates"),
         ),
     ),
 )
@@ -259,6 +261,7 @@ SPOTIFY_PLAN = Plan(
             section="windows",
             timeout_s=510.0,
             mutates=True,
+            window_titles=("About Spotify", "Software Update"),
         ),
     ),
 )

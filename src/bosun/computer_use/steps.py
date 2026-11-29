@@ -24,7 +24,7 @@ class StepOutcome:
     """Outcome of executing a Tier 1 plan's UI steps inside a confirmed helper session."""
 
     ok: bool
-    status: str  # ok | not_offered | stopped | failed
+    status: str  # ok | not_offered | no_update_staged | stopped | failed
     step: str
     mutated: bool
     reason: str
@@ -34,7 +34,11 @@ class StepOutcome:
 
 
 def security_agent_active(sess: Any) -> bool:
-    """Ask the active helper session's `state` verb whether an OS auth prompt (SecurityAgent/Touch ID) is on screen."""
+    """Ask the active helper session's `state` verb whether an OS auth prompt is on screen.
+
+    Intentionally system-wide fail-safe: macOS auth prompts are owned by system processes
+    (SecurityAgent/authorizationhost/LocalAuthentication/coreautha), not the target app's PID.
+    """
     try:
         reply = sess.call("state")
     except cu_helper.HelperError:
@@ -115,9 +119,10 @@ def _eval_tree(
     if step.optional and _later_step_ready(ax, plan, idx, localized):
         return StepOutcome(True, "ok", step.name, mutated, "", acted=acted)
     install_steps = tuple((s, localized.get(s.name, ())) for s in plan.steps if s.mutates)
+    plan_windows = tuple(w for s in plan.steps for w in s.window_titles)
     m = match_step(
         ax, step, extra_titles=extra, not_offered_phrases=plan.not_offered_phrases,
-        install_steps=install_steps, allow_not_offered=acted,
+        install_steps=install_steps, allow_not_offered=acted, plan_window_titles=plan_windows,
     )
     if m.outcome == "password":
         return _password_stop(snap, mutated, acted, step=step.name)
@@ -235,8 +240,8 @@ def _poll_chromium_staged(
             last_staged, staged_since = None, None
             if no_update_wait_s > 0.0 and now >= no_update_deadline:
                 return None, StepOutcome(
-                    False, "not_offered", "wait_staged", False,
-                    f"{snap.app_name} is up to date (no update staged within {int(no_update_wait_s)}s).",
+                    False, "no_update_staged", "wait_staged", False,
+                    f"{snap.app_name} has no update ready yet (none staged within {int(no_update_wait_s)}s); check back later.",
                     acted=True,
                 )
         if now >= overall_deadline:
