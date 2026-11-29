@@ -362,10 +362,9 @@ MC.inAppRunCard = function inAppRunCard(run) {
     : (run.version_after || run.version_before || "");
   const restoredText = run.restored ? "Yes — old copy was put back" : "No";
   const inAppLabel = {
-    ok: "updated", not_offered: "up to date",
     no_update_staged: "No update ready yet — Bosun will check again later",
-    needs_password: "waiting for your password", pending_verify: "waiting to verify update",
-    restored: "rolled back",
+    needs_password: "waiting for your password",
+    pending_verify: "waiting to verify update",
   }[run.status] || run.status;
   const inAppTone = TONE[run.status] || (run.status === "restored" ? "bad"
     : ["needs_password", "pending_verify"].includes(run.status) ? "busy"

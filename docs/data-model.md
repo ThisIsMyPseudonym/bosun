@@ -795,4 +795,3 @@ Short-lived (24-hour) cache of not_offered verdicts observed from an app's own u
 ## Not readable
 
 `settings`, `cache`, `prefs`, `offers` and legacy `peers` hold Bosun's own configuration, cached API answers and internal state; `query` refuses them, along with SQLite's own tables (`sqlite_master`). An item's ignore and auto-upgrade preferences are in `v_current_items`; what you acknowledged or snoozed is in `item_states` and `snapshot_items.state`. The session key is a file, not in the database.
-
