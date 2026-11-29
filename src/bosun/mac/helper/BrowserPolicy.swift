@@ -8,13 +8,44 @@ let tier1BrowserAboutMenus: [String: Set<String>] = [
     "org.mozilla.firefox": ["about firefox", "about mozilla firefox"],
 ]
 
+// Keep identical to `policy.TIER1_BROWSER_MENU_ROOTS` in Python (lowercased).
+let tier1BrowserMenuRoots: [String: Set<String>] = [
+    "com.google.chrome": ["chrome", "google chrome"],
+    "com.brave.browser": ["brave", "brave browser"],
+    "org.mozilla.firefox": ["firefox", "mozilla firefox"],
+]
+
+let chromiumBrowserBundleIds: Set<String> = [
+    "com.google.chrome",
+    "com.brave.browser",
+]
+
+// Known relaunch/update button titles allowed in Chromium windows (N1, N2).
+let chromiumAllowedButtonTitles: Set<String> = [
+    "relaunch",
+    "relaunch to update",
+    "restart",
+    "restart to update",
+    "update",
+    "update google chrome",
+    "update brave",
+]
+
+// Disallowed browser roles refused in both tree serialization and press ancestry walks (N1, N2).
+let browserDisallowedRoles: Set<String> = [
+    "AXWebArea",
+    "AXToolbar",
+    "AXTabGroup",
+    "AXTextField",
+    "AXLink",
+    "AXMenuButton",
+]
+
 let browserTreeMaxDepth = 6
 let browserTreeMaxNodes = 80
 
-// Allowlist of non-root roles serialized for browser update windows.
+// Allowlist of non-root roles serialized for Firefox update dialogs/sheets.
 // AXGroup is serialized only as a pass-through container with its own title/description redacted.
-// Tab strips (AXTabGroup, AXRadioButton), toolbars (AXToolbar), web areas (AXWebArea),
-// address/search fields (AXTextField), links (AXLink), and menu buttons (AXMenuButton) are dropped.
 let browserAllowedChildRoles: Set<String> = [
     "AXButton",
     "AXStaticText",
@@ -24,11 +55,32 @@ let browserAllowedChildRoles: Set<String> = [
     "AXGroup",
 ]
 
+// Stricter child-role allowlist for Chromium windows (N1): drops AXStaticText entirely.
+let chromiumAllowedChildRoles: Set<String> = [
+    "AXButton",
+    "AXProgressIndicator",
+    "AXGroup",
+    "AXSheet",
+    "AXDialog",
+]
+
+func isChromiumBundle(_ bundleId: String) -> Bool {
+    chromiumBrowserBundleIds.contains(bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
+
+func isAllowedChromiumButtonTitle(_ title: String) -> Bool {
+    let clean = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !clean.isEmpty && chromiumAllowedButtonTitles.contains(clean)
+}
+
 func isWebAreaNode(role: String, subrole: String) -> Bool {
     role == "AXWebArea" || subrole == "AXWebArea"
 }
 
-func isAllowedBrowserRole(role: String, subrole: String, isRoot: Bool) -> Bool {
+func isAllowedBrowserRole(role: String, subrole: String, isRoot: Bool, bundleId: String = "") -> Bool {
+    if isWebAreaNode(role: role, subrole: subrole) || browserDisallowedRoles.contains(role) {
+        return false
+    }
     // Allow password-field stubs so Bosun detects password prompts without reading any content.
     if role == "AXSecureTextField" || subrole == "AXSecureTextField" {
         return true
@@ -36,7 +88,43 @@ func isAllowedBrowserRole(role: String, subrole: String, isRoot: Bool) -> Bool {
     if isRoot {
         return role == "AXWindow" || role == "AXSheet" || role == "AXDialog"
     }
-    return browserAllowedChildRoles.contains(role)
+    return isChromiumBundle(bundleId) ? chromiumAllowedChildRoles.contains(role) : browserAllowedChildRoles.contains(role)
+}
+
+func isBrowserPassThroughRole(_ role: String, bundleId: String) -> Bool {
+    if role == "AXGroup" { return true }
+    return isChromiumBundle(bundleId) && (role == "AXSheet" || role == "AXDialog" || role == "AXProgressIndicator")
+}
+
+func validateBrowserPressPolicy(
+    windowTitle: String,
+    windowRole: String,
+    windowSubrole: String,
+    elementRole: String,
+    elementSubrole: String,
+    elementTitle: String,
+    ancestorRoles: [(role: String, subrole: String)],
+    bundleId: String
+) -> String? {
+    guard isAllowedBrowserUpdateWindow(
+        title: windowTitle, role: windowRole, subrole: windowSubrole, bundleId: bundleId
+    ) else {
+        return "Press in a browser is limited to its About/Update window"
+    }
+    guard isAllowedBrowserRole(role: elementRole, subrole: elementSubrole, isRoot: false, bundleId: bundleId) else {
+        return "Press in a browser is not allowed on role \(elementRole)"
+    }
+    for anc in ancestorRoles {
+        if isWebAreaNode(role: anc.role, subrole: anc.subrole) || browserDisallowedRoles.contains(anc.role) {
+            return "Press in a browser is not allowed inside ancestor role \(anc.role)"
+        }
+    }
+    if isChromiumBundle(bundleId) {
+        guard elementRole == "AXButton" && isAllowedChromiumButtonTitle(elementTitle) else {
+            return "Press in a Chromium browser is limited to known update/relaunch buttons"
+        }
+    }
+    return nil
 }
 
 func isAllowedBrowserUpdateWindow(title: String, role: String, subrole: String, bundleId: String) -> Bool {
@@ -78,11 +166,13 @@ func isAllowedBrowserUpdateWindow(title: String, role: String, subrole: String, 
 }
 
 func isAllowedBrowserMenuPath(_ titles: [String], bundleId: String) -> Bool {
-    guard let last = titles.last else { return false }
+    guard titles.count == 2 else { return false }
     let lowerId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard let allowed = tier1BrowserAboutMenus[lowerId] else { return false }
-    let cleanLast = last.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return allowed.contains(cleanLast)
+    guard let allowedRoots = tier1BrowserMenuRoots[lowerId],
+          let allowedItems = tier1BrowserAboutMenus[lowerId] else { return false }
+    let cleanRoot = titles[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let cleanItem = titles[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return allowedRoots.contains(cleanRoot) && allowedItems.contains(cleanItem)
 }
 
 func checkBrowserVerbAllowed(

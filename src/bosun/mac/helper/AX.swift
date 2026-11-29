@@ -20,6 +20,8 @@ func isScreenLocked() -> Bool {
     return false
 }
 
+// Intentionally system-wide fail-safe: macOS auth prompts are owned by system processes
+// (SecurityAgent, authorizationhost, LocalAuthentication, coreautha), not the target app's PID.
 func isSecurityAgentActive() -> Bool {
     let pids = Set(NSWorkspace.shared.runningApplications.filter {
         guard let bid = $0.bundleIdentifier else { return false }
@@ -184,7 +186,8 @@ func serializeChildren(
     budget: inout Int,
     deadlineAt: Double,
     path: [Int],
-    browserMode: Bool
+    browserMode: Bool,
+    bundleId: String = ""
 ) -> [[String: Any]] {
     guard depth < maxDepth && budget > 0 && ProcessInfo.processInfo.systemUptime < deadlineAt else { return [] }
     var out: [[String: Any]] = []
@@ -192,7 +195,7 @@ func serializeChildren(
         guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt else { break }
         if let serialized = serializeNode(
             child, depth: depth + 1, maxDepth: maxDepth, budget: &budget,
-            deadlineAt: deadlineAt, path: path + [idx], browserMode: browserMode
+            deadlineAt: deadlineAt, path: path + [idx], browserMode: browserMode, bundleId: bundleId
         ) {
             out.append(serialized)
         }
@@ -207,12 +210,19 @@ func serializeNode(
     budget: inout Int,
     deadlineAt: Double,
     path: [Int],
-    browserMode: Bool = false
+    browserMode: Bool = false,
+    bundleId: String = ""
 ) -> [String: Any]? {
     guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt, node.isAuthorized() else { return nil }
     let role = node.role()
     let subrole = node.subrole()
-    if browserMode && !isAllowedBrowserRole(role: role, subrole: subrole, isRoot: depth == 0) {
+    if browserMode && (isWebAreaNode(role: role, subrole: subrole)
+                       || !isAllowedBrowserRole(role: role, subrole: subrole, isRoot: depth == 0, bundleId: bundleId)) {
+        return nil
+    }
+    let chromiumChild = browserMode && depth > 0 && isChromiumBundle(bundleId)
+    let rawTitle = (chromiumChild && role == "AXButton") ? node.title() : ""
+    if chromiumChild && role == "AXButton" && !isAllowedChromiumButtonTitle(rawTitle) {
         return nil
     }
     budget -= 1
@@ -221,15 +231,15 @@ func serializeNode(
     if isRedactedNode(role: role, subrole: subrole) {
         return ["role": role, "subrole": subrole, "title": "", "enabled": enabled]
     }
-    let passThroughGroup = browserMode && role == "AXGroup"
-    let title = passThroughGroup ? "" : node.title()
-    let identifier = passThroughGroup ? "" : node.identifier()
-    let value = passThroughGroup ? "" : node.value()
-    let actions = passThroughGroup ? [] : node.actions()
+    let passThrough = browserMode && depth > 0 && isBrowserPassThroughRole(role, bundleId: bundleId)
+    let title = passThrough ? "" : (chromiumChild && role == "AXButton" ? rawTitle : node.title())
+    let identifier = passThrough ? "" : node.identifier()
+    let value = (passThrough && role != "AXProgressIndicator") ? "" : node.value()
+    let actions = passThrough ? [] : node.actions()
     let nodePath = node.nodePath(fallback: path)
     let childrenOut = serializeChildren(
         node, depth: depth, maxDepth: maxDepth, budget: &budget,
-        deadlineAt: deadlineAt, path: nodePath, browserMode: browserMode
+        deadlineAt: deadlineAt, path: nodePath, browserMode: browserMode, bundleId: bundleId
     )
     return [
         "role": role, "subrole": subrole, "title": title, "identifier": identifier,
@@ -253,12 +263,11 @@ func serializeTreeRoots(
         guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt, root.isAuthorized() else { continue }
         let role = root.role()
         guard allowedTreeRootRoles.contains(role) else { continue }
-        let subrole = root.subrole()
-        if browserMode && !isAllowedBrowserUpdateWindow(title: root.title(), role: role, subrole: subrole, bundleId: bundleId) {
+        if browserMode && !isAllowedBrowserUpdateWindow(title: root.title(), role: role, subrole: root.subrole(), bundleId: bundleId) {
             continue
         }
         if let node = serializeNode(root, depth: 0, maxDepth: maxDepth, budget: &budget,
-                                    deadlineAt: deadlineAt, path: [i], browserMode: browserMode) {
+                                    deadlineAt: deadlineAt, path: [i], browserMode: browserMode, bundleId: bundleId) {
             if role == "AXSheet" { sheets.append(node) } else { windows.append(node) }
         }
         for (si, sh) in root.sheets().enumerated() {
@@ -267,7 +276,7 @@ func serializeTreeRoots(
                 continue
             }
             if let sNode = serializeNode(sh, depth: 0, maxDepth: maxDepth, budget: &budget,
-                                         deadlineAt: deadlineAt, path: [i, si], browserMode: browserMode) {
+                                         deadlineAt: deadlineAt, path: [i, si], browserMode: browserMode, bundleId: bundleId) {
                 sheets.append(sNode)
             }
         }
@@ -278,7 +287,7 @@ func serializeTreeRoots(
             continue
         }
         if let sNode = serializeNode(sh, depth: 0, maxDepth: maxDepth, budget: &budget,
-                                     deadlineAt: deadlineAt, path: [si], browserMode: browserMode) {
+                                     deadlineAt: deadlineAt, path: [si], browserMode: browserMode, bundleId: bundleId) {
             sheets.append(sNode)
         }
     }

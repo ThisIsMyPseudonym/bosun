@@ -96,9 +96,9 @@ func checkSessionTarget(_ req: VerifiedRequest, session: inout ActiveSession) ->
 
 private func checkAccessibilityReady(verb: String) -> [String: Any]? {
     #if BOSUN_TEST_DIALOG
-    let syntheticTreeActive = verb == "tree"
+    let syntheticActive = (verb == "tree" || verb == "press")
         && !(ProcessInfo.processInfo.environment["BOSUN_TEST_SYNTHETIC_TREE_JSON"] ?? "").isEmpty
-    if syntheticTreeActive { return nil }
+    if syntheticActive { return nil }
     #endif
     if isScreenLocked() { return ["ok": false, "error": "screen_locked", "message": "Unlock your Mac and try again"] }
     if !AXIsProcessTrusted() {

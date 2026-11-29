@@ -40,15 +40,15 @@ from test_computer_use_phase4_plans import (
 
 
 def test_m1_browser_verb_policy_python_mirror_and_swift_parity(tmp_path):
-    for bid, good_item in (
-        ("com.google.Chrome", "About Google Chrome"),
-        ("com.brave.Browser", "About Brave Browser"),
-        ("org.mozilla.firefox", "About Firefox"),
+    for bid, good_root, good_item in (
+        ("com.google.Chrome", "Chrome", "About Google Chrome"),
+        ("com.brave.Browser", "Brave", "About Brave Browser"),
+        ("org.mozilla.firefox", "Firefox", "About Firefox"),
     ):
         assert cu_policy.check_browser_verb(bid, "key", {"key": "Return"}) != ""
         assert cu_policy.check_browser_verb(bid, "quit", {}) != ""
         assert cu_policy.check_browser_verb(bid, "menu", {"titles": ["File", "New Tab"]}) != ""
-        assert cu_policy.check_browser_verb(bid, "menu", {"titles": ["App", good_item]}) == ""
+        assert cu_policy.check_browser_verb(bid, "menu", {"titles": [good_root, good_item]}) == ""
     assert cu_policy.check_browser_verb("com.tinyspeck.slackmacgap", "key", {"key": "Return"}) == ""
 
     sess = cu_session.HelperSession(
