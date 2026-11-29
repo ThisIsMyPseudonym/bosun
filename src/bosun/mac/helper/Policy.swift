@@ -64,54 +64,8 @@ let tier1BrowserBundleIds: Set<String> = [
     "org.mozilla.firefox",
 ]
 
-let browserTreeMaxDepth = 6
-let browserTreeMaxNodes = 80
-
 func isBrowserBundle(_ bundleId: String) -> Bool {
     browserBundleIds.contains(bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-}
-
-func isWebAreaNode(role: String, subrole: String) -> Bool {
-    role == "AXWebArea" || subrole == "AXWebArea"
-}
-
-func isAllowedBrowserUpdateWindow(title: String, role: String, subrole: String, bundleId: String) -> Bool {
-    guard role == "AXWindow" || role == "AXSheet" || role == "AXDialog" else { return false }
-    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !t.isEmpty else { return false }
-    let lowerId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let allowedTitles: Set<String>
-    switch lowerId {
-    case "com.google.chrome":
-        allowedTitles = [
-            "about google chrome",
-            "about chrome",
-            "about chrome - google chrome",
-            "settings - about chrome",
-            "settings - about chrome - google chrome",
-            "software update",
-        ]
-    case "com.brave.browser":
-        allowedTitles = [
-            "about brave",
-            "about brave browser",
-            "about brave - brave",
-            "about brave - brave browser",
-            "settings - about brave",
-            "settings - about brave - brave",
-            "settings - about brave - brave browser",
-            "software update",
-        ]
-    case "org.mozilla.firefox":
-        allowedTitles = [
-            "about firefox",
-            "about mozilla firefox",
-            "software update",
-        ]
-    default:
-        return false
-    }
-    return allowedTitles.contains(t)
 }
 
 // Roles whose AXValue must never be read or returned (mirrors Python tree.REDACTED_VALUE_ROLES).
@@ -206,14 +160,10 @@ func sanitizeDisplayName(_ raw: String, maxScalars: Int = maxDisplayNameScalars)
     var pendingSpace = false
     for scalar in raw.unicodeScalars {
         if isDisplayWhitespace(scalar) {
-            if !out.isEmpty {
-                pendingSpace = true
-            }
+            if !out.isEmpty { pendingSpace = true }
             continue
         }
-        guard isAllowedDisplayScalar(scalar) else {
-            continue
-        }
+        guard isAllowedDisplayScalar(scalar) else { continue }
         if pendingSpace {
             if out.count >= maxScalars { break }
             out.append(" ")
@@ -243,6 +193,41 @@ func resolveAppDisplayName(bundlePath: String, bundleId: String) -> String {
     return cleanId.isEmpty ? "this app" : cleanId
 }
 
+private func validateBundleOnDisk(cleanId: String, bundlePath: String) -> String? {
+    guard bundlePath.hasPrefix("/"),
+          !bundlePath.contains("/../"),
+          !bundlePath.hasSuffix("/.."),
+          !bundlePath.hasSuffix("/") else {
+        return "Refusing invalid target bundle path"
+    }
+    if bundlePath == "/System" || bundlePath.hasPrefix("/System/")
+        || bundlePath == "/Library/Apple" || bundlePath.hasPrefix("/Library/Apple/") {
+        return "Refusing to target system bundle path"
+    }
+    let url = URL(fileURLWithPath: bundlePath).standardizedFileURL
+    let std = url.path
+    guard std.hasSuffix(".app") else { return "Target bundle path must end with .app" }
+    let allowedParents = allowedApplicationsParents()
+    guard allowedParents.contains(url.deletingLastPathComponent().path) else {
+        return "Target bundle must be directly under /Applications or ~/Applications"
+    }
+    var st = stat()
+    guard lstat(std, &st) == 0 else { return "Target bundle does not exist on disk" }
+    guard (st.st_mode & S_IFMT) == S_IFDIR else { return "Target bundle must be a real directory, not a symlink" }
+    let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+    guard allowedParents.contains(resolved.deletingLastPathComponent().path) else {
+        return "Resolved target bundle escapes Applications"
+    }
+    guard let info = readBundleInfoPlist(bundleURL: resolved) else {
+        return "Target bundle is missing a readable Contents/Info.plist"
+    }
+    guard let diskId = info["CFBundleIdentifier"] as? String, !diskId.isEmpty else {
+        return "Target bundle Info.plist is missing CFBundleIdentifier"
+    }
+    guard diskId == cleanId else { return "Target bundle_id does not match Info.plist CFBundleIdentifier" }
+    return nil
+}
+
 func validateTarget(bundleId: String, bundlePath: String, reason: SessionReason? = nil) -> String? {
     let cleanId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanId.isEmpty, cleanId == bundleId else {
@@ -257,48 +242,7 @@ func validateTarget(bundleId: String, bundlePath: String, reason: SessionReason?
             return "Refusing to target browser: \(cleanId)"
         }
     }
-    guard bundlePath.hasPrefix("/"),
-          !bundlePath.contains("/../"),
-          !bundlePath.hasSuffix("/.."),
-          !bundlePath.hasSuffix("/") else {
-        return "Refusing invalid target bundle path"
-    }
-    if bundlePath == "/System" || bundlePath.hasPrefix("/System/")
-        || bundlePath == "/Library/Apple" || bundlePath.hasPrefix("/Library/Apple/") {
-        return "Refusing to target system bundle path"
-    }
-    let url = URL(fileURLWithPath: bundlePath).standardizedFileURL
-    let std = url.path
-    guard std.hasSuffix(".app") else {
-        return "Target bundle path must end with .app"
-    }
-    let allowedParents = allowedApplicationsParents()
-    let parent = url.deletingLastPathComponent().path
-    guard allowedParents.contains(parent) else {
-        return "Target bundle must be directly under /Applications or ~/Applications"
-    }
-    var st = stat()
-    guard lstat(std, &st) == 0 else {
-        return "Target bundle does not exist on disk"
-    }
-    guard (st.st_mode & S_IFMT) == S_IFDIR else {
-        return "Target bundle must be a real directory, not a symlink"
-    }
-    let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-    let resParent = resolved.deletingLastPathComponent().path
-    guard allowedParents.contains(resParent) else {
-        return "Resolved target bundle escapes Applications"
-    }
-    guard let info = readBundleInfoPlist(bundleURL: resolved) else {
-        return "Target bundle is missing a readable Contents/Info.plist"
-    }
-    guard let diskId = info["CFBundleIdentifier"] as? String, !diskId.isEmpty else {
-        return "Target bundle Info.plist is missing CFBundleIdentifier"
-    }
-    guard diskId == cleanId else {
-        return "Target bundle_id does not match Info.plist CFBundleIdentifier"
-    }
-    return nil
+    return validateBundleOnDisk(cleanId: cleanId, bundlePath: bundlePath)
 }
 
 func targetApps(bundleId: String, bundlePath: String, pinnedPids: Set<pid_t> = [], reason: SessionReason? = nil) -> [NSRunningApplication] {
@@ -359,8 +303,6 @@ func resolveRepinnedPids(
     }
     let resolvedBundle = URL(fileURLWithPath: sessionBundlePath).resolvingSymlinksInPath().standardizedFileURL.path
     let prefix = resolvedBundle.hasSuffix("/") ? resolvedBundle : resolvedBundle + "/"
-    // Compare resolved paths on both sides: a pinned path under a symlinked folder (/var, a linked home)
-    // must still match the same executable as the system reports it.
     let wantExec = (pinnedExecutablePath ?? expectedExecutablePath(bundlePath: resolvedBundle)).map {
         URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
     }
@@ -370,10 +312,7 @@ func resolveRepinnedPids(
         guard candBundle == resolvedBundle else { return false }
         let candExec = URL(fileURLWithPath: cand.executablePath).resolvingSymlinksInPath().standardizedFileURL.path
         guard candExec.hasPrefix(prefix) else { return false }
-        if let wantExec {
-            return candExec == wantExec
-        }
-        return true
+        return wantExec.map { candExec == $0 } ?? true
     }
     guard let first = matched.first else {
         return ([], pinnedExecutablePath)
@@ -382,5 +321,5 @@ func resolveRepinnedPids(
     let pids = Set(matched.filter {
         URL(fileURLWithPath: $0.executablePath).resolvingSymlinksInPath().standardizedFileURL.path == chosenExec
     }.map { $0.pid })
-    return (pids, pinnedExecutablePath ?? chosenExec)  // keep the pinned identity as it was given
+    return (pids, pinnedExecutablePath ?? chosenExec)
 }
