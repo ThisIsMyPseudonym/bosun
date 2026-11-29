@@ -214,25 +214,24 @@ func serializeNode(
     bundleId: String = ""
 ) -> [String: Any]? {
     guard budget > 0, ProcessInfo.processInfo.systemUptime < deadlineAt, node.isAuthorized() else { return nil }
+    budget -= 1
     let role = node.role()
     let subrole = node.subrole()
     if browserMode && (isWebAreaNode(role: role, subrole: subrole)
                        || !isAllowedBrowserRole(role: role, subrole: subrole, isRoot: depth == 0, bundleId: bundleId)) {
         return nil
     }
-    let chromiumChild = browserMode && depth > 0 && isChromiumBundle(bundleId)
-    let rawTitle = (chromiumChild && role == "AXButton") ? node.title() : ""
-    if chromiumChild && role == "AXButton" && !isAllowedChromiumButtonTitle(rawTitle) {
-        return nil
-    }
-    budget -= 1
     let enabled = node.enabled()
     // Never read title/description, AXIdentifier, AXValue, or descend into redacted/editable nodes.
     if isRedactedNode(role: role, subrole: subrole) {
         return ["role": role, "subrole": subrole, "title": "", "enabled": enabled]
     }
+    let chromiumChild = browserMode && depth > 0 && isChromiumBundle(bundleId)
     let passThrough = browserMode && depth > 0 && isBrowserPassThroughRole(role, bundleId: bundleId)
-    let title = passThrough ? "" : (chromiumChild && role == "AXButton" ? rawTitle : node.title())
+    let title = passThrough ? "" : node.title()
+    if chromiumChild && role == "AXButton" && !isAllowedChromiumButtonTitle(title) {
+        return nil
+    }
     let identifier = passThrough ? "" : node.identifier()
     let value = (passThrough && role != "AXProgressIndicator") ? "" : node.value()
     let actions = passThrough ? [] : node.actions()

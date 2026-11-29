@@ -260,18 +260,33 @@ def _call_relaunch(
     return relaunch_fn(app_id, bundle_path)
 
 
+def _relaunch_with_verify(
+    plan: Plan, snap: guard.BeforeSnapshot, state: dict[str, Any],
+    app_id: str, relaunch_fn: RelaunchFn, verify_cb: VerifyBundleFn,
+) -> StepOutcome:
+    pre_launch_failed = [False]
+
+    def _pre_launch_verify(_path: Path) -> str:
+        err = verify_cb(snap)
+        if err:
+            pre_launch_failed[0] = True
+        return err
+
+    with trace.span("inapp", "relaunch", plan=plan.family, bundle_id=snap.bundle_id) as sp:
+        ok_rel, msg_rel = _call_relaunch(relaunch_fn, app_id, snap.bundle_path, _pre_launch_verify)
+        sp.set(ok=ok_rel)
+        if not ok_rel and pre_launch_failed[0]:
+            state["last_step"] = "verify_staged"
+            return StepOutcome(False, "failed", "verify_staged", True, msg_rel, acted=True)
+        return StepOutcome(ok_rel, "ok" if ok_rel else "stopped", "relaunch", True, msg_rel, acted=True)
+
+
 def _run_chromium_relaunch(
     store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot,
-    state: dict[str, Any], *,
-    overall_deadline: float,
-    on_step: Callable[[str], None],
-    staged_fn: StagedFn | None,
-    relaunch_fn: RelaunchFn | None,
-    verify_bundle_fn: VerifyBundleFn | None,
-    pause: Callable[[float], None],
-    clock: Callable[[], float],
-    staged_stable_s: float = config.BUNDLE_STABLE_S,
-    no_update_wait_s: float = config.CHROMIUM_NO_UPDATE_WAIT_S,
+    state: dict[str, Any], *, overall_deadline: float, on_step: Callable[[str], None],
+    staged_fn: StagedFn | None, relaunch_fn: RelaunchFn | None, verify_bundle_fn: VerifyBundleFn | None,
+    pause: Callable[[float], None], clock: Callable[[], float],
+    staged_stable_s: float = config.BUNDLE_STABLE_S, no_update_wait_s: float = config.CHROMIUM_NO_UPDATE_WAIT_S,
 ) -> StepOutcome:
     """Wait for Chromium's update to stage stably, verify signer/Gatekeeper/bundle ID, then relaunch."""
     app_id = cu_policy.chromium_relaunch_id(snap.bundle_id)
@@ -297,21 +312,7 @@ def _run_chromium_relaunch(
     state["last_step"], state["mutated"] = "relaunch", True
     cu_store.update_run(store, run_id, step="relaunch")
     on_step("relaunch")
-    pre_launch_failed = [False]
-
-    def _pre_launch_verify(_path: Path) -> str:
-        err = verify_cb(snap)
-        if err:
-            pre_launch_failed[0] = True
-        return err
-
-    with trace.span("inapp", "relaunch", plan=plan.family, bundle_id=snap.bundle_id) as sp:
-        ok_rel, msg_rel = _call_relaunch(relaunch_fn, app_id, snap.bundle_path, _pre_launch_verify)
-        sp.set(ok=ok_rel)
-        if not ok_rel and pre_launch_failed[0]:
-            state["last_step"] = "verify_staged"
-            return StepOutcome(False, "failed", "verify_staged", True, msg_rel, acted=True)
-        return StepOutcome(ok_rel, "ok" if ok_rel else "stopped", "relaunch", True, msg_rel, acted=True)
+    return _relaunch_with_verify(plan, snap, state, app_id, relaunch_fn, verify_cb)
 
 
 def run_plan_steps(
