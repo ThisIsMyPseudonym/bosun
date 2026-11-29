@@ -143,6 +143,8 @@ def test_demo_seeds_rules_only_triage_verdicts_and_never_starts_a_cli(tmp_path, 
             raise AssertionError(f"demo started an AI CLI: {argv}")
         if exe not in allowed_probes:
             raise AssertionError(f"demo started an unexpected CLI: {argv}")
+        if exe == "launchctl":
+            return proc.Result(tuple(argv), 0, "Background\n", "")
         return real_run(argv, *a, **k)
 
     monkeypatch.setattr(proc, "run", guard_proc)
