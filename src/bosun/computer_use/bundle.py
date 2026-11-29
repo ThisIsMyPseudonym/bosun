@@ -97,9 +97,10 @@ def _write_marker(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def bundle_cdhash(bundle: Path, run: Callable[..., proc.Result] = proc.run) -> str | None:
+def bundle_cdhash(bundle: Path, run: Callable[..., proc.Result] | None = None) -> str | None:
     """Return the signed bundle's lowercase CDHash when its identifier is `com.bosun.helper`, else None."""
-    r = run([CODESIGN, "-dv", "--verbose=4", str(bundle)], timeout=30)
+    run_fn = run or proc.run
+    r = run_fn([CODESIGN, "-dv", "--verbose=4", str(bundle)], timeout=30)
     if not r.ok:
         return None
     text = f"{r.stderr}\n{r.stdout}"
@@ -110,14 +111,15 @@ def bundle_cdhash(bundle: Path, run: Callable[..., proc.Result] = proc.run) -> s
     return m.group(1).lower() if m else None
 
 
-def verify_signature(bundle: Path, expected_cdhash: str, run: Callable[..., proc.Result] = proc.run) -> bool:
+def verify_signature(bundle: Path, expected_cdhash: str, run: Callable[..., proc.Result] | None = None) -> bool:
     """Run `codesign --verify --strict --deep` and match the bundle's CDHash against `expected_cdhash`."""
+    run_fn = run or proc.run
     want = expected_cdhash.strip().lower()
     if not _HEX_RE.fullmatch(want):
         return False
-    if not run([CODESIGN, "--verify", "--strict", "--deep", str(bundle)], timeout=30).ok:
+    if not run_fn([CODESIGN, "--verify", "--strict", "--deep", str(bundle)], timeout=30).ok:
         return False
-    actual = bundle_cdhash(bundle, run=run)
+    actual = bundle_cdhash(bundle, run=run_fn)
     return actual is not None and hmac.compare_digest(actual, want)
 
 

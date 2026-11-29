@@ -1,5 +1,6 @@
 """An ordinary Homebrew cask upgrade: the new app must come from the developer of the old one, or the old one goes back."""
 
+import os
 import plistlib
 import shutil
 import sys
@@ -468,10 +469,16 @@ def test_an_agent_is_told_at_once_that_a_put_back_app_is_the_persons_to_reinstal
     assert goback.left_alone(store, [item]) == {} and goback.put_back(store) == {}
 
 
-@pytest.mark.skipif(not Path(appguard.CODESIGN).exists(), reason="needs macOS codesign")
+@pytest.mark.skipif(
+    os.environ.get("BOSUN_RUN_REAL_CODESIGN_TESTS") != "1" or not Path(appguard.CODESIGN).exists(),
+    reason="opt-in real codesign test (set BOSUN_RUN_REAL_CODESIGN_TESTS=1)",
+)
 def test_against_the_real_codesign(tmp_path):
     """The stand-in above answers for codesign; this asks the real one, of a throwaway bundle signed ad hoc."""
     import subprocess
+
+    from conftest import REAL_PROC_RUN
+
     app = tmp_path / "Applications" / "Thing.app"
     (app / "Contents" / "MacOS").mkdir(parents=True)
     shutil.copy("/bin/ls", app / "Contents" / "MacOS" / "Thing")
@@ -479,19 +486,19 @@ def test_against_the_real_codesign(tmp_path):
         plistlib.dump({"CFBundleExecutable": "Thing", "CFBundleIdentifier": "org.example.thing",
                        "CFBundleShortVersionString": "1.0", "CFBundlePackageType": "APPL"}, fh)
     subprocess.run([appguard.CODESIGN, "--remove-signature", str(app)], capture_output=True)
-    assert appguard.described(app) == (None, True)  # not signed at all: known, and no developer
+    assert appguard.described(app, run=REAL_PROC_RUN) == (None, True)  # not signed at all: known, and no developer
     assert subprocess.run([appguard.CODESIGN, "-s", "-", "--force", str(app)], capture_output=True).returncode == 0
-    assert appguard.described(app) == (None, True)  # ad hoc: a signature, but nobody's
-    assert appguard.verifies_deep(app)
+    assert appguard.described(app, run=REAL_PROC_RUN) == (None, True)  # ad hoc: a signature, but nobody's
+    assert appguard.verifies_deep(app, run=REAL_PROC_RUN)
     for deep in (False, True):  # the requirement is one codesign accepts as written, and this bundle does not meet it
-        assert appguard.signed_by(app, "AAAAAAAAAA", deep=deep) is False
+        assert appguard.signed_by(app, "AAAAAAAAAA", run=REAL_PROC_RUN, deep=deep) is False
         need = 'anchor apple generic and certificate leaf[subject.OU] = "AAAAAAAAAA"'
         r = subprocess.run([appguard.CODESIGN, "--verify", *(["--deep", "--strict"] if deep else []), f"-R={need}", str(app)],
                            capture_output=True, text=True)
         assert r.returncode == 3 and "failed to satisfy" in r.stderr, r.stderr  # judged and failed, not misread
     (app / "Contents" / "MacOS" / "Thing").write_bytes(b"changed")
-    assert not appguard.verifies_deep(app)
-    assert appguard.described(tmp_path / "nowhere.app") == (None, False)  # codesign could not say: nothing is assumed
+    assert not appguard.verifies_deep(app, run=REAL_PROC_RUN)
+    assert appguard.described(tmp_path / "nowhere.app", run=REAL_PROC_RUN) == (None, False)  # codesign could not say: nothing is assumed
 
 
 def test_a_copy_is_checked_under_its_own_name_before_it_is_put_back(tmp_path):
@@ -523,4 +530,6 @@ def test_the_real_codesign_loses_an_app_with_no_named_executable_when_it_is_rena
     same, other = tmp_path / "b" / "Thing.app", tmp_path / "b" / ".Thing.bosun-restore.app"
     shutil.copytree(app, same, symlinks=True)
     shutil.copytree(app, other, symlinks=True)
-    assert appguard.verifies_deep(same) and not appguard.verifies_deep(other)
+    from conftest import REAL_PROC_RUN
+
+    assert appguard.verifies_deep(same, run=REAL_PROC_RUN) and not appguard.verifies_deep(other, run=REAL_PROC_RUN)

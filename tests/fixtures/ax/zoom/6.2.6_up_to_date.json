@@ -1,0 +1,63 @@
+{
+  "bundle_id": "us.zoom.xos",
+  "app_version": "6.2.6",
+  "menu_bar": [],
+  "windows": [
+    {
+      "id": "e1",
+      "role": "AXWindow",
+      "subrole": "AXDialog",
+      "title": "Software Update",
+      "identifier": "",
+      "value": "",
+      "enabled": true,
+      "actions": [],
+      "root": "windows",
+      "path": [
+        0
+      ],
+      "children": [
+        {
+          "id": "e2",
+          "role": "AXStaticText",
+          "subrole": "",
+          "title": "",
+          "identifier": "",
+          "value": "You are up to date",
+          "enabled": true,
+          "actions": [],
+          "root": "windows",
+          "path": [
+            0,
+            0
+          ],
+          "children": []
+        },
+        {
+          "id": "e3",
+          "role": "AXButton",
+          "subrole": "",
+          "title": "Close",
+          "identifier": "",
+          "value": "",
+          "enabled": true,
+          "actions": [
+            "AXPress"
+          ],
+          "root": "windows",
+          "path": [
+            0,
+            1
+          ],
+          "children": []
+        }
+      ]
+    }
+  ],
+  "sheets": [],
+  "menu_extras": [],
+  "has_password_field": false,
+  "has_modal": true,
+  "security_agent_active": false,
+  "truncated": false
+}

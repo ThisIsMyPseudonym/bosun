@@ -29,11 +29,12 @@ import pytest  # noqa: E402
 
 SESSION_KEY = "k" * 48
 
-from bosun import auth as _auth  # noqa: E402
+from bosun import auth as _auth, proc as _proc  # noqa: E402
 from bosun.automations import engine as _aengine  # noqa: E402
 from bosun.triage import worker as _tworker  # noqa: E402
 
 REAL_LOAD_KEY = _auth.load_key  # for the tests of the key file itself
+REAL_PROC_RUN = _proc.run  # for explicit temp-bundle codesign tests that opt in
 REAL_TRIAGER_RUN = _tworker.Triager.run  # for tests of the background triage loop itself
 REAL_AUTOMATOR_RUN = _aengine.Automator.run  # for tests of the background automations loop itself
 
@@ -73,11 +74,13 @@ def _no_real_lock_scan(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _no_notification_loop(monkeypatch):
+def _no_notification_loop(request, monkeypatch):
     """Every dashboard a test builds would start the notifier's loop, a daemon thread that outlives the test and
     ticks every two minutes: listing processes and reading apps while a later test has swapped proc.run for a
     recorder. Tests call Notifier.tick themselves (tests/test_notify.py)."""
     monkeypatch.setattr("bosun.notify.Notifier.run", lambda self, interval=0: None)
+    if request.path.name != "test_notify.py":
+        monkeypatch.setattr("bosun.notify.deliver", lambda note, url: False)
 
 
 @pytest.fixture(autouse=True)
@@ -117,3 +120,37 @@ def providers_ready(request, monkeypatch):
                         contract.ContractStatus(provider, "test", True, (), ""))
     monkeypatch.setattr(accounts, "installed", lambda: {p: f"/test/bin/{s.binary}" for p, s in CATALOG.items()})
     monkeypatch.setattr(run, "COOLDOWNS", limits.Cooldowns())
+
+
+@pytest.fixture(autouse=True)
+def _no_real_launch_relaunch_or_launchctl(monkeypatch):
+    """Fail fast if any test accidentally reaches real app launching, relaunch subprocesses, or launchctl."""
+    import functools
+    from pathlib import Path
+
+    from bosun import askpass, inapp, proc, relaunch
+
+    def _forbid(name: str):
+        def _boom(*args, **kwargs):
+            raise AssertionError(f"Tests must not invoke real {name}: {args!r}")
+        return _boom
+
+    real_proc_run = proc.run
+    forbidden_bins = frozenset({
+        "launchctl", "pkill", "pgrep", "killall", "taskkill", "tasklist",
+        "open", "ps", "osascript", "codesign", "spctl", "msupdate",
+    })
+
+    @functools.wraps(real_proc_run)
+    def _guarded_proc_run(argv, *args, **kwargs):
+        exe = Path(str(argv[0])).name if argv else ""
+        if exe in forbidden_bins:
+            raise AssertionError(f"Tests must not invoke real {exe}: {argv!r}")
+        return real_proc_run(argv, *args, **kwargs)
+
+    # askpass asks launchctl whether a GUI session could show a password dialog. Answer
+    # "Background" so no test can reach real launchctl or a password prompt on a desktop Mac.
+    monkeypatch.setattr(askpass, "_manager", lambda: "Background")
+    monkeypatch.setattr(inapp, "_default_launch_bg", _forbid("inapp._default_launch_bg"))
+    monkeypatch.setattr(relaunch, "_launch", _forbid("relaunch._launch"))
+    monkeypatch.setattr(proc, "run", _guarded_proc_run)

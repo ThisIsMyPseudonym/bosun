@@ -434,12 +434,32 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             log.exception("checking for staged app updates failed")
             return []
 
+    def _resolve_relaunch_bundle(app_id: str) -> Path | None:
+        known = _items_by_key()
+        for key in relaunch.APPS[app_id].item_keys:
+            item = known.get(key)
+            bundle = _app_bundle(item) if item else None
+            if bundle is not None and bundle.is_dir():
+                return bundle
+        fallback = appguard.bundle(relaunch.APPS[app_id].mac_bundle, home=Path.home())
+        return fallback if (fallback is not None and fallback.is_dir()) else None
+
     def _run_relaunch(app_id: str, job_id: int) -> None:
         job = store.job(job_id) or {}
         with trace.run("relaunch", subject=app_id, actor=job.get("actor") or None,
                        trace_id=job.get("trace_id") or None, parent=job.get("parent_trace", "")) as run:
             try:
-                ok, message = relaunch.relaunch(app_id)
+                if machine.IS_MAC:
+                    bundle_path = _resolve_relaunch_bundle(app_id)
+                    if bundle_path is None:
+                        ok, message = False, (
+                            f"Could not resolve an installed app bundle for {relaunch.APPS[app_id].name}; "
+                            "refusing to relaunch by process name."
+                        )
+                    else:
+                        ok, message = relaunch.relaunch(app_id, bundle_path=bundle_path)
+                else:
+                    ok, message = relaunch.relaunch(app_id)
             except Exception as exc:
                 log.exception("relaunch of %s failed", app_id)
                 ok, message = False, f"Relaunch failed: {exc}"
@@ -903,10 +923,10 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             raise Invalid("Microsoft apps update through Microsoft AutoUpdate (msupdate), not in-app UI automation")
         if cu_policy.is_apple_bundle(bundle_id):
             raise Invalid("Apple platform apps update through macOS Software Update")
-        if cu_policy.is_browser(bundle_id, str(item.get("kind") or "")):
-            raise Invalid("Browser in-app updates are not supported in this phase")
         plan = inapp.plan_for(bundle_id, is_sparkle=is_sparkle, kind=str(item.get("kind") or ""))
         if plan is None:
+            if cu_policy.is_browser(bundle_id, str(item.get("kind") or "")):
+                raise Invalid(f"Browser {item.get('name') or bundle_id} does not have a scripted Tier 1 update plan")
             raise Invalid(f"No scripted in-app update plan for {item.get('name') or bundle_id}")
         bundle = appguard.bundle(item.get("location") or "", home=Path.home())
         if bundle is None or not bundle.is_dir():
@@ -916,6 +936,12 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             why = aoffers._check_app_item_guards(store, body.key, when)
             if why is not None:
                 raise Forbidden(f"update_in_app refused for automation: {why}")
+        if cu_store.pending_verifications(store, bundle_id=bundle_id):
+            label = str(item.get("name") or bundle_id)
+            raise Conflict(
+                f"{label} is still waiting to verify an earlier update after your password; "
+                "wait for verification to finish before starting another"
+            )
         if cu_store.active_run(store) is not None or not inapp.try_acquire(
             {"item_key": body.key, "bundle_id": bundle_id, "app_name": str(item.get("name") or ""), "step": "starting"}
         ):

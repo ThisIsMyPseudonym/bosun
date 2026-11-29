@@ -14,8 +14,8 @@ from bosun.store import Store
 
 def test_migration_v16_tables_views_query_and_no_screenshot_columns(tmp_path):
     st = Store(tmp_path / "bosun.db")
-    assert migrations.latest_version() == 16
-    assert migrations.current_version(st._db) == 16
+    assert migrations.latest_version() == 17
+    assert migrations.current_version(st._db) == 17
     # Idempotent re-open
     assert migrations.migrate(sqlite3.connect(st.path), st.path) == []
 
@@ -157,30 +157,33 @@ def test_in_app_reader_filters_eligible_apps_and_respects_not_offered_and_mac_ga
                    updater="confirmed", updater_name="the app's own update feed")
     word = Item(Source.MAC_APP, "com.microsoft.Word", "Microsoft Word", "16.80", "16.81",
                 location="/Applications/Microsoft Word.app", self_updates=True)
+    vivaldi = Item(Source.MAC_APP, "com.vivaldi.Vivaldi", "Vivaldi", "7.0", "7.1",
+                   location="/Applications/Vivaldi.app", self_updates=True, kind="browser")
     chrome = Item(Source.MAC_APP, "com.google.Chrome", "Google Chrome", "130.0", "131.0",
                   location="/Applications/Google Chrome.app", self_updates=True, kind="browser")
     not_self = Item(Source.MAC_APP, "com.example.manual", "Manual", "1.0", "2.0",
                     location="/Applications/Manual.app", self_updates=False)
     held_snap = Item(Source.MAC_APP, "com.hnc.Discord", "Discord", "0.0.340", "0.0.345",
                      location="/Applications/Discord.app", self_updates=True, updater="not_offered")
-    st.save_snapshot([item_to_dict(i) for i in (slack, sparkle, word, chrome, not_self, held_snap)], [])
+    st.save_snapshot([item_to_dict(i) for i in (slack, sparkle, word, vivaldi, chrome, not_self, held_snap)], [])
 
     # Off macOS -> empty
     monkeypatch.setattr(machine, "IS_MAC", False)
     assert cu_store.in_app_reader(st, now=now) == ()
 
-    # On macOS -> Slack and SparkleApp only (no MAU, no browser, no non-self-updating, no not_offered)
+    # On macOS -> Slack, SparkleApp, and Chrome (no MAU, no unsupported browser, no non-self-updating, no not_offered)
     monkeypatch.setattr(machine, "IS_MAC", True)
     events = cu_store.in_app_reader(st, now=now)
     by_bid = {ev.bundle_id: ev for ev in events}
-    assert set(by_bid) == {"com.tinyspeck.slackmacgap", "com.example.sparkleapp"}
+    assert set(by_bid) == {"com.tinyspeck.slackmacgap", "com.example.sparkleapp", "com.google.Chrome"}
     assert by_bid["com.tinyspeck.slackmacgap"].item_key == slack.key
     assert by_bid["com.tinyspeck.slackmacgap"].version == "4.41.0"
+    assert by_bid["com.google.Chrome"].app == "chrome"
 
     # Recording a not_offered verdict hides Slack for 4.41.0
     cu_store.record_verdict(st, "com.tinyspeck.slackmacgap", "4.40.0", "4.41.0", "not_offered", now=now)
     events2 = cu_store.in_app_reader(st, now=now + 60.0)
-    assert {ev.bundle_id for ev in events2} == {"com.example.sparkleapp"}
+    assert {ev.bundle_id for ev in events2} == {"com.example.sparkleapp", "com.google.Chrome"}
 
 
 def test_crash_recovery_runs_after_check_on_changed_bundle_and_respects_running_state(tmp_path, monkeypatch):

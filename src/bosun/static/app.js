@@ -207,7 +207,7 @@ MC.actions = {
   async relaunch(r) {
     if (!confirm(`Restart ${r.name} to finish its update?
 
-It closes and reopens with your tabs. Text typed into a form that isn't saved may be lost.`)) return;
+It closes and reopens. Text typed into a form that isn't saved may be lost.`)) return;
     try { await api("/api/relaunch", { method: "POST", body: JSON.stringify({ app: r.app }) }); }
     catch (e) { banner(`Could not relaunch: ${e.message}`); }
     await loadJobs(); MC.render();

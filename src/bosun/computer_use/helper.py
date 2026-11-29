@@ -128,7 +128,7 @@ def _make_call_dir() -> tuple[Path, Path]:
     raise HelperError("could not allocate a unique socket directory")
 
 
-def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) -> tuple[str, str]:
+def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None, *, reason: str = "") -> tuple[str, str]:
     """Validate target bundle identifier and path for non-`trusted` verbs (matches Swift target policy)."""
     if verb == "trusted":
         return "", ""
@@ -137,7 +137,7 @@ def _validate_target(verb: str, bundle_id: str, bundle_path: Path | str | None) 
         raise HelperError(f"verb {verb!r} requires a target bundle_id")
     if policy.is_apple_bundle(clean_id):
         raise HelperError(f"refusing to target Apple platform app: {clean_id!r}")
-    if policy.is_browser(clean_id):
+    if policy.is_browser(clean_id) and not policy.browser_allowed_for_reason(clean_id, reason):
         raise HelperError(f"refusing to target browser: {clean_id!r}")
     resolved = appguard.bundle(str(bundle_path or ""))
     if resolved is None:
@@ -262,7 +262,7 @@ def open_session(
     bundle_path: Path | str,
     reason: str = "in_app_update",
     helper_app: Path | None = None,
-    run: RunFn = proc.run,
+    run: RunFn | None = None,
     timeout: float = DEFAULT_SESSION_TIMEOUT_S,
     verify_peer: PeerCheck = protocol.check_peer_uid,
     expected_pid: ExpectedPid = None,
@@ -271,7 +271,7 @@ def open_session(
     if reason not in protocol.ALLOWED_REASONS:
         raise ValueError(f"unsupported confirmation reason: {reason!r}")
     app = _resolve_helper_app(data_dir, helper_app)
-    clean_id, clean_path = _validate_target("begin", bundle_id, bundle_path)
+    clean_id, clean_path = _validate_target("begin", bundle_id, bundle_path, reason=reason)
     call_dir, sock_path = _make_call_dir()
     return HelperSession(
         data_dir=data_dir,
@@ -281,7 +281,7 @@ def open_session(
         reason=reason,
         call_dir=call_dir,
         sock_path=sock_path,
-        run=run,
+        run=run or proc.run,
         timeout=timeout,
         verify_peer=verify_peer,
         expected_pid=expected_pid,
@@ -297,13 +297,14 @@ def call(
     params: Mapping[str, Any] | None = None,
     reason: str = "in_app_update",
     helper_app: Path | None = None,
-    run: RunFn = proc.run,
+    run: RunFn | None = None,
     retries: int = DEFAULT_RETRIES,
     timeout: float = DEFAULT_TIMEOUT_S,
     verify_peer: PeerCheck = protocol.check_peer_uid,
     expected_pid: ExpectedPid = None,
 ) -> dict[str, Any]:
     """Run `trusted` standalone, or run a target-app verb inside a confirmed `begin`..`end` session."""
+    run_fn = run or proc.run
     if not machine.IS_MAC:
         raise HelperUnavailable(policy.MAC_ONLY_MSG)
     if verb not in protocol.ALLOWED_VERBS:
@@ -312,7 +313,7 @@ def call(
         raise ValueError("use open_session() to manage begin/end session lifecycle")
     if verb == "trusted":
         app = _resolve_helper_app(data_dir, helper_app)
-        return _call_trusted(data_dir, app, params, run, timeout, verify_peer, expected_pid)
+        return _call_trusted(data_dir, app, params, run_fn, timeout, verify_peer, expected_pid)
     with open_session(
         data_dir,
         bundle_id=bundle_id,

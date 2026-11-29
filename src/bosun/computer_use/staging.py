@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -57,9 +57,10 @@ def stage_before_copy(
     team: str,
     authority: str,
     deep_passed: bool,
-    run: RunFn = proc.run,
+    run: RunFn | None = None,
 ) -> Path:
     """Clone `path` into `<kept_root>/.in-app-staging/<bundle_id>-<tok>/<Name>.app` without touching Go back."""
+    run_fn = run or proc.run
     clean_id = appguard._name(bundle_id, "bundle id")
     base = kept_root / STAGING_DIR
     base.mkdir(parents=True, exist_ok=True)
@@ -67,7 +68,7 @@ def stage_before_copy(
     slot.mkdir(parents=True, exist_ok=True)
     dest = slot / path.name
     try:
-        appguard._copy(path, dest, run)
+        appguard._copy(path, dest, run_fn)
         (slot / appguard.ORIGIN).write_text(str(path), encoding="utf-8")
         _write_meta(
             slot / META_FILE,
@@ -94,6 +95,11 @@ def is_staged(copy: Path | None) -> bool:
     if copy is None:
         return False
     return copy.parent.parent.name == STAGING_DIR
+
+
+def slot_name(copy: Path | None) -> str:
+    """Return the staging slot folder name (`<bundle_id>-<tok>`) for a staged copy, or ''."""
+    return copy.parent.name if copy is not None and is_staged(copy) else ""
 
 
 def discard_copy(copy: Path | None) -> None:
@@ -166,6 +172,33 @@ def _parse_slot(slot: Path, bundle_id: str) -> StagedMeta | None:
     )
 
 
+def load_staged_slot(kept_root: Path, bundle_id: str, slot_token: str) -> StagedMeta | None:
+    """Load the exact staged before-copy slot identified by `slot_token` (never falls back to another slot)."""
+    token = (slot_token or "").strip()
+    if (
+        not token
+        or "/" in token
+        or "\\" in token
+        or ".." in token
+        or not appguard._ID.fullmatch(bundle_id or "")
+        or not token.startswith(f"{bundle_id}-")
+    ):
+        return None
+    base = kept_root / STAGING_DIR
+    if base.is_symlink() or not base.is_dir():
+        return None
+    return _parse_slot(base / token, bundle_id)
+
+
+def count_staged(kept_root: Path, bundle_id: str) -> int:
+    """How many readable staged slots exist for `bundle_id`."""
+    base = kept_root / STAGING_DIR
+    if base.is_symlink() or not base.is_dir() or not appguard._ID.fullmatch(bundle_id or ""):
+        return 0
+    slots = (p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith(f"{bundle_id}-"))
+    return sum(1 for slot in slots if _parse_slot(slot, bundle_id) is not None)
+
+
 def find_staged(kept_root: Path, bundle_id: str) -> StagedMeta | None:
     """Return the newest staged before-copy metadata for `bundle_id`, if one exists (for crash recovery)."""
     base = kept_root / STAGING_DIR
@@ -181,3 +214,33 @@ def find_staged(kept_root: Path, bundle_id: str) -> StagedMeta | None:
         if meta is not None:
             return meta
     return None
+
+
+def prune_expired_staging(
+    kept_root: Path,
+    *,
+    max_age_s: float,
+    now: float,
+    protected_slots: Collection[str] = (),
+    protected_bundles: Collection[str] = (),
+) -> int:
+    """Remove expired staging slots older than `max_age_s`, never touching slots protected by live/pending rows."""
+    base = kept_root / STAGING_DIR
+    if base.is_symlink() or not base.is_dir():
+        return 0
+    keep_slots = frozenset(s for s in protected_slots if s)
+    keep_prefixes = tuple(f"{b}-" for b in protected_bundles if b)
+    removed = 0
+    for slot in list(base.iterdir()):
+        if slot.is_symlink() or not slot.is_dir():
+            continue
+        if slot.name in keep_slots or (keep_prefixes and slot.name.startswith(keep_prefixes)):
+            continue
+        try:
+            age = now - slot.stat().st_mtime
+        except OSError:
+            continue
+        if age >= max_age_s:
+            shutil.rmtree(slot, ignore_errors=True)
+            removed += 1
+    return removed

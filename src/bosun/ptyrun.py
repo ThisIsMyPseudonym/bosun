@@ -73,6 +73,14 @@ class Outcome:
         return plain(self.raw)
 
 
+def _fd_ready(fd: int, timeout_s: float) -> bool:
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return bool(poller.poll(int(timeout_s * 1000)))
+    return bool(select.select([fd], [], [], timeout_s)[0])
+
+
 class Session:
     """One running command. `run()` blocks until it has ended; `write`, `stop` and `hidden` are for other threads."""
 
@@ -153,7 +161,7 @@ class Session:
         ended, kill_at, quiet_since = "exit", None, None
         while True:
             try:
-                ready = select.select([master], [], [], TICK_S)[0]
+                ready = _fd_ready(master, TICK_S)
                 chunk = os.read(master, 65536) if ready else None
             except OSError:  # EIO: the other end closed
                 chunk = b""

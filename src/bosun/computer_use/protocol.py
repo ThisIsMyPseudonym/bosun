@@ -35,12 +35,16 @@ SESSION_VERBS: frozenset[str] = frozenset({
 # Keep identical to BosunHelper's `allowedVerbs`; `screenshot` is deferred to phase 6.
 ALLOWED_VERBS: frozenset[str] = frozenset({"trusted", "begin", "end"}) | SESSION_VERBS
 
-# Fixed reason codes accepted by `begin` (keep identical to BosunHelper's `SessionReason`).
-ALLOWED_REASONS: frozenset[str] = frozenset({
+# Scripted Tier 1 update reasons (keep identical to BosunHelper's `SessionReason.isTier1Update`).
+TIER1_REASONS: frozenset[str] = frozenset({
     "in_app_update",
     "agent_in_app_update",
     "assistant_in_app_update",
     "offer_in_app_update",
+})
+
+# Fixed reason codes accepted by `begin` (keep identical to BosunHelper's `SessionReason`).
+ALLOWED_REASONS: frozenset[str] = TIER1_REASONS | frozenset({
     "ai_in_app_update",
     "record_tree",
 })

@@ -1,0 +1,236 @@
+"""Phase 4 coverage & integration tests: MENUS completeness, modals, direct menus, Chromium edge cases, and server."""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from conftest import signed_in
+
+from bosun import appguard, appupdaters, askpass, inapp, machine, proc, relaunch
+from bosun.computer_use import helper as cu_helper, policy as cu_policy, protocol as cu_proto, store as cu_store
+from bosun.computer_use.plans import (
+    CHROMIUM_PLAN, DOCKER_PLAN, FIREFOX_PLAN, SPARKLE_PLAN, SPOTIFY_PLAN,
+    SQUIRREL_PLAN, ZOOM_PLAN, Plan, Step, match_step, plan_for,
+)
+from bosun.computer_use.tree import AxTree
+from bosun.config import load_settings
+from bosun.models import Item, Source
+from bosun.serialize import item_to_dict
+from bosun.server import create_app
+from bosun.store import Store
+from test_computer_use_phase4_plans import TEAM_A, _FakeSession, _chrome_item, _fx, _make_app, _make_clock, _make_env
+
+TOKEN = "t" * 32
+BASE = "http://127.0.0.1:8787"
+H = {"x-bosun-token": TOKEN}
+
+
+def test_every_bundle_id_in_appupdaters_menus_resolves_to_a_bounded_tier1_plan():
+    expected_families = {
+        "com.google.Chrome": "chromium",
+        "com.brave.Browser": "chromium",
+        "org.mozilla.firefox": "firefox",
+        "us.zoom.xos": "zoom",
+        "com.docker.docker": "docker",
+        "com.spotify.client": "spotify",
+        "com.tinyspeck.slackmacgap": "squirrel",
+        "com.hnc.Discord": "squirrel",
+        "com.todesktop.230313mzl4w4u92": "squirrel",
+        "com.anthropic.claudefordesktop": "squirrel",
+        "com.microsoft.VSCode": "squirrel",
+    }
+    assert set(appupdaters.MENUS) == set(expected_families)
+    for bundle_id in appupdaters.MENUS:
+        plan = plan_for(bundle_id)
+        assert isinstance(plan, Plan) and plan.family == expected_families[bundle_id]
+        assert 1 <= len(plan.steps) <= 6 and 0 < plan.timeout_s <= 600.0
+        assert cu_policy.app_slug(bundle_id) != ""
+        for step in plan.steps:
+            assert isinstance(step, Step) and 0 < step.timeout_s <= plan.timeout_s
+    all_plans = (SPARKLE_PLAN, SQUIRREL_PLAN, CHROMIUM_PLAN, FIREFOX_PLAN, ZOOM_PLAN, DOCKER_PLAN, SPOTIFY_PLAN)
+    assert len({p.family for p in all_plans}) == 7
+
+
+def test_modal_open_missing_element_and_browser_tier2_split_for_phase4_families():
+    cases = [
+        ("com.google.Chrome", "Chrome", "About Google Chrome", True, CHROMIUM_PLAN),
+        ("com.brave.Browser", "Brave", "About Brave", True, CHROMIUM_PLAN),
+        ("org.mozilla.firefox", "Firefox", "About Firefox", True, FIREFOX_PLAN),
+        ("us.zoom.xos", "zoom.us", "Check for Updates…", False, ZOOM_PLAN),
+        ("com.docker.docker", "Docker Desktop", "Check for Updates", False, DOCKER_PLAN),
+        ("com.spotify.client", "Spotify", "About Spotify", False, SPOTIFY_PLAN),
+    ]
+    for bid, root_title, menu_title, is_browser, plan in cases:
+        step0 = plan.steps[0]
+        section_key = "menu_extras" if step0.section == "menu_extras" else "menu_bar"
+        modal_tree = AxTree.from_dict({
+            "bundle_id": bid, "app_version": "1.0.0",
+            section_key: [{
+                "id": "e1", "role": "AXMenuBarItem", "title": root_title, "enabled": True, "root": section_key, "path": [0],
+                "children": [{"id": "e2", "role": "AXMenuItem", "title": menu_title, "enabled": False, "root": section_key, "path": [0, 0]}],
+            }],
+            "sheets": [{"id": "e3", "role": "AXSheet", "title": "Save changes?", "root": "sheets", "path": [0]}],
+            "has_modal": True,
+        })
+        assert match_step(modal_tree, step0).outcome == "modal_blocked", bid
+        assert match_step(AxTree.from_dict({"bundle_id": bid, "app_version": "1.0.0", "windows": []}), step0).outcome == "missing", bid
+        assert cu_policy.is_browser(bid) is is_browser, bid
+
+
+def test_direct_menu_fallback_for_zoom_roots(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    z_bundle = _make_app(apps_dir / "zoom.us.app", bundle_id="us.zoom.xos", version="6.2.6", name="Zoom Workplace")
+    run_z, kill_z, _ = _make_env({"default": TEAM_A}, {1000: f"{z_bundle}/Contents/MacOS/zoom.us"})
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_z)
+    zoom_menus: list[dict[str, Any]] = []
+
+    class _ZoomDirectMenu(_FakeSession):
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            p = dict(params or {})
+            if verb == "menu":
+                zoom_menus.append(p)
+                return {"ok": True} if p.get("titles") == ["zoom.us", "Check for Updates…"] else {"ok": False, "error": "menu_item_not_found"}
+            return super().call(verb, params=params, **kw)
+
+    out_z = inapp.run_tier1(
+        Store(tmp_path / "zd.db"), tmp_path / "zdir",
+        {
+            "key": "mac-app:us.zoom.xos", "source": "mac-app", "package_id": "us.zoom.xos",
+            "name": "Zoom Workplace", "installed": "6.2.6", "available": "6.2.10", "location": str(z_bundle), "self_updates": True,
+        },
+        open_session_fn=lambda *a, **kw: _ZoomDirectMenu([{"ok": True, "bundle_id": "us.zoom.xos", "windows": []}, _fx("zoom/6.2.6_up_to_date.json")]),
+        run_cmd=run_z, pause=lambda _s: None,
+    )
+    assert out_z.status == "not_offered"
+    assert any(m.get("titles") == ["zoom.us", "Check for Updates…"] for m in zoom_menus)
+
+
+def test_direct_menu_fallback_for_docker_menu_extras(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    d_bundle = _make_app(apps_dir / "Docker.app", bundle_id="com.docker.docker", version="4.36.0", name="Docker Desktop")
+    run_d, kill_d, _ = _make_env({"default": TEAM_A}, {1001: f"{d_bundle}/Contents/MacOS/Docker"})
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_d)
+    docker_menus: list[dict[str, Any]] = []
+
+    class _DockerDirectExtras(_FakeSession):
+        def call(self, verb: str, *, params=None, **kw) -> dict[str, Any]:
+            p = dict(params or {})
+            if verb == "menu":
+                docker_menus.append(p)
+                ok = p.get("extras") is True and p.get("titles") == ["Docker Desktop", "Check for Updates"]
+                return {"ok": True} if ok else {"ok": False, "error": "menu_item_not_found"}
+            return super().call(verb, params=params, **kw)
+
+    out_d = inapp.run_tier1(
+        Store(tmp_path / "dd.db"), tmp_path / "ddir",
+        {
+            "key": "mac-app:com.docker.docker", "source": "mac-app", "package_id": "com.docker.docker",
+            "name": "Docker Desktop", "installed": "4.36.0", "available": "4.37.0", "location": str(d_bundle), "self_updates": True,
+        },
+        open_session_fn=lambda *a, **kw: _DockerDirectExtras([{"ok": True, "bundle_id": "com.docker.docker", "windows": []}, _fx("docker/4.36.0_up_to_date.json")]),
+        run_cmd=run_d, pause=lambda _s: None,
+    )
+    assert out_d.status == "not_offered"
+    assert docker_menus and docker_menus[0]["extras"] is True and docker_menus[0]["activate"] is False
+
+
+def test_chromium_relaunch_stuck_timeout_and_tree_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    chrome_bundle = _make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0.6778.85")
+    run_c, kill_c, _ = _make_env({"default": TEAM_A}, {1000: f"{chrome_bundle}/Contents/MacOS/Google Chrome"})
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_c)
+    item_c = _chrome_item(chrome_bundle)
+    clock1, pause1 = _make_clock(1.0)
+
+    out_stuck = inapp.run_tier1(
+        Store(tmp_path / "cs1.db"), tmp_path / "cd1", item_c,
+        open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json")]),
+        run_cmd=run_c, staged_fn=lambda *a: "131.0.6778.90",
+        relaunch_fn=lambda *a, **kw: (False, "Google Chrome didn't close; close it yourself."),
+        pause=pause1, clock=clock1,
+    )
+    assert out_stuck.status == "stopped" and "didn't close" in out_stuck.reason
+
+    # Unstable staged version past overall_deadline -> failed timeout
+    clock2, pause2 = _make_clock(400.0)
+    seq = iter(["131.0.1", "131.0.2", "131.0.3", "131.0.4"])
+    out_to = inapp.run_tier1(
+        Store(tmp_path / "cs2.db"), tmp_path / "cd2", item_c,
+        open_session_fn=lambda *a, **kw: _FakeSession([_fx("chromium/131.0.6778.85_before.json"), _fx("chromium/131.0.6778.85_offered.json")]),
+        run_cmd=run_c, staged_fn=lambda *a: next(seq, "131.0.5"), relaunch_fn=lambda *a, **kw: (True, ""),
+        pause=pause2, clock=clock2,
+    )
+    assert out_to.status == "failed" and out_to.step == "wait_staged" and "timed out" in out_to.reason.lower()
+
+    out_err = inapp.run_tier1(
+        Store(tmp_path / "cs3.db"), tmp_path / "cd3", item_c,
+        open_session_fn=lambda *a, **kw: _FakeSession([
+            _fx("chromium/131.0.6778.85_before.json"), {"ok": False, "error": "app_not_running", "message": "Chrome closed"},
+        ]),
+        run_cmd=run_c, staged_fn=lambda *a: None, relaunch_fn=lambda *a, **kw: (True, ""), pause=lambda _s: None,
+    )
+    assert out_err.status == "failed" and out_err.step == "wait_staged"
+
+
+def test_default_staged_and_relaunch_helpers(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    chrome_bundle = _make_app(tmp_path / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0.6778.85")
+    seen_staged: list[str] = []
+    monkeypatch.setattr(relaunch, "staged", lambda app: seen_staged.append(app.mac_bundle) or "131.0.6778.90")
+    assert inapp._default_staged("chrome", chrome_bundle) == "131.0.6778.90"
+    assert inapp._default_staged("unknown", chrome_bundle) is None
+    assert seen_staged == [str(chrome_bundle)]
+
+    seen_launch_bundles: list[str] = []
+    monkeypatch.setattr(relaunch, "_running", lambda _app: False)
+    monkeypatch.setattr(relaunch, "_launch", lambda app: seen_launch_bundles.append(app.mac_bundle))
+    ok_rel, msg_rel = inapp._default_relaunch("chrome", chrome_bundle, verify_fn=lambda _p: "")
+    assert ok_rel is True and "reopened" in msg_rel and seen_launch_bundles == [str(chrome_bundle)]
+
+
+def test_update_in_app_http_accepts_all_phase4_apps_and_helper_allows_tier1_browsers(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    monkeypatch.setattr(askpass, "_manager", lambda: "Background")
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    bundles = {
+        "chrome": (_make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0"), "com.google.Chrome", "Google Chrome", "browser", "chromium"),
+        "brave": (_make_app(apps_dir / "Brave Browser.app", bundle_id="com.brave.Browser", version="132.0"), "com.brave.Browser", "Brave Browser", "browser", "chromium"),
+        "firefox": (_make_app(apps_dir / "Firefox.app", bundle_id="org.mozilla.firefox", version="133.0"), "org.mozilla.firefox", "Firefox", "browser", "firefox"),
+        "zoom": (_make_app(apps_dir / "zoom.us.app", bundle_id="us.zoom.xos", version="6.2.6"), "us.zoom.xos", "Zoom", "app", "zoom"),
+        "docker": (_make_app(apps_dir / "Docker.app", bundle_id="com.docker.docker", version="4.36.0"), "com.docker.docker", "Docker Desktop", "app", "docker"),
+        "spotify": (_make_app(apps_dir / "Spotify.app", bundle_id="com.spotify.client", version="1.2.50"), "com.spotify.client", "Spotify", "app", "spotify"),
+    }
+    st = Store(tmp_path / "bosun.db")
+    st.save_snapshot([item_to_dict(Item(Source.MAC_APP, bid, name, "1.0", "2.0", location=str(p), self_updates=True, kind=k))
+                      for p, bid, name, k, _ in bundles.values()], [])
+    user = TestClient(create_app(load_settings(), st, TOKEN), base_url=BASE, cookies=signed_in())
+    done = threading.Event()
+
+    def fake_run(store, data_dir, item, *, actor="user", trace_id=None, run_id=None, lock_held=False, **kw):
+        if run_id is not None:
+            cu_store.finish_run(store, run_id, status="stopped", step="open_about", reason="stub")
+        inapp.release_lock()
+        done.set()
+        return inapp.RunOutcome(False, "stopped", run_id or 1, trace_id or "t" * 32, "stub", "open_about", "1.0", "1.0", False, "stub")
+
+    monkeypatch.setattr(inapp, "run_tier1", fake_run)
+    for _slug, (_p, bid, _n, _k, want_plan) in bundles.items():
+        done.clear()
+        r = user.post("/api/in-app/update", json={"key": f"mac-app:{bid}"}, headers=H)
+        assert r.status_code == 202 and r.json()["plan"] == want_plan and done.wait(timeout=3.0)
+    for bid in ("com.google.Chrome", "com.brave.Browser", "org.mozilla.firefox"):
+        assert all(cu_policy.browser_allowed_for_reason(bid, r) for r in cu_proto.TIER1_REASONS)
+        assert not any(cu_policy.browser_allowed_for_reason(bid, r) for r in ("record_tree", "ai_in_app_update"))
+    clean_id, clean_path = cu_helper._validate_target("begin", "com.google.Chrome", bundles["chrome"][0], reason="in_app_update")
+    assert clean_id == "com.google.Chrome" and clean_path == str(bundles["chrome"][0].resolve())
+    assert proc.Result(("ok",), 0, "", "").ok

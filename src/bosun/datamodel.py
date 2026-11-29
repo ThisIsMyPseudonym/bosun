@@ -138,7 +138,7 @@ VIEWS: dict[str, tuple[str, dict[str, str], str]] = {
         "Bosun put the kept copy back. Text only; no screenshots are ever stored.",
         {"tier": "1 = scripted Tier 1 plan, 2 = scoped agent fallback.",
          "plan": "Plan family name (e.g. sparkle, squirrel).",
-         "status": "running, ok, not_offered, cancelled, stopped, failed, restored or interrupted.",
+         "status": "running, ok, not_offered, no_update_staged, pending_verify, cancelled, stopped, failed, restored or interrupted.",
          "step": "Current or last plan step name.",
          "restored": "1 = Bosun put the earlier kept copy back after a failure or signer mismatch.",
          "actor": "Who started the run (user, agent:<name>, automation:<id>, assistant)."},

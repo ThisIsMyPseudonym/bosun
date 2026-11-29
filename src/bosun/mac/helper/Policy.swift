@@ -13,6 +13,15 @@ enum SessionReason: String {
     case offerInAppUpdate = "offer_in_app_update"
     case aiInAppUpdate = "ai_in_app_update"
     case recordTree = "record_tree"
+
+    var isTier1Update: Bool {
+        switch self {
+        case .inAppUpdate, .agentInAppUpdate, .assistantInAppUpdate, .offerInAppUpdate:
+            return true
+        case .aiInAppUpdate, .recordTree:
+            return false
+        }
+    }
 }
 
 // Keep identical to `policy.BROWSER_BUNDLE_IDS` in Python (lowercased for case-insensitive matching).
@@ -46,6 +55,18 @@ let browserBundleIds: Set<String> = [
     "com.duckduckgo.macos.browser",
     "net.waterfox.waterfox",
 ]
+
+// Browsers permitted ONLY for scripted Tier 1 update reasons (never record_tree or ai_in_app_update).
+// Keep identical to `policy.TIER1_BROWSER_BUNDLE_IDS` in Python (lowercased).
+let tier1BrowserBundleIds: Set<String> = [
+    "com.google.chrome",
+    "com.brave.browser",
+    "org.mozilla.firefox",
+]
+
+func isBrowserBundle(_ bundleId: String) -> Bool {
+    browserBundleIds.contains(bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+}
 
 // Roles whose AXValue must never be read or returned (mirrors Python tree.REDACTED_VALUE_ROLES).
 let redactedValueRoles: Set<String> = [
@@ -139,14 +160,10 @@ func sanitizeDisplayName(_ raw: String, maxScalars: Int = maxDisplayNameScalars)
     var pendingSpace = false
     for scalar in raw.unicodeScalars {
         if isDisplayWhitespace(scalar) {
-            if !out.isEmpty {
-                pendingSpace = true
-            }
+            if !out.isEmpty { pendingSpace = true }
             continue
         }
-        guard isAllowedDisplayScalar(scalar) else {
-            continue
-        }
+        guard isAllowedDisplayScalar(scalar) else { continue }
         if pendingSpace {
             if out.count >= maxScalars { break }
             out.append(" ")
@@ -176,18 +193,7 @@ func resolveAppDisplayName(bundlePath: String, bundleId: String) -> String {
     return cleanId.isEmpty ? "this app" : cleanId
 }
 
-func validateTarget(bundleId: String, bundlePath: String) -> String? {
-    let cleanId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, cleanId == bundleId else {
-        return "Target bundle_id is empty or invalid"
-    }
-    let lowerId = cleanId.lowercased()
-    if lowerId.hasPrefix("com.apple.") {
-        return "Refusing to target Apple platform app: \(cleanId)"
-    }
-    if browserBundleIds.contains(lowerId) {
-        return "Refusing to target browser: \(cleanId)"
-    }
+private func validateBundleOnDisk(cleanId: String, bundlePath: String) -> String? {
     guard bundlePath.hasPrefix("/"),
           !bundlePath.contains("/../"),
           !bundlePath.hasSuffix("/.."),
@@ -200,24 +206,16 @@ func validateTarget(bundleId: String, bundlePath: String) -> String? {
     }
     let url = URL(fileURLWithPath: bundlePath).standardizedFileURL
     let std = url.path
-    guard std.hasSuffix(".app") else {
-        return "Target bundle path must end with .app"
-    }
+    guard std.hasSuffix(".app") else { return "Target bundle path must end with .app" }
     let allowedParents = allowedApplicationsParents()
-    let parent = url.deletingLastPathComponent().path
-    guard allowedParents.contains(parent) else {
+    guard allowedParents.contains(url.deletingLastPathComponent().path) else {
         return "Target bundle must be directly under /Applications or ~/Applications"
     }
     var st = stat()
-    guard lstat(std, &st) == 0 else {
-        return "Target bundle does not exist on disk"
-    }
-    guard (st.st_mode & S_IFMT) == S_IFDIR else {
-        return "Target bundle must be a real directory, not a symlink"
-    }
+    guard lstat(std, &st) == 0 else { return "Target bundle does not exist on disk" }
+    guard (st.st_mode & S_IFMT) == S_IFDIR else { return "Target bundle must be a real directory, not a symlink" }
     let resolved = url.resolvingSymlinksInPath().standardizedFileURL
-    let resParent = resolved.deletingLastPathComponent().path
-    guard allowedParents.contains(resParent) else {
+    guard allowedParents.contains(resolved.deletingLastPathComponent().path) else {
         return "Resolved target bundle escapes Applications"
     }
     guard let info = readBundleInfoPlist(bundleURL: resolved) else {
@@ -226,14 +224,29 @@ func validateTarget(bundleId: String, bundlePath: String) -> String? {
     guard let diskId = info["CFBundleIdentifier"] as? String, !diskId.isEmpty else {
         return "Target bundle Info.plist is missing CFBundleIdentifier"
     }
-    guard diskId == cleanId else {
-        return "Target bundle_id does not match Info.plist CFBundleIdentifier"
-    }
+    guard diskId == cleanId else { return "Target bundle_id does not match Info.plist CFBundleIdentifier" }
     return nil
 }
 
-func targetApps(bundleId: String, bundlePath: String, pinnedPids: Set<pid_t> = []) -> [NSRunningApplication] {
-    guard validateTarget(bundleId: bundleId, bundlePath: bundlePath) == nil else { return [] }
+func validateTarget(bundleId: String, bundlePath: String, reason: SessionReason? = nil) -> String? {
+    let cleanId = bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanId.isEmpty, cleanId == bundleId else {
+        return "Target bundle_id is empty or invalid"
+    }
+    let lowerId = cleanId.lowercased()
+    if lowerId.hasPrefix("com.apple.") {
+        return "Refusing to target Apple platform app: \(cleanId)"
+    }
+    if browserBundleIds.contains(lowerId) {
+        guard let r = reason, r.isTier1Update, tier1BrowserBundleIds.contains(lowerId) else {
+            return "Refusing to target browser: \(cleanId)"
+        }
+    }
+    return validateBundleOnDisk(cleanId: cleanId, bundlePath: bundlePath)
+}
+
+func targetApps(bundleId: String, bundlePath: String, pinnedPids: Set<pid_t> = [], reason: SessionReason? = nil) -> [NSRunningApplication] {
+    guard validateTarget(bundleId: bundleId, bundlePath: bundlePath, reason: reason) == nil else { return [] }
     let resolvedBundle = URL(fileURLWithPath: bundlePath).resolvingSymlinksInPath().standardizedFileURL.path
     let prefix = resolvedBundle.hasSuffix("/") ? resolvedBundle : resolvedBundle + "/"
     return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).filter { app in
@@ -279,9 +292,10 @@ func resolveRepinnedPids(
     currentPinnedPids: Set<pid_t>,
     pinnedExecutablePath: String?,
     pidAlive: (pid_t) -> Bool,
-    candidates: [CandidateProcess]
+    candidates: [CandidateProcess],
+    reason: SessionReason? = nil
 ) -> (pids: Set<pid_t>, executablePath: String?) {
-    guard validateTarget(bundleId: sessionBundleId, bundlePath: sessionBundlePath) == nil else {
+    guard validateTarget(bundleId: sessionBundleId, bundlePath: sessionBundlePath, reason: reason) == nil else {
         return ([], pinnedExecutablePath)
     }
     if !currentPinnedPids.filter(pidAlive).isEmpty {
@@ -289,8 +303,6 @@ func resolveRepinnedPids(
     }
     let resolvedBundle = URL(fileURLWithPath: sessionBundlePath).resolvingSymlinksInPath().standardizedFileURL.path
     let prefix = resolvedBundle.hasSuffix("/") ? resolvedBundle : resolvedBundle + "/"
-    // Compare resolved paths on both sides: a pinned path under a symlinked folder (/var, a linked home)
-    // must still match the same executable as the system reports it.
     let wantExec = (pinnedExecutablePath ?? expectedExecutablePath(bundlePath: resolvedBundle)).map {
         URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
     }
@@ -300,10 +312,7 @@ func resolveRepinnedPids(
         guard candBundle == resolvedBundle else { return false }
         let candExec = URL(fileURLWithPath: cand.executablePath).resolvingSymlinksInPath().standardizedFileURL.path
         guard candExec.hasPrefix(prefix) else { return false }
-        if let wantExec {
-            return candExec == wantExec
-        }
-        return true
+        return wantExec.map { candExec == $0 } ?? true
     }
     guard let first = matched.first else {
         return ([], pinnedExecutablePath)
@@ -312,5 +321,5 @@ func resolveRepinnedPids(
     let pids = Set(matched.filter {
         URL(fileURLWithPath: $0.executablePath).resolvingSymlinksInPath().standardizedFileURL.path == chosenExec
     }.map { $0.pid })
-    return (pids, pinnedExecutablePath ?? chosenExec)  // keep the pinned identity as it was given
+    return (pids, pinnedExecutablePath ?? chosenExec)
 }
