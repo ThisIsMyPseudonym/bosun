@@ -117,3 +117,31 @@ def providers_ready(request, monkeypatch):
                         contract.ContractStatus(provider, "test", True, (), ""))
     monkeypatch.setattr(accounts, "installed", lambda: {p: f"/test/bin/{s.binary}" for p, s in CATALOG.items()})
     monkeypatch.setattr(run, "COOLDOWNS", limits.Cooldowns())
+
+
+@pytest.fixture(autouse=True)
+def _no_real_launch_relaunch_or_launchctl(monkeypatch):
+    """Fail fast if any test accidentally reaches real app launching, relaunch subprocesses, or launchctl."""
+    import functools
+    from pathlib import Path
+
+    from bosun import inapp, proc, relaunch
+
+    def _forbid(name: str):
+        def _boom(*args, **kwargs):
+            raise AssertionError(f"Tests must not invoke real {name}: {args!r}")
+        return _boom
+
+    real_proc_run = proc.run
+    forbidden_bins = frozenset({"launchctl", "pkill", "pgrep", "taskkill", "tasklist"})
+
+    @functools.wraps(real_proc_run)
+    def _guarded_proc_run(argv, *args, **kwargs):
+        exe = Path(str(argv[0])).name if argv else ""
+        if exe in forbidden_bins:
+            raise AssertionError(f"Tests must not invoke real {exe}: {argv!r}")
+        return real_proc_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(inapp, "_default_launch_bg", _forbid("inapp._default_launch_bg"))
+    monkeypatch.setattr(relaunch, "_launch", _forbid("relaunch._launch"))
+    monkeypatch.setattr(proc, "run", _guarded_proc_run)

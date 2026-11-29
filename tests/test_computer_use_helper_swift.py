@@ -151,19 +151,22 @@ def test_swift_and_python_redacted_roles_and_editable_subrole_parity(tmp_path):
     swift_subroles = set(re.findall(r'"([^"]+)"', ms.group(1)))
     assert swift_subroles == set(tree.REDACTED_SUBROLES)
 
-    # AX.swift must check isRedactedNode before reading AXIdentifier or AXValue, and omit identifier on redacted nodes
+    # AX.swift must check isRedactedNode before reading title, identifier, or value, and emit empty title on redacted nodes
     ax_swift = next(p for p in _swift_files() if p.name == "AX.swift").read_text(encoding="utf-8")
     m_ser = re.search(r"func serializeNode\([^)]*\)[^{]*\{(.*?)\n\}", ax_swift, re.DOTALL)
     assert m_ser is not None, "serializeNode not found in AX.swift"
     body = m_ser.group(1)
     idx_check = body.find("if isRedactedNode(")
-    idx_ident = body.find("shortIdentifier(")
-    idx_val = body.find("kAXValueAttribute")
-    assert idx_check != -1 and idx_ident != -1 and idx_val != -1
+    idx_title = body.find("node.title()")
+    idx_ident = body.find("node.identifier()")
+    idx_val = body.find("node.value()")
+    assert idx_check != -1 and idx_title != -1 and idx_ident != -1 and idx_val != -1
+    assert idx_check < idx_title, "AX.swift must not read title/description for redacted roles"
     assert idx_check < idx_ident, "AX.swift must not read AXIdentifier for redacted roles"
     assert idx_check < idx_val, "AX.swift must not read AXValue for redacted roles"
     m_early = re.search(r"if isRedactedNode\([^)]*\)\s*\{([^}]*)\}", body, re.DOTALL)
     assert m_early is not None
+    assert '"title": ""' in m_early.group(1)
     assert '"identifier"' not in m_early.group(1)
     assert '"value"' not in m_early.group(1)
 

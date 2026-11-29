@@ -51,7 +51,7 @@ def test_relaunch_reopens_with_session_restore(monkeypatch):
     launched = []
     monkeypatch.setattr(relaunch, "_launch", lambda app: launched.append(app.id))
     ok, msg = relaunch.relaunch("chrome")
-    assert ok and launched == ["chrome"] and "tabs" in msg
+    assert ok and launched == ["chrome"] and "reopened" in msg
 
 
 def test_unknown_app_is_rejected():
@@ -113,8 +113,12 @@ def test_a_version_that_is_not_text_reads_as_no_version_and_keeps_the_other_apps
         plistlib.dumps({"CFBundleShortVersionString": "156.0.8078.48"}))
     monkeypatch.setattr(relaunch.machine, "IS_MAC", True)
     monkeypatch.setattr(relaunch.machine, "IS_WINDOWS", False)
+    other_ps = (
+        f"{other.mac_bundle}/Contents/Frameworks/Google Chrome Framework.framework/"
+        "Versions/156.0.8078.47/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper\n"
+    )
     monkeypatch.setattr(relaunch, "APPS", {"chrome": app, "other": other})
-    monkeypatch.setattr(relaunch.proc, "run", lambda argv, timeout=0, **kw: Result(tuple(argv), 0, PS, ""))
+    monkeypatch.setattr(relaunch.proc, "run", lambda argv, timeout=0, **kw: Result(tuple(argv), 0, other_ps, ""))
     (tmp_path / "Chrome.app" / "Contents" / "Info.plist").write_bytes(
         plistlib.dumps({"CFBundleShortVersionString": {"x": 1}}))
     assert [p["app"] for p in relaunch.pending()] == ["other"]  # one odd Info.plist hides no other relaunch
@@ -153,5 +157,5 @@ def test_brave_is_in_relaunch_apps_with_mac_staged_and_tab_safe_relaunch(tmp_pat
     launched: list[str] = []
     monkeypatch.setattr(relaunch, "_launch", lambda app: launched.append(app.id))
     ok, msg = relaunch.relaunch("brave")
-    assert ok and launched == ["brave"] and "Brave Browser" in msg and "tabs" in msg
+    assert ok and launched == ["brave"] and "Brave Browser" in msg and "reopened" in msg
     assert all("/F" not in argv and "-KILL" not in argv and "-9" not in argv for argv in calls)

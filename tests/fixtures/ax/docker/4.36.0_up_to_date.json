@@ -6,7 +6,7 @@
     {
       "id": "e1",
       "role": "AXWindow",
-      "subrole": "AXStandardWindow",
+      "subrole": "AXDialog",
       "title": "Software Update",
       "identifier": "",
       "value": "",
@@ -57,7 +57,7 @@
   "sheets": [],
   "menu_extras": [],
   "has_password_field": false,
-  "has_modal": false,
+  "has_modal": true,
   "security_agent_active": false,
   "truncated": false
 }
