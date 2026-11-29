@@ -162,6 +162,33 @@ def _settle_bad_pending(
     )
 
 
+def _settle_verified_pending(
+    store: Store, row_id: int, row: dict[str, Any], snap: guard.BeforeSnapshot, kept_root: Path,
+    now_ver: str, *, ts: float, ttl_s: float, force_settle: bool,
+) -> bool:
+    if app_is_newer(now_ver, snap.version, snap.build):
+        staging.promote_copy(
+            snap.kept_copy, kept_root, bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
+        )
+        reason = f"Verified update of {snap.app_name} from {snap.version} to {now_ver}."
+        settled = cu_store.finish_run(
+            store, row_id, status="ok", step="pending_verify", version_after=now_ver,
+            reason=reason, restored=False, now=ts, expected_status="pending_verify",
+        )
+        if settled:
+            rg.notify_reconcile(store, f"{snap.app_name} updated", reason, ts=ts)
+        return settled
+    recorded_at = float(row.get("finished") or row.get("created") or 0.0)
+    if force_settle or (ts - recorded_at >= ttl_s):
+        staging.discard_copy(snap.kept_copy)
+        return cu_store.finish_run(
+            store, row_id, status="stopped", step="pending_verify", version_after=now_ver,
+            reason=str(row.get("reason") or f"{snap.app_name} remained at {now_ver}; discarded kept copy."),
+            restored=False, now=ts, expected_status="pending_verify",
+        )
+    return False
+
+
 def _reconcile_one_pending(
     store: Store, row: dict[str, Any], kept_root: Path, *,
     run: RunFn, read: ReadFn, is_running_fn: IsRunningPathFn | None, auth_active: AuthActiveFn,
@@ -192,27 +219,9 @@ def _reconcile_one_pending(
     except rg.RowBudgetExceeded:
         log.info("pending_verify row %d exceeded %.1fs budget; deferring to next refresh", row_id, row_budget_s or 0.0)
         return False
-    if app_is_newer(now_app.version, snap.version, snap.build):
-        staging.promote_copy(
-            snap.kept_copy, kept_root, bundle_id=snap.bundle_id, version=snap.version, bundle_path=snap.bundle_path,
-        )
-        reason = f"Verified update of {snap.app_name} from {snap.version} to {now_app.version}."
-        settled = cu_store.finish_run(
-            store, row_id, status="ok", step="pending_verify", version_after=now_app.version,
-            reason=reason, restored=False, now=ts, expected_status="pending_verify",
-        )
-        if settled:
-            rg.notify_reconcile(store, f"{snap.app_name} updated", reason, ts=ts)
-        return settled
-    recorded_at = float(row.get("finished") or row.get("created") or 0.0)
-    if force_settle or (ts - recorded_at >= ttl_s):
-        staging.discard_copy(snap.kept_copy)
-        return cu_store.finish_run(
-            store, row_id, status="stopped", step="pending_verify", version_after=now_app.version,
-            reason=str(row.get("reason") or f"{snap.app_name} remained at {now_app.version}; discarded kept copy."),
-            restored=False, now=ts, expected_status="pending_verify",
-        )
-    return False
+    return _settle_verified_pending(
+        store, row_id, row, snap, kept_root, now_app.version, ts=ts, ttl_s=ttl_s, force_settle=force_settle,
+    )
 
 
 def _bundle_is_active(store: Store, bundle_id: str, *, skip_active_lock: bool) -> bool:
