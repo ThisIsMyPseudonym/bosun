@@ -190,6 +190,15 @@ def load_staged_slot(kept_root: Path, bundle_id: str, slot_token: str) -> Staged
     return _parse_slot(base / token, bundle_id)
 
 
+def count_staged(kept_root: Path, bundle_id: str) -> int:
+    """How many readable staged slots exist for `bundle_id`."""
+    base = kept_root / STAGING_DIR
+    if base.is_symlink() or not base.is_dir() or not appguard._ID.fullmatch(bundle_id or ""):
+        return 0
+    slots = (p for p in base.iterdir() if p.is_dir() and not p.is_symlink() and p.name.startswith(f"{bundle_id}-"))
+    return sum(1 for slot in slots if _parse_slot(slot, bundle_id) is not None)
+
+
 def find_staged(kept_root: Path, bundle_id: str) -> StagedMeta | None:
     """Return the newest staged before-copy metadata for `bundle_id`, if one exists (for crash recovery)."""
     base = kept_root / STAGING_DIR

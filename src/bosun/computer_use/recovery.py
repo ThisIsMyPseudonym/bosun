@@ -45,6 +45,8 @@ def _snapshot_from_kept(
     if slot_token:
         meta = staging.load_staged_slot(kept_root, bundle_id, slot_token)
         return _meta_to_snapshot(meta, app_name, home) if meta is not None else None
+    if staging.count_staged(kept_root, bundle_id) > 1:
+        return None  # a row without a slot can't tell which copy is its own; never guess
     meta = staging.find_staged(kept_root, bundle_id)
     if meta is not None:
         return _meta_to_snapshot(meta, app_name, home)
@@ -210,15 +212,16 @@ def _reconcile_one_pending(
                 restored=False, now=ts, expected_status="pending_verify",
             )
         now_app, verify_err = verify.inspect_and_verify(snap, run=run_b, read=read, pause=pause_b)
-        if verify_err or now_app is None:
-            why = verify_err or f"Stopped: {snap.app_name} failed post-password verification."
-            return _settle_bad_pending(
-                store, row_id, snap, kept_root, why=why, rejected_ver=now_app.version if now_app else "",
-                run=run_b, read=read, is_running_fn=is_running_fn, ts=ts, stable_s=stable_s,
-            )
     except rg.RowBudgetExceeded:
         log.info("pending_verify row %d exceeded %.1fs budget; deferring to next refresh", row_id, row_budget_s or 0.0)
         return False
+    if verify_err or now_app is None:
+        why = verify_err or f"Stopped: {snap.app_name} failed post-password verification."
+        # The rollback gets the unbounded runner: a copy cut short by the verify budget would never finish.
+        return _settle_bad_pending(
+            store, row_id, snap, kept_root, why=why, rejected_ver=now_app.version if now_app else "",
+            run=run, read=read, is_running_fn=is_running_fn, ts=ts, stable_s=stable_s,
+        )
     return _settle_verified_pending(
         store, row_id, row, snap, kept_root, now_app.version, ts=ts, ttl_s=ttl_s, force_settle=force_settle,
     )
@@ -234,6 +237,35 @@ def _bundle_is_active(store: Store, bundle_id: str, *, skip_active_lock: bool) -
     return False
 
 
+def _give_up_if_stale(store: Store, row: dict[str, Any], kept_root: Path, *, ts: float, give_up_s: float) -> bool:
+    """Close a row Bosun could never check (auth always up, checks always too slow, app never settles).
+
+    Never restores: after this long the user may have finished or replaced the install themselves.
+    Only the row's own slot is discarded; a row without one leaves the copies to the staging prune.
+    """
+    recorded_at = float(row.get("finished") or row.get("created") or 0.0)
+    if ts - recorded_at < give_up_s:
+        return False
+    row_id, bundle_id = int(row["id"]), str(row.get("bundle_id") or "")
+    app_name = str(row.get("app_name") or bundle_id)
+    reason = (
+        f"Bosun couldn't confirm the {app_name} update after the password step, so it stopped checking. "
+        f"If {app_name} doesn't work, use Go back."
+    )
+    settled = cu_store.finish_run(
+        store, row_id, status="stopped", step="pending_verify", reason=reason,
+        restored=False, now=ts, expected_status="pending_verify",
+    )
+    if not settled:
+        return False
+    slot = str(row.get("kept_slot") or "").strip()
+    meta = staging.load_staged_slot(kept_root, bundle_id, slot) if slot else None
+    if meta is not None:
+        staging.discard_copy(meta.kept_copy)
+    rg.notify_reconcile(store, f"{app_name} update not confirmed", reason, ts=ts)
+    return True
+
+
 def _is_due_for_reconcile(row: dict[str, Any], *, ts: float, grace_s: float, ttl_s: float, force_settle: bool) -> bool:
     recorded_at = float(row.get("finished") or row.get("created") or 0.0)
     if force_settle or (ts - recorded_at) >= ttl_s:
@@ -246,6 +278,7 @@ def reconcile_pending_verifications(
     ttl_s: float = config.PENDING_VERIFY_TTL_S, grace_s: float = config.PENDING_VERIFY_GRACE_S,
     stable_s: float = config.BUNDLE_STABLE_S, max_rows: int | None = config.PENDING_VERIFY_MAX_PER_REFRESH,
     row_budget_s: float | None = config.PENDING_VERIFY_ROW_BUDGET_S,
+    give_up_s: float = config.PENDING_VERIFY_GIVE_UP_S,
     run_cmd: RunFn | None = None, read_app_fn: ReadFn | None = None,
     is_running_fn: IsRunningPathFn | None = None, auth_active_fn: AuthActiveFn | None = None,
     home: Path | None = None, pause: Callable[[float], None] = time.sleep,
@@ -262,6 +295,9 @@ def reconcile_pending_verifications(
             run, read = run_cmd or proc.run, read_app_fn or read_app
             auth_check: AuthActiveFn = auth_active_fn or (lambda: rg.default_auth_active(run))
             for row in rows:
+                if _give_up_if_stale(store, row, kept_root, ts=ts, give_up_s=give_up_s):
+                    settled += 1
+                    continue
                 if max_rows is not None and attempted >= max_rows:
                     break
                 row_bid = str(row.get("bundle_id") or "")
