@@ -15,6 +15,9 @@ BUNDLED_OSV_SCANNER = PROJECT_ROOT / "bin" / ("osv-scanner.exe" if machine.IS_WI
 BUNDLE_STABLE_S = 3.0  # how long a changed/staged bundle must remain stable before relaunch or verification
 CHROMIUM_NO_UPDATE_WAIT_S = 90.0  # bounded wait before reporting Chromium has no_update_staged
 PENDING_VERIFY_TTL_S = 24 * 3600.0  # max retention for a kept copy awaiting post-password verification
+PENDING_VERIFY_GRACE_S = 600.0  # grace period after finished before unattended reconcile can verify/roll back
+PENDING_VERIFY_MAX_PER_REFRESH = 3  # max pending_verify rows verified per refresh/recheck
+PENDING_VERIFY_ROW_BUDGET_S = 15.0  # per-row time budget for synchronous reconcile during refresh/recheck
 
 
 def _env_path(name: str, default: Path) -> Path:

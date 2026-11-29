@@ -340,13 +340,17 @@ def refresh(s: Settings, store: Store, only: set[str] | None = None, auto_upgrad
 
 
 def _reconcile_pending_in_app(s: Settings, store: Store) -> None:
-    """Verify any pending post-password in-app updates (promote or roll back) before reading Mac apps."""
+    """Verify any pending post-password in-app updates (bounded per refresh) before reading Mac apps."""
     if not machine.IS_MAC or store.read_only:
         return
     try:
+        from . import config as cfg
         from .computer_use import guard as cu_guard, recovery as cu_recovery
 
-        cu_recovery.reconcile_pending_verifications(store, kept_root=cu_guard.kept_root_for(s.data_dir))
+        cu_recovery.reconcile_pending_verifications(
+            store, kept_root=cu_guard.kept_root_for(s.data_dir),
+            max_rows=cfg.PENDING_VERIFY_MAX_PER_REFRESH, row_budget_s=cfg.PENDING_VERIFY_ROW_BUDGET_S,
+        )
     except Exception:
         log.exception("reconciling pending in-app verifications failed")
 

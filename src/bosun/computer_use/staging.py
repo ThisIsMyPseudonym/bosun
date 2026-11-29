@@ -7,7 +7,7 @@ import logging
 import os
 import secrets
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -97,6 +97,11 @@ def is_staged(copy: Path | None) -> bool:
     return copy.parent.parent.name == STAGING_DIR
 
 
+def slot_name(copy: Path | None) -> str:
+    """Return the staging slot folder name (`<bundle_id>-<tok>`) for a staged copy, or ''."""
+    return copy.parent.name if copy is not None and is_staged(copy) else ""
+
+
 def discard_copy(copy: Path | None) -> None:
     """Delete a temporary staged before-copy; never touches an existing Go back copy."""
     if copy is None or not is_staged(copy):
@@ -167,6 +172,24 @@ def _parse_slot(slot: Path, bundle_id: str) -> StagedMeta | None:
     )
 
 
+def load_staged_slot(kept_root: Path, bundle_id: str, slot_token: str) -> StagedMeta | None:
+    """Load the exact staged before-copy slot identified by `slot_token` (never falls back to another slot)."""
+    token = (slot_token or "").strip()
+    if (
+        not token
+        or "/" in token
+        or "\\" in token
+        or ".." in token
+        or not appguard._ID.fullmatch(bundle_id or "")
+        or not token.startswith(f"{bundle_id}-")
+    ):
+        return None
+    base = kept_root / STAGING_DIR
+    if base.is_symlink() or not base.is_dir():
+        return None
+    return _parse_slot(base / token, bundle_id)
+
+
 def find_staged(kept_root: Path, bundle_id: str) -> StagedMeta | None:
     """Return the newest staged before-copy metadata for `bundle_id`, if one exists (for crash recovery)."""
     base = kept_root / STAGING_DIR
@@ -184,14 +207,25 @@ def find_staged(kept_root: Path, bundle_id: str) -> StagedMeta | None:
     return None
 
 
-def prune_expired_staging(kept_root: Path, *, max_age_s: float, now: float) -> int:
-    """Remove any staging slots older than `max_age_s` seconds."""
+def prune_expired_staging(
+    kept_root: Path,
+    *,
+    max_age_s: float,
+    now: float,
+    protected_slots: Collection[str] = (),
+    protected_bundles: Collection[str] = (),
+) -> int:
+    """Remove expired staging slots older than `max_age_s`, never touching slots protected by live/pending rows."""
     base = kept_root / STAGING_DIR
     if base.is_symlink() or not base.is_dir():
         return 0
+    keep_slots = frozenset(s for s in protected_slots if s)
+    keep_prefixes = tuple(f"{b}-" for b in protected_bundles if b)
     removed = 0
     for slot in list(base.iterdir()):
         if slot.is_symlink() or not slot.is_dir():
+            continue
+        if slot.name in keep_slots or (keep_prefixes and slot.name.startswith(keep_prefixes)):
             continue
         try:
             age = now - slot.stat().st_mtime

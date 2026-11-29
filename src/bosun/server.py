@@ -936,6 +936,12 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             why = aoffers._check_app_item_guards(store, body.key, when)
             if why is not None:
                 raise Forbidden(f"update_in_app refused for automation: {why}")
+        if cu_store.pending_verifications(store, bundle_id=bundle_id):
+            label = str(item.get("name") or bundle_id)
+            raise Conflict(
+                f"{label} is still waiting to verify an earlier update after your password; "
+                "wait for verification to finish before starting another"
+            )
         if cu_store.active_run(store) is not None or not inapp.try_acquire(
             {"item_key": body.key, "bundle_id": bundle_id, "app_name": str(item.get("name") or ""), "step": "starting"}
         ):

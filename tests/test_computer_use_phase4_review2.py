@@ -74,48 +74,51 @@ def test_n3_guard_launch_health_returns_needs_password_without_rollback_when_aut
     assert snap.kept_copy.exists()
 
 
-def test_n4_needs_password_after_mutation_keeps_copy_and_verifies_on_next_scan_or_run(tmp_path, monkeypatch):
+def _setup_docker_pending(tmp_path, monkeypatch, tag: str, *, now_val: float):
     monkeypatch.setattr(machine, "IS_MAC", True)
-    apps_dir = tmp_path / "Applications"
+    apps_dir = tmp_path / f"Applications_{tag}"
     monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
     docker = _make_app(apps_dir / "Docker.app", bundle_id="com.docker.docker", version="4.36.0", name="Docker Desktop")
-    exe = f"{docker}/Contents/MacOS/Docker"
     teams = {str(docker): TEAM_A, "default": TEAM_A}
-    live = {1000: exe}
+    live = {1000: f"{docker}/Contents/MacOS/Docker"}
     run_cmd, kill_fn, _ = _make_env(teams, live)
     monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
-    st = Store(tmp_path / "n4.db")
-    data_dir = tmp_path / "data"
-    kept_root = guard.kept_root_for(data_dir)
-    clock, pause = _make_clock(1.0)
-    now_t = [1000.0]
-
-    def on_press(verb: str, params: dict[str, Any]) -> None:
-        if verb == "press" and params.get("title") == "Update and restart":
-            live.clear()
-
-    # 1. Run stops at needs_password after mutating press -> keeps staged copy and records pending_verify
+    st, data_dir = Store(tmp_path / f"{tag}.db"), tmp_path / f"data_{tag}"
     out = inapp.run_tier1(
         st, data_dir, _docker_item(docker),
         open_session_fn=lambda *a, **kw: _FakeSession(
             [_fx("docker/4.36.0_before.json"), _fx("docker/4.36.0_offered.json"),
              _fx("docker/4.36.0_ready.json"), _fx("docker/4.36.0_password_prompt.json")],
-            on_action=on_press,
+            on_action=lambda v, p: live.clear() if v == "press" and p.get("title") == "Update and restart" else None,
         ),
-        run_cmd=run_cmd, pause=pause, clock=clock, now_fn=lambda: now_t[0],
+        run_cmd=run_cmd, pause=lambda _s: None, now_fn=lambda: now_val,
     )
+    return st, guard.kept_root_for(data_dir), docker, teams, run_cmd, out
+
+
+def test_n4_needs_password_after_mutation_keeps_copy_and_verifies_on_next_scan_or_run(tmp_path, monkeypatch):
+    t0 = 1000.0
+    st, kept_root, docker, teams, run_cmd, out = _setup_docker_pending(tmp_path, monkeypatch, "n4", now_val=t0)
     assert out.status == "stopped" and out.restored is False
     row = cu_store.get_run(st, out.run_id)
-    assert row is not None and row["status"] == "pending_verify"
-    staged = cu_staging.find_staged(kept_root, "com.docker.docker")
-    assert staged is not None and staged.kept_copy.is_dir()
+    assert row is not None and row["status"] == "pending_verify" and row["kept_slot"]
+    assert cu_staging.load_staged_slot(kept_root, "com.docker.docker", row["kept_slot"]) is not None
 
-    # 2. Tampered update completes after user enters password -> next reconcile rolls back!
+    # Tampered update completes after user enters password: skipped during grace, then needs 2 stable observations
     _make_app(docker, bundle_id="com.docker.docker", version="4.37.0", name="Docker Desktop")
     teams[str(docker)] = TEAM_B
+    assert cu_recovery.reconcile_pending_verifications(
+        st, kept_root=kept_root, bundle_id="com.docker.docker",
+        now=t0 + 60.0, run_cmd=run_cmd, is_running_fn=lambda _p: False, pause=lambda _s: None,
+    ) == 0
+    t_obs1 = t0 + config.PENDING_VERIFY_GRACE_S + 1.0
+    assert cu_recovery.reconcile_pending_verifications(
+        st, kept_root=kept_root, bundle_id="com.docker.docker",
+        now=t_obs1, run_cmd=run_cmd, is_running_fn=lambda _p: False, pause=lambda _s: None,
+    ) == 0
     processed = cu_recovery.reconcile_pending_verifications(
         st, kept_root=kept_root, bundle_id="com.docker.docker",
-        now=now_t[0] + 60.0, run_cmd=run_cmd, is_running_fn=lambda _p: False, pause=pause,
+        now=t_obs1 + config.BUNDLE_STABLE_S, run_cmd=run_cmd, is_running_fn=lambda _p: False, pause=lambda _s: None,
     )
     assert processed == 1
     row_after = cu_store.get_run(st, out.run_id)
@@ -124,55 +127,33 @@ def test_n4_needs_password_after_mutation_keeps_copy_and_verifies_on_next_scan_o
     assert cu_staging.find_staged(kept_root, "com.docker.docker") is None
 
 
-def test_n4_pending_verify_promotes_good_update_and_expires_after_ttl(tmp_path, monkeypatch):
-    monkeypatch.setattr(machine, "IS_MAC", True)
-    apps_dir = tmp_path / "Applications"
-    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
-    docker = _make_app(apps_dir / "Docker.app", bundle_id="com.docker.docker", version="4.36.0", name="Docker Desktop")
-    teams = {str(docker): TEAM_A, "default": TEAM_A}
-    run_cmd, kill_fn, _ = _make_env(teams, {1000: f"{docker}/Contents/MacOS/Docker"})
-    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
-    st = Store(tmp_path / "n4b.db")
-    data_dir = tmp_path / "data_b"
-    kept_root = guard.kept_root_for(data_dir)
-    now_t = [5000.0]
-
-    # Case A: good update completes -> reconcile promotes and marks ok
-    out = inapp.run_tier1(
-        st, data_dir, _docker_item(docker),
-        open_session_fn=lambda *a, **kw: _FakeSession(
-            [_fx("docker/4.36.0_before.json"), _fx("docker/4.36.0_offered.json"),
-             _fx("docker/4.36.0_ready.json"), _fx("docker/4.36.0_password_prompt.json")],
-        ),
-        run_cmd=run_cmd, pause=lambda _s: None, now_fn=lambda: now_t[0],
-    )
+def test_n4_pending_verify_promotes_good_update_after_grace_period(tmp_path, monkeypatch):
+    t0 = 5000.0
+    st, kept_root, docker, _teams, run_cmd, out = _setup_docker_pending(tmp_path, monkeypatch, "n4_ok", now_val=t0)
     assert cu_store.get_run(st, out.run_id)["status"] == "pending_verify"
     _make_app(docker, bundle_id="com.docker.docker", version="4.37.0", name="Docker Desktop")
-    cu_recovery.reconcile_pending_verifications(
+    settled = cu_recovery.reconcile_pending_verifications(
         st, kept_root=kept_root, bundle_id="com.docker.docker",
-        now=now_t[0] + 120.0, run_cmd=run_cmd, is_running_fn=lambda _p: False, pause=lambda _s: None,
+        now=t0 + config.PENDING_VERIFY_GRACE_S + 1.0, run_cmd=run_cmd,
+        is_running_fn=lambda _p: False, pause=lambda _s: None,
     )
+    assert settled == 1
     assert cu_store.get_run(st, out.run_id)["status"] == "ok"
     assert cu_staging.find_staged(kept_root, "com.docker.docker") is None
 
-    # Case B: unchanged past PENDING_VERIFY_TTL_S -> cleaned up automatically
+
+def test_n4_pending_verify_expires_after_ttl(tmp_path, monkeypatch):
     assert config.PENDING_VERIFY_TTL_S == 24 * 3600.0
-    _make_app(docker, bundle_id="com.docker.docker", version="4.36.0", name="Docker Desktop")
-    out2 = inapp.run_tier1(
-        st, data_dir, _docker_item(docker),
-        open_session_fn=lambda *a, **kw: _FakeSession(
-            [_fx("docker/4.36.0_before.json"), _fx("docker/4.36.0_offered.json"),
-             _fx("docker/4.36.0_ready.json"), _fx("docker/4.36.0_password_prompt.json")],
-        ),
-        run_cmd=run_cmd, pause=lambda _s: None, now_fn=lambda: now_t[0],
-    )
+    t0 = 5000.0
+    st, kept_root, _docker, _teams, run_cmd, out = _setup_docker_pending(tmp_path, monkeypatch, "n4_ttl", now_val=t0)
     assert cu_staging.find_staged(kept_root, "com.docker.docker") is not None
-    cu_recovery.reconcile_pending_verifications(
+    settled = cu_recovery.reconcile_pending_verifications(
         st, kept_root=kept_root, bundle_id="com.docker.docker",
-        now=now_t[0] + config.PENDING_VERIFY_TTL_S + 1.0, run_cmd=run_cmd,
+        now=t0 + config.PENDING_VERIFY_TTL_S + 1.0, run_cmd=run_cmd,
         is_running_fn=lambda _p: False, pause=lambda _s: None,
     )
-    assert cu_store.get_run(st, out2.run_id)["status"] == "stopped"
+    assert settled == 1
+    assert cu_store.get_run(st, out.run_id)["status"] == "stopped"
     assert cu_staging.find_staged(kept_root, "com.docker.docker") is None
     assert hasattr(refresh, "_reconcile_pending_in_app")
 
