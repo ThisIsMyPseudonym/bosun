@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from bosun import appguard, appupdaters, caskguard, goback, inapp, machine, proc, takeover
+from bosun import appguard, appupdaters, caskguard, goback, inapp, machine, notify, proc, takeover
 from bosun.computer_use import catalog as cu_catalog, guard, policy as cu_policy, session as cu_session, steps as cu_steps, store as cu_store
 from bosun.models import Item, Source
 from bosun.store import Store
@@ -142,3 +142,46 @@ def test_r6_catalog_validator_rejects_chromium_press_and_policy_refuses_press(tm
     )
     with pytest.raises(cu_session.HelperError, match="press"):
         sess.call("press", params={"root": "windows", "path": [0, 0], "role": "AXButton", "title": "Relaunch"})
+
+
+def test_r5_no_update_staged_quits_bosun_launched_chrome_and_ui_status_labels(tmp_path, monkeypatch):
+    monkeypatch.setattr(machine, "IS_MAC", True)
+    apps_dir = tmp_path / "Applications"
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    chrome = _make_app(apps_dir / "Google Chrome.app", bundle_id="com.google.Chrome", version="131.0.6778.85")
+    exe = f"{chrome}/Contents/MacOS/Google Chrome"
+    live: dict[int, str] = {}
+    run_cmd, kill_fn, killed = _make_env({"default": TEAM_A}, live)
+    monkeypatch.setattr("bosun.computer_use.guard.os.kill", kill_fn)
+    clock, pause = _make_clock(30.0)
+    st = Store(tmp_path / "r5.db")
+
+    out = inapp.run_tier1(
+        st, tmp_path / "d_r5", _chrome_item(chrome),
+        open_session_fn=lambda *a, **kw: _FakeSession([
+            _fx("chromium/131.0.6778.85_before.json"),
+            {"ok": True, "bundle_id": "com.google.Chrome", "windows": []},
+        ]),
+        run_cmd=run_cmd, launch_bg_fn=lambda _p: live.__setitem__(7777, exe),
+        staged_fn=lambda *a: None, relaunch_fn=lambda *a, **kw: (True, ""),
+        pause=pause, clock=clock,
+    )
+    assert out.status == "no_update_staged" and 7777 in killed and 7777 not in live
+    assert cu_store.is_not_offered(st, "com.google.Chrome", "131.0.6778.85", "131.0.6778.90") is False
+
+    for js_name in ("drawer.js", "runs.js"):
+        src = (SRC_ROOT / "static" / js_name).read_text(encoding="utf-8")
+        assert "No update ready yet — Bosun will check again later" in src
+        assert "needs_password" in src and "pending_verify" in src
+
+
+def test_copy_relaunch_does_not_promise_tabs():
+    expected = "It closes and reopens. Text typed into a form that isn't saved may be lost."
+    note = notify.compose([], [], ["Google Chrome"], [], 0)
+    assert note is not None and expected in note.body
+    assert "with your tabs" not in note.body.lower()
+
+    for js_name in ("today.js", "app.js"):
+        src = (SRC_ROOT / "static" / js_name).read_text(encoding="utf-8")
+        assert expected in src, js_name
+        assert "with your tabs" not in src.lower(), js_name

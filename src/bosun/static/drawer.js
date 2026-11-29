@@ -156,8 +156,11 @@ function inAppPanel(S, d) {
   if (!run) return [];
   const when = MC.ago(run.finished || run.created);
   const bad = ["failed", "restored", "stopped", "interrupted"].includes(run.status);
-  const label = { running: "updating in app…", ok: "updated ✓", not_offered: "up to date", cancelled: "cancelled",
-                  stopped: "stopped", failed: "failed", restored: "rolled back", interrupted: "interrupted" }[run.status] || run.status;
+  const label = { running: "updating in app…", ok: "updated ✓", not_offered: "up to date",
+                  no_update_staged: "No update ready yet — Bosun will check again later",
+                  needs_password: "waiting for your password", pending_verify: "waiting to verify update",
+                  cancelled: "cancelled", stopped: "stopped", failed: "failed", restored: "rolled back",
+                  interrupted: "interrupted" }[run.status] || run.status;
   const restoredNote = run.restored ? "Old copy put back: Yes (Bosun restored the earlier copy)." : "";
   return [el("h4", { text: "Last in-app update" }),
     el("p", {}, el("span", { class: `chip job-${run.status === "ok" ? "succeeded" : bad ? "failed" : run.status}`, text: label }),
@@ -215,7 +218,7 @@ function otherWays(S, d, action) {
     : ways.some((w) => w.querySelector("code")) && MC.MACHINE.terminal ? "A command Bosun runs is built from the item, in Bosun's own terminal on this page: you see the output and type your password there. Nothing else can be run there, and what you type is not kept."
     : MC.MACHINE.kind === "pc" && d.manual ? "Bosun doesn't run commands in a terminal on Windows: an update that needs administrator rights asks through the UAC prompt when you click Update." : "";
   const inAppRun = d.in_app_run || MC.inAppRunFor(S, d.key);
-  const inAppStopped = !!(inAppRun && ["stopped", "failed", "restored", "cancelled"].includes(inAppRun.status));
+  const inAppStopped = !!(inAppRun && ["stopped", "failed", "restored", "cancelled", "needs_password", "pending_verify"].includes(inAppRun.status));
   if (!ways.length && !d.manual) return [];
   return [MC.details(`${d.key}:ways`, !action || inAppStopped, { class: "fold" }, el("summary", { text: action ? "Other ways to update" : "How to update" }),
     d.manual && (!action || MC.heldBack(d) || inAppStopped || !ways.length) ? el("p", { text: d.manual }) : null,

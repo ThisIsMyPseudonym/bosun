@@ -109,7 +109,7 @@ def _after_stopped_or_not_offered(
         )
     if step_out.status == "not_offered" and version_wanted and not step_out.mutated and step_out.acted:
         cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
-    if launched_by_bosun and step_out.status == "not_offered":
+    if launched_by_bosun and step_out.status in ("not_offered", "no_update_staged"):
         guard.quit_bundle(snap.bundle_path, deps.run_cmd)
     return _discard_and_finalize(
         store, tr, run_id, plan, snap, step=step_out.step,
