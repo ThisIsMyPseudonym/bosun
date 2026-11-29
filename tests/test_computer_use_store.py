@@ -14,8 +14,8 @@ from bosun.store import Store
 
 def test_migration_v16_tables_views_query_and_no_screenshot_columns(tmp_path):
     st = Store(tmp_path / "bosun.db")
-    assert migrations.latest_version() == 16
-    assert migrations.current_version(st._db) == 16
+    assert migrations.latest_version() == 17
+    assert migrations.current_version(st._db) == 17
     # Idempotent re-open
     assert migrations.migrate(sqlite3.connect(st.path), st.path) == []
 

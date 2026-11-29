@@ -65,39 +65,33 @@ def _run_dict(row: Any) -> dict[str, Any] | None:
 def create_run(
     store: Store, *, trace_id: str, item_key: str, bundle_id: str, app_name: str,
     tier: int = 1, plan: str = "", version_before: str = "", version_wanted: str = "",
-    actor: str = "user", step: str = "", now: float | None = None,
+    actor: str = "user", step: str = "", kept_slot: str = "", now: float | None = None,
 ) -> int:
     """Insert a new `running` row in `in_app_runs` and return its id."""
     ts = time.time() if now is None else now
     with store._tx(write=True) as db:
         cur = db.execute(
             "INSERT INTO in_app_runs (trace_id, item_key, bundle_id, app_name, tier, plan, version_before, "
-            "version_wanted, version_after, status, step, reason, restored, actor, created, finished) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'running', ?, '', 0, ?, ?, NULL)",
+            "version_wanted, version_after, status, step, reason, restored, actor, created, finished, kept_slot) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'running', ?, '', 0, ?, ?, NULL, ?)",
             (_clean(trace_id, 64), _clean(item_key, 240), _clean(bundle_id, 200), _clean(app_name, 120),
              int(tier), _clean(plan, 40), _clean(version_before, MAX_VERSION_CHARS),
              _clean(version_wanted, MAX_VERSION_CHARS), _clean(step, MAX_STEP_CHARS),
-             _clean(actor, 120) or "user", ts),
+             _clean(actor, 120) or "user", ts, _clean(kept_slot, 240)),
         )
         return int(cur.lastrowid)
 
 
 def update_run(
-    store: Store,
-    run_id: int,
-    *,
-    step: str | None = None,
-    plan: str | None = None,
-    reason: str | None = None,
-    version_before: str | None = None,
+    store: Store, run_id: int, *, step: str | None = None, plan: str | None = None,
+    reason: str | None = None, version_before: str | None = None, kept_slot: str | None = None,
 ) -> None:
     """Update progress metadata on an active `in_app_runs` row (redacting all text)."""
     sets: list[str] = []
     args: list[Any] = []
     for col, val, cap in (
-        ("step", step, MAX_STEP_CHARS),
-        ("plan", plan, 40),
-        ("version_before", version_before, MAX_VERSION_CHARS),
+        ("step", step, MAX_STEP_CHARS), ("plan", plan, 40),
+        ("version_before", version_before, MAX_VERSION_CHARS), ("kept_slot", kept_slot, 240),
     ):
         if val is not None:
             sets.append(f"{col} = ?")
@@ -112,31 +106,25 @@ def update_run(
 
 
 def finish_run(
-    store: Store,
-    run_id: int,
-    *,
-    status: str,
-    step: str | None = None,
-    version_after: str = "",
-    reason: str = "",
-    restored: bool = False,
-    now: float | None = None,
-) -> None:
-    """Record terminal status, version, step, rollback flag, and redacted reason on an `in_app_runs` row."""
+    store: Store, run_id: int, *, status: str, step: str | None = None,
+    version_after: str = "", reason: str = "", restored: bool = False,
+    now: float | None = None, expected_status: str | None = None,
+) -> bool:
+    """Record terminal status on an `in_app_runs` row (with optional compare-and-set on `expected_status`)."""
     ts = time.time() if now is None else now
     sets = ["status = ?", "version_after = ?", "reason = ?", "restored = ?", "finished = ?"]
     args: list[Any] = [
-        _clean(status, 32),
-        _clean(version_after, MAX_VERSION_CHARS),
-        sanitize_reason(reason, MAX_REASON_CHARS),
-        int(bool(restored)),
-        ts,
+        _clean(status, 32), _clean(version_after, MAX_VERSION_CHARS),
+        sanitize_reason(reason, MAX_REASON_CHARS), int(bool(restored)), ts,
     ]
     if step is not None:
         sets.append("step = ?")
         args.append(_clean(step, MAX_STEP_CHARS))
+    where = "WHERE id = ? AND status = ?" if expected_status is not None else "WHERE id = ?"
+    where_args = (run_id, expected_status) if expected_status is not None else (run_id,)
     with store._tx(write=True) as db:
-        db.execute(f"UPDATE in_app_runs SET {', '.join(sets)} WHERE id = ?", (*args, run_id))
+        cur = db.execute(f"UPDATE in_app_runs SET {', '.join(sets)} {where}", (*args, *where_args))
+        return int(cur.rowcount) > 0
 
 
 def get_run(store: Store, run_id: int) -> dict[str, Any] | None:
@@ -195,9 +183,13 @@ def latest_by_item(store: Store, *, limit: int = 200) -> dict[str, dict[str, Any
     return out
 
 
-def active_run(store: Store) -> dict[str, Any] | None:
+def active_run(store: Store, *, bundle_id: str | None = None) -> dict[str, Any] | None:
+    sql = "SELECT * FROM in_app_runs WHERE status = 'running'"
+    args: tuple[Any, ...] = (bundle_id,) if bundle_id else ()
+    if bundle_id:
+        sql += " AND bundle_id = ?"
     with store._tx() as db:
-        row = db.execute("SELECT * FROM in_app_runs WHERE status = 'running' ORDER BY created DESC, id DESC LIMIT 1").fetchone()
+        row = db.execute(f"{sql} ORDER BY created DESC, id DESC LIMIT 1", args).fetchone()
     return _run_dict(row)
 
 
@@ -209,6 +201,20 @@ def pending_verifications(store: Store, *, bundle_id: str | None = None) -> list
     with store._tx() as db:
         rows = db.execute(f"{sql} ORDER BY created ASC, id ASC", args).fetchall()
     return [r for r in (_run_dict(row) for row in rows) if r is not None]
+
+
+def protected_kept_slots(store: Store) -> tuple[frozenset[str], frozenset[str]]:
+    """Return `(slot_tokens, legacy_bundle_ids)` still referenced by `running` or `pending_verify` rows."""
+    with store._tx() as db:
+        rows = db.execute(
+            "SELECT bundle_id, kept_slot FROM in_app_runs WHERE status IN ('running', 'pending_verify')"
+        ).fetchall()
+    slots = frozenset(str(r["kept_slot"]).strip() for r in rows if str(r["kept_slot"] or "").strip())
+    legacy_bundles = frozenset(
+        str(r["bundle_id"]).strip() for r in rows
+        if not str(r["kept_slot"] or "").strip() and str(r["bundle_id"] or "").strip()
+    )
+    return slots, legacy_bundles
 
 
 def recover_running(store: Store, *, now: float | None = None, kept_root: Path | None = None, **kw: Any) -> int:

@@ -787,6 +787,11 @@ FROM in_app_runs;
 """
 
 
+def _in_app_kept_slot(db: sqlite3.Connection) -> None:
+    if "kept_slot" not in _columns(db, "in_app_runs"):
+        db.execute("ALTER TABLE in_app_runs ADD COLUMN kept_slot TEXT NOT NULL DEFAULT ''")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline", fn=_baseline),
     Migration(2, "tracing", fn=_tracing),
@@ -804,6 +809,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(14, "triage_last_error", fn=_triage_last_error),
     Migration(15, "automations", sql=AUTOMATIONS),
     Migration(16, "in_app_updates", sql=IN_APP_UPDATES),
+    Migration(17, "in_app_kept_slot", fn=_in_app_kept_slot),
 )
 
 

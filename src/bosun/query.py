@@ -81,6 +81,7 @@ HIDDEN: dict[str, frozenset[str]] = {
     # An approval's id is not a credential (the yes is a browser request with your cookie and page token), but
     # nobody reading the database needs the id of one that is still open; a spent one is in audit.approval_id.
     "messages": frozenset({"text", "input", "context", "approval_id"}),
+    "in_app_runs": frozenset({"kept_slot"}),
 }
 DENIED_FUNCTIONS = frozenset({"load_extension"})
 
