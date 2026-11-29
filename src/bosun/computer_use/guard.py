@@ -101,9 +101,10 @@ def _default_is_running(bundle_path: Path, run: RunFn, *, on_error: bool = False
     return appguard.running(bundle_path, ps.stdout)
 
 
-def bundle_pids(bundle_path: Path, run: RunFn = proc.run) -> tuple[int, ...] | None:
+def bundle_pids(bundle_path: Path, run: RunFn | None = None) -> tuple[int, ...] | None:
     """PIDs of this user's processes running from `bundle_path`, or None if `ps` failed (fail closed)."""
-    ps = run([goback.PS, "-axo", "pid=,uid=,comm="], timeout=15)
+    run_fn = run or proc.run
+    ps = run_fn([goback.PS, "-axo", "pid=,uid=,comm="], timeout=15)
     if not ps.ok:
         return None
     prefixes = {f"{bundle_path}/", f"{bundle_path.resolve()}/"}
@@ -125,9 +126,9 @@ def bundle_pids(bundle_path: Path, run: RunFn = proc.run) -> tuple[int, ...] | N
     return tuple(found)
 
 
-def quit_bundle(bundle_path: Path, run: RunFn = proc.run, *, kill_fn: KillFn | None = None) -> bool:
+def quit_bundle(bundle_path: Path, run: RunFn | None = None, *, kill_fn: KillFn | None = None) -> bool:
     """Gracefully ask every process running from `bundle_path` to quit via SIGTERM (never force-kills)."""
-    pids = bundle_pids(bundle_path, run)
+    pids = bundle_pids(bundle_path, run or proc.run)
     if pids is None:
         return False
     sender = kill_fn or os.kill

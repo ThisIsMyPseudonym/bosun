@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import inspect
 from pathlib import Path
 from typing import Any
 
-from .. import config, trace
+from .. import config, relaunch, trace
 from ..store import Store
 from . import guard, helper as cu_helper, policy as cu_policy, store as cu_store
 from .plans import MatchResult, Plan, Step, detect_not_offered, match_step, sparkle_localized_map
@@ -15,7 +16,7 @@ from .tree import AxTree, prune_tree
 
 POLL_SLEEP_S = 1.0
 StagedFn = Callable[[str, Path], str | None]
-RelaunchFn = Callable[[str, Path], tuple[bool, str]]
+RelaunchFn = Callable[..., tuple[bool, str]]
 VerifyBundleFn = Callable[[guard.BeforeSnapshot], str]
 
 
@@ -249,6 +250,16 @@ def _poll_chromium_staged(
         pause(min(POLL_SLEEP_S, max(0.05, overall_deadline - now)))
 
 
+def _call_relaunch(
+    relaunch_fn: RelaunchFn, app_id: str, bundle_path: Path, verify_fn: relaunch.VerifyFn,
+) -> tuple[bool, str]:
+    params = inspect.signature(relaunch_fn).parameters.values()
+    accepts_verify = any(p.name == "verify_fn" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    if accepts_verify:
+        return relaunch_fn(app_id, bundle_path, verify_fn=verify_fn)
+    return relaunch_fn(app_id, bundle_path)
+
+
 def _run_chromium_relaunch(
     store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot,
     state: dict[str, Any], *,
@@ -275,24 +286,31 @@ def _run_chromium_relaunch(
             pause=pause, clock=clock, staged_stable_s=staged_stable_s, no_update_wait_s=no_update_wait_s,
         )
         if stop_out is not None:
-            if stop_out.status == "failed":
-                sp.fail(stop_out.reason)
-            else:
-                sp.set(outcome=stop_out.status)
+            sp.fail(stop_out.reason) if stop_out.status == "failed" else sp.set(outcome=stop_out.status)
             return stop_out
         sp.set(outcome="staged", staged_version=staged_ver or "")
-    verify_err = verify_bundle_fn(snap) if verify_bundle_fn is not None else guard.verify_bundle(snap, pause=pause)
+    verify_cb = verify_bundle_fn or (lambda s: guard.verify_bundle(s, pause=pause))
+    verify_err = verify_cb(snap)
     if verify_err:
-        state["last_step"] = "verify_staged"
-        state["mutated"] = True
+        state["last_step"], state["mutated"] = "verify_staged", True
         return StepOutcome(False, "failed", "verify_staged", True, verify_err, acted=True)
-    state["last_step"] = "relaunch"
-    state["mutated"] = True
+    state["last_step"], state["mutated"] = "relaunch", True
     cu_store.update_run(store, run_id, step="relaunch")
     on_step("relaunch")
+    pre_launch_failed = [False]
+
+    def _pre_launch_verify(_path: Path) -> str:
+        err = verify_cb(snap)
+        if err:
+            pre_launch_failed[0] = True
+        return err
+
     with trace.span("inapp", "relaunch", plan=plan.family, bundle_id=snap.bundle_id) as sp:
-        ok_rel, msg_rel = relaunch_fn(app_id, snap.bundle_path)
+        ok_rel, msg_rel = _call_relaunch(relaunch_fn, app_id, snap.bundle_path, _pre_launch_verify)
         sp.set(ok=ok_rel)
+        if not ok_rel and pre_launch_failed[0]:
+            state["last_step"] = "verify_staged"
+            return StepOutcome(False, "failed", "verify_staged", True, msg_rel, acted=True)
         return StepOutcome(ok_rel, "ok" if ok_rel else "stopped", "relaunch", True, msg_rel, acted=True)
 
 

@@ -28,6 +28,7 @@ RunFn = Callable[..., proc.Result]
 KillFn = Callable[[int, int], None]
 PidsFn = Callable[[Path], tuple[int, ...] | None]
 LaunchFn = Callable[["App"], None]
+VerifyFn = Callable[[Path], str]
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,7 @@ def _running(app: App) -> bool:
     if machine.IS_WINDOWS:
         return app.win_exe.removesuffix(".exe").lower() in machine.parse_tasklist(
             proc.run(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {app.win_exe}"], timeout=30).stdout)
-    if app.bundle_scoped:
+    if machine.IS_MAC or app.bundle_scoped:
         return _bundle_running(Path(app.mac_bundle), run=proc.run)
     return proc.run(["pgrep", "-x", app.mac_process], timeout=15).ok
 
@@ -202,7 +203,7 @@ def _staged_exe_present(app: App) -> bool:
 def _ask_to_quit(app: App) -> None:
     if machine.IS_WINDOWS:
         proc.run(["taskkill", "/IM", app.win_exe], timeout=30)  # no /F: closes windows, Chrome saves its session
-    elif app.bundle_scoped:
+    elif machine.IS_MAC or app.bundle_scoped:
         _bundle_quit(Path(app.mac_bundle), run=proc.run)
     else:
         proc.run(["pkill", "-TERM", "-x", app.mac_process], timeout=15)
@@ -246,14 +247,18 @@ def relaunch(
     pids_fn: PidsFn | None = None,
     kill_fn: KillFn | None = None,
     launch_fn: LaunchFn | None = None,
+    verify_fn: VerifyFn | None = None,
     pause: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[bool, str]:
     """-> (ok, message for the user). Raises KeyError for an unknown app."""
     app = APPS[app_id]
-    scoped = bundle_path is not None and machine.IS_MAC
-    if scoped and bundle_path is not None:
+    scoped = False
+    if machine.IS_MAC:
+        if bundle_path is None:
+            return False, f"Refusing to relaunch {app.name}: app bundle path is unknown."
         app = replace(app, mac_bundle=str(bundle_path), bundle_scoped=True)
+        scoped = True
     use_injected = scoped and (run is not None or pids_fn is not None or kill_fn is not None)
     run_fn = run or proc.run
     target_path = Path(app.mac_bundle)
@@ -272,5 +277,9 @@ def relaunch(
                            f"Close it yourself and reopen it; the update finishes then.")
     if machine.IS_WINDOWS:
         _wait(lambda: not _staged_exe_present(app), SWAP_WAIT_S, pause=pause, clock=clock)
+    if verify_fn is not None:
+        verify_err = verify_fn(target_path)
+        if verify_err:
+            return False, verify_err
     (launch_fn or _launch)(app)
     return True, f"{app.name} reopened."

@@ -91,10 +91,10 @@ def inspect_and_verify(
 def verify_bundle(
     snap: BeforeSnapshot,
     *,
-    run: RunFn = proc.run,
+    run: RunFn | None = None,
     read: ReadFn = read_app,
     pause: Callable[[float], None] = time.sleep,
 ) -> str:
     """Verify the on-disk bundle against `snap`'s bundle ID, Team ID, and Gatekeeper status; '' on success."""
-    _, err = inspect_and_verify(snap, run=run, read=read, pause=pause)
+    _, err = inspect_and_verify(snap, run=run or proc.run, read=read, pause=pause)
     return err
