@@ -115,7 +115,7 @@ function projectEntry(S, sc) {
 function relaunchEntry(S, r) {
   const job = (S.jobs || []).find((j) => j.item_key === `relaunch:${r.app}` && j.status === "running");
   return { kind: "machine", key: `relaunch:${r.app}`, name: r.name, kev: false, risk: 9, ver: `→ ${r.version}`,
-           line: job ? "Restarting…" : "Update downloaded. Relaunch to finish: it closes and reopens with your tabs. Text typed into a form that isn't saved may be lost.",
+           line: job ? "Restarting…" : "Update downloaded. Relaunch to finish. It closes and reopens. Text typed into a form that isn't saved may be lost.",
            status: job ? "Restarting" : "", verb: job ? null : "Relaunch", act: () => MC.actions.relaunch(r), open: () => MC.actions.relaunch(r) };
 }
 

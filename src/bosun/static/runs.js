@@ -361,10 +361,19 @@ MC.inAppRunCard = function inAppRunCard(run) {
     ? `${run.version_before} → ${run.version_wanted}${run.version_after && run.version_after !== run.version_wanted ? ` (now ${run.version_after})` : ""}`
     : (run.version_after || run.version_before || "");
   const restoredText = run.restored ? "Yes — old copy was put back" : "No";
+  const inAppLabel = {
+    ok: "updated", not_offered: "up to date",
+    no_update_staged: "No update ready yet — Bosun will check again later",
+    needs_password: "waiting for your password", pending_verify: "waiting to verify update",
+    restored: "rolled back",
+  }[run.status] || run.status;
+  const inAppTone = TONE[run.status] || (run.status === "restored" ? "bad"
+    : ["needs_password", "pending_verify"].includes(run.status) ? "busy"
+    : ["not_offered", "no_update_staged"].includes(run.status) ? "warn" : "");
   return el("div", { class: "panel inapp-card" },
     el("div", { class: "triage-head" },
       el("strong", { text: `In-app update: ${run.app_name || run.bundle_id}` }),
-      el("span", { class: `runstatus ${TONE[run.status] || (run.status === "restored" ? "bad" : run.status === "not_offered" ? "warn" : "")}`, text: run.status })),
+      el("span", { class: `runstatus ${inAppTone}`, text: inAppLabel })),
     el("p", { class: "hint", text: `Plan: ${run.plan || "tier 1"} · Step: ${run.step || "—"} · Versions: ${vers || "—"}` }),
     el("p", { text: `Old copy put back: ${restoredText}` }),
     run.reason ? el("p", { text: run.reason }) : null);

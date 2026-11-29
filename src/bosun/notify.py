@@ -139,7 +139,7 @@ def compose(exploited: list[str], failed: list[str], ready: list[str], fresh: li
     if ready:
         lines.append((
             f"{_names(ready, 2)}: update ready",
-            "Relaunch it from Bosun to finish. It closes and reopens with your tabs. "
+            "Relaunch it from Bosun to finish. It closes and reopens. "
             "Text typed into a form that isn't saved may be lost.",
         ))
     if fresh:
