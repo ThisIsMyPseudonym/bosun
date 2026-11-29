@@ -63,6 +63,16 @@ _TIER1_BROWSER_MENUS_LOWER: Mapping[str, frozenset[str]] = MappingProxyType({
     bid.lower(): frozenset(t.lower() for t in titles)
     for bid, titles in TIER1_BROWSER_ABOUT_MENUS.items()
 })
+# Top-level app menu roots allowed for `menu` verb in Tier 1 browser sessions (mirrors Swift `tier1BrowserMenuRoots`).
+TIER1_BROWSER_MENU_ROOTS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "com.google.Chrome": frozenset({"Chrome", "Google Chrome"}),
+    "com.brave.Browser": frozenset({"Brave", "Brave Browser"}),
+    "org.mozilla.firefox": frozenset({"Firefox", "Mozilla Firefox"}),
+})
+_TIER1_BROWSER_ROOTS_LOWER: Mapping[str, frozenset[str]] = MappingProxyType({
+    bid.lower(): frozenset(t.lower() for t in roots)
+    for bid, roots in TIER1_BROWSER_MENU_ROOTS.items()
+})
 TIER1_BROWSER_DENIED_VERBS: frozenset[str] = frozenset({"key", "quit"})
 
 CHROMIUM_APPS: Mapping[str, str] = MappingProxyType({
@@ -95,13 +105,15 @@ def browser_allowed_for_reason(bundle_id: str, reason: str) -> bool:
 
 
 def is_allowed_browser_menu_path(titles: Sequence[str], bundle_id: str) -> bool:
-    """True iff `titles` is a non-empty menu path ending in the allowed About item for `bundle_id`."""
-    if not titles or not all(isinstance(t, str) for t in titles):
+    """True iff `titles` is exactly `[<app menu name>, <About item>]` for `bundle_id`."""
+    if len(titles) != 2 or not all(isinstance(t, str) for t in titles):
         return False
-    allowed = _TIER1_BROWSER_MENUS_LOWER.get(bundle_id.strip().lower())
-    if not allowed:
+    bid = bundle_id.strip().lower()
+    allowed_roots = _TIER1_BROWSER_ROOTS_LOWER.get(bid)
+    allowed_items = _TIER1_BROWSER_MENUS_LOWER.get(bid)
+    if not allowed_roots or not allowed_items:
         return False
-    return titles[-1].strip().lower() in allowed
+    return titles[0].strip().lower() in allowed_roots and titles[1].strip().lower() in allowed_items
 
 
 def check_browser_verb(bundle_id: str, verb: str, params: Mapping[str, Any] | None = None) -> str:

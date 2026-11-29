@@ -20,27 +20,95 @@ func resolveElement(_ axApp: AXUIElement, allowedPids: Set<pid_t>, rootName: Str
     return cur
 }
 
-private func validateBrowserPressTarget(_ el: AXUIElement, allowedPids: Set<pid_t>, bundleId: String) -> String? {
-    let (_, rawWin) = axCopy(el, kAXWindowAttribute)
-    guard let win = asAXUIElement(rawWin),
-          elementBelongsToTarget(win, allowedPids: allowedPids),
-          isAllowedBrowserUpdateWindow(
-              title: shortTitle(win),
-              role: axString(win, kAXRoleAttribute),
-              subrole: axString(win, kAXSubroleAttribute),
-              bundleId: bundleId
-          ) else {
-        return "Press in a browser is limited to its About/Update window"
-    }
-    let role = axString(el, kAXRoleAttribute)
-    let subrole = axString(el, kAXSubroleAttribute)
-    guard isAllowedBrowserRole(role: role, subrole: subrole, isRoot: false) else {
-        return "Press in a browser is not allowed on role \(role)"
+private func ancestorRolesToWindow(
+    _ el: AXUIElement, window: AXUIElement, allowedPids: Set<pid_t>
+) -> [(role: String, subrole: String)]? {
+    var roles: [(role: String, subrole: String)] = []
+    var cur = el
+    for _ in 0..<64 {
+        let (_, rawParent) = axCopy(cur, kAXParentAttribute)
+        guard let parent = asAXUIElement(rawParent),
+              elementBelongsToTarget(parent, allowedPids: allowedPids) else { return nil }
+        if CFEqual(parent, window) { return roles }
+        let pRole = axString(parent, kAXRoleAttribute)
+        if pRole == "AXApplication" { return nil }
+        roles.append((role: pRole, subrole: axString(parent, kAXSubroleAttribute)))
+        cur = parent
     }
     return nil
 }
 
+private func validateBrowserPressTarget(_ el: AXUIElement, allowedPids: Set<pid_t>, bundleId: String) -> String? {
+    let (_, rawWin) = axCopy(el, kAXWindowAttribute)
+    guard let win = asAXUIElement(rawWin), elementBelongsToTarget(win, allowedPids: allowedPids) else {
+        return "Press in a browser is limited to its About/Update window"
+    }
+    guard let ancestors = ancestorRolesToWindow(el, window: win, allowedPids: allowedPids) else {
+        return "Press in a browser could not verify element ancestry to its About/Update window"
+    }
+    return validateBrowserPressPolicy(
+        windowTitle: shortTitle(win),
+        windowRole: axString(win, kAXRoleAttribute),
+        windowSubrole: axString(win, kAXSubroleAttribute),
+        elementRole: axString(el, kAXRoleAttribute),
+        elementSubrole: axString(el, kAXSubroleAttribute),
+        elementTitle: shortTitle(el),
+        ancestorRoles: ancestors,
+        bundleId: bundleId
+    )
+}
+
+#if BOSUN_TEST_DIALOG
+private func syntheticPressResponse(_ req: VerifiedRequest) -> [String: Any]? {
+    guard let rawJSON = ProcessInfo.processInfo.environment["BOSUN_TEST_SYNTHETIC_TREE_JSON"],
+          !rawJSON.isEmpty,
+          let obj = try? JSONSerialization.jsonObject(with: Data(rawJSON.utf8), options: []),
+          let dict = obj as? [String: Any] else { return nil }
+    guard let root = req.params["root"] as? String,
+          let rawPath = req.params["path"] as? [Int], !rawPath.isEmpty,
+          let wantRole = req.params["role"] as? String,
+          let wantTitle = req.params["title"] as? String else {
+        return ["ok": false, "error": "invalid_params"]
+    }
+    let roots = (dict[root] as? [[String: Any]]) ?? []
+    guard let first = rawPath.first, first >= 0 && first < roots.count else {
+        return ["ok": false, "error": "element_not_found"]
+    }
+    let winDict = roots[first]
+    var cur = winDict
+    var ancestors: [(role: String, subrole: String)] = []
+    for (idx, step) in rawPath.dropFirst().enumerated() {
+        let kids = (cur["children"] as? [[String: Any]]) ?? []
+        guard step >= 0 && step < kids.count else { return ["ok": false, "error": "element_not_found"] }
+        if idx > 0 {
+            ancestors.append((role: (cur["role"] as? String) ?? "", subrole: (cur["subrole"] as? String) ?? ""))
+        }
+        cur = kids[step]
+    }
+    let curRole = (cur["role"] as? String) ?? ""
+    let curSubrole = (cur["subrole"] as? String) ?? ""
+    let curTitle = (cur["title"] as? String) ?? (cur["description"] as? String) ?? ""
+    if isBrowserBundle(req.bundleId),
+       let msg = validateBrowserPressPolicy(
+           windowTitle: (winDict["title"] as? String) ?? "",
+           windowRole: (winDict["role"] as? String) ?? "",
+           windowSubrole: (winDict["subrole"] as? String) ?? "",
+           elementRole: curRole, elementSubrole: curSubrole, elementTitle: curTitle,
+           ancestorRoles: ancestors, bundleId: req.bundleId
+       ) {
+        return ["ok": false, "error": "target_refused", "message": msg]
+    }
+    guard curRole == wantRole && curTitle == wantTitle else {
+        return ["ok": false, "error": "element_changed", "role": curRole, "title": curTitle]
+    }
+    return ["ok": true]
+}
+#endif
+
 func handlePress(_ req: VerifiedRequest, pinnedPids: Set<pid_t>, reason: SessionReason) -> [String: Any] {
+    #if BOSUN_TEST_DIALOG
+    if let synthetic = syntheticPressResponse(req) { return synthetic }
+    #endif
     let apps = targetApps(bundleId: req.bundleId, bundlePath: req.bundlePath, pinnedPids: pinnedPids, reason: reason)
     guard let app = apps.first else { return ["ok": false, "error": "app_not_running"] }
     let allowedPids = Set(apps.map { $0.processIdentifier })

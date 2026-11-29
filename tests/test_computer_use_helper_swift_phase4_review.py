@@ -137,8 +137,8 @@ def test_h4_swift_chrome_role_allowlist_redacts_group_and_drops_tabs_toolbar(com
             assert secret not in blob, f"leaked {secret!r}"
         group = replies[1]["windows"][0]["children"][0]
         assert group["role"] == "AXGroup" and group["title"] == ""
-        assert [c["role"] for c in group["children"]] == ["AXStaticText", "AXButton", "AXSecureTextField"]
-        assert group["children"][2]["title"] == ""
+        assert [c["role"] for c in group["children"]] == ["AXButton", "AXSecureTextField"]
+        assert group["children"][1]["title"] == ""
     finally:
         _cleanup_sock_dir(sock_dir)
 
