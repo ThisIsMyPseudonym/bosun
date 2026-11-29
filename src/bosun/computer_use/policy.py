@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import Any
+
 from .. import appupdaters
 from . import protocol
 
@@ -49,11 +53,23 @@ TIER1_BROWSER_BUNDLE_IDS: frozenset[str] = frozenset({
 })
 _TIER1_BROWSER_IDS_LOWER: frozenset[str] = frozenset(bid.lower() for bid in TIER1_BROWSER_BUNDLE_IDS)
 
-CHROMIUM_APPS: dict[str, str] = {
+# Final menu titles allowed for `menu` verb in Tier 1 browser sessions (mirrors Swift `tier1BrowserAboutMenus`).
+TIER1_BROWSER_ABOUT_MENUS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "com.google.Chrome": frozenset({"About Google Chrome"}),
+    "com.brave.Browser": frozenset({"About Brave", "About Brave Browser"}),
+    "org.mozilla.firefox": frozenset({"About Firefox", "About Mozilla Firefox"}),
+})
+_TIER1_BROWSER_MENUS_LOWER: Mapping[str, frozenset[str]] = MappingProxyType({
+    bid.lower(): frozenset(t.lower() for t in titles)
+    for bid, titles in TIER1_BROWSER_ABOUT_MENUS.items()
+})
+TIER1_BROWSER_DENIED_VERBS: frozenset[str] = frozenset({"key", "quit"})
+
+CHROMIUM_APPS: Mapping[str, str] = MappingProxyType({
     "com.google.Chrome": "chrome",
     "com.brave.Browser": "brave",
-}
-_CHROMIUM_BY_LOWER: dict[str, str] = {bid.lower(): app_id for bid, app_id in CHROMIUM_APPS.items()}
+})
+_CHROMIUM_BY_LOWER: Mapping[str, str] = MappingProxyType({bid.lower(): app_id for bid, app_id in CHROMIUM_APPS.items()})
 
 FIREFOX_BUNDLE_ID = "org.mozilla.firefox"
 ZOOM_BUNDLE_ID = "us.zoom.xos"
@@ -76,6 +92,29 @@ def is_tier1_browser(bundle_id: str) -> bool:
 def browser_allowed_for_reason(bundle_id: str, reason: str) -> bool:
     """True iff `bundle_id` is a Tier 1 browser AND `reason` is a scripted Tier 1 update reason."""
     return is_tier1_browser(bundle_id) and reason in protocol.TIER1_REASONS
+
+
+def is_allowed_browser_menu_path(titles: Sequence[str], bundle_id: str) -> bool:
+    """True iff `titles` is a non-empty menu path ending in the allowed About item for `bundle_id`."""
+    if not titles or not all(isinstance(t, str) for t in titles):
+        return False
+    allowed = _TIER1_BROWSER_MENUS_LOWER.get(bundle_id.strip().lower())
+    if not allowed:
+        return False
+    return titles[-1].strip().lower() in allowed
+
+
+def check_browser_verb(bundle_id: str, verb: str, params: Mapping[str, Any] | None = None) -> str:
+    """Return an error message if `verb`/`params` is refused for a browser session, else empty string."""
+    if not is_browser(bundle_id):
+        return ""
+    if verb in TIER1_BROWSER_DENIED_VERBS:
+        return f"Verb {verb} is not allowed in browser sessions"
+    if verb == "menu":
+        titles = (params or {}).get("titles")
+        if not isinstance(titles, (list, tuple)) or not is_allowed_browser_menu_path(titles, bundle_id):
+            return "Menu in a browser session is limited to its About item"
+    return ""
 
 
 def chromium_relaunch_id(bundle_id: str) -> str:
@@ -119,14 +158,14 @@ def is_mau_app(bundle_id: str) -> bool:
 
 
 # Phase 3 Squirrel / Electron apps whose App menu exposes "Check for Updates…" -> "Restart to Update".
-SQUIRREL_APPS: dict[str, str] = {
+SQUIRREL_APPS: Mapping[str, str] = MappingProxyType({
     "com.tinyspeck.slackmacgap": "slack",
     "com.hnc.Discord": "discord",
     "com.todesktop.230313mzl4w4u92": "cursor",
     "com.anthropic.claudefordesktop": "claude",
     "com.microsoft.VSCode": "vscode",
-}
-_SQUIRREL_BY_LOWER: dict[str, str] = {bid.lower(): slug for bid, slug in SQUIRREL_APPS.items()}
+})
+_SQUIRREL_BY_LOWER: Mapping[str, str] = MappingProxyType({bid.lower(): slug for bid, slug in SQUIRREL_APPS.items()})
 
 
 def squirrel_slug(bundle_id: str) -> str:

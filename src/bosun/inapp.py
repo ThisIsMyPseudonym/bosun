@@ -11,8 +11,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import machine, proc, registry, relaunch, trace
-from .collectors.mac import App, app_is_newer, read_app
+from . import config, machine, proc, registry, relaunch, trace
+from .collectors.mac import App, read_app
 from .computer_use import (
     guard,
     helper as cu_helper,
@@ -20,24 +20,12 @@ from .computer_use import (
     staging as cu_staging,
     steps as cu_steps,
     store as cu_store,
+    wait as cu_wait,
 )
 from .computer_use.plans import (
-    CHROMIUM_PLAN,
-    DEFAULT_NOT_OFFERED_PHRASES,
-    DOCKER_PLAN,
-    FIREFOX_PLAN,
-    SPARKLE_PLAN,
-    SPOTIFY_PLAN,
-    SQUIRREL_PLAN,
-    ZOOM_PLAN,
-    MatchResult,
-    Plan,
-    Step,
-    detect_not_offered,
-    match_step,
-    normalize_label,
-    plan_for,
-    sparkle_localized_strings,
+    CHROMIUM_PLAN, DEFAULT_NOT_OFFERED_PHRASES, DOCKER_PLAN, FIREFOX_PLAN, SPARKLE_PLAN,
+    SPOTIFY_PLAN, SQUIRREL_PLAN, ZOOM_PLAN, MatchResult, Plan, Step,
+    detect_not_offered, match_step, normalize_label, plan_for, sparkle_localized_strings,
 )
 from .store import Store
 
@@ -46,13 +34,14 @@ log = logging.getLogger(__name__)
 POLL_SLEEP_S = cu_steps.POLL_SLEEP_S
 LAUNCH_WAIT_S = 15.0
 RESTART_WAIT_S = 20.0
-BUNDLE_STABLE_S = 3.0
+BUNDLE_STABLE_S = config.BUNDLE_STABLE_S
 
 _RUN_LOCK = threading.Lock()
 _ACTIVE: dict[str, Any] | None = None
 
 OpenSessionFn = Callable[..., Any]
 LaunchFn = Callable[[Path], None]
+SecurityAgentFn = cu_wait.SecurityAgentFn
 
 
 @dataclass(frozen=True)
@@ -84,6 +73,9 @@ class _RunnerDeps:
     restart_wait_s: float | None = None
     staged_fn: cu_steps.StagedFn | None = None
     relaunch_fn: cu_steps.RelaunchFn | None = None
+    security_agent_fn: SecurityAgentFn | None = None
+    staged_stable_s: float = config.BUNDLE_STABLE_S
+    no_update_wait_s: float = config.CHROMIUM_NO_UPDATE_WAIT_S
 
 
 def is_busy() -> bool:
@@ -123,9 +115,7 @@ def release_lock() -> None:
 
 def _default_staged(app_id: str, bundle_path: Path) -> str | None:
     app = relaunch.APPS.get(app_id)
-    if app is None:
-        return None
-    return relaunch.staged(replace(app, mac_bundle=str(bundle_path)))
+    return relaunch.staged(replace(app, mac_bundle=str(bundle_path))) if app is not None else None
 
 
 def _default_relaunch(app_id: str, bundle_path: Path) -> tuple[bool, str]:
@@ -156,43 +146,14 @@ def _ensure_running(bundle_path: Path, deps: _RunnerDeps) -> tuple[bool, bool, s
     return alive, True, "" if alive else f"{bundle_path.stem} did not start in time."
 
 
-def _plist_mtime_ns(bundle_path: Path) -> int:
-    try:
-        return (bundle_path / "Contents" / "Info.plist").stat().st_mtime_ns
-    except OSError:
-        return 0
-
-
 def _wait_for_install_completion(
     snap: guard.BeforeSnapshot, overall_deadline: float, deps: _RunnerDeps,
+    *, check_auth: SecurityAgentFn | None = None,
 ) -> str:
-    """Poll up to the plan deadline until a changed bundle exists and stays stable; wait through missing/mid-swap."""
-    now_t = deps.clock()
-    end = overall_deadline if deps.restart_wait_s is None else min(overall_deadline, now_t + deps.restart_wait_s)
-    need_stable = BUNDLE_STABLE_S if end > now_t else 0.0
-    last_sig: tuple[str, str, str, int] | None = None
-    stable_since: float | None = None
-    while True:
-        exists = snap.bundle_path.exists() or snap.bundle_path.is_symlink()
-        cur = deps.read_app(snap.bundle_path) if exists else None
-        if cur is None:
-            last_sig, stable_since = None, None
-            if deps.clock() >= end:
-                return "mid_swap"
-        else:
-            changed = (cur.bundle_id != snap.bundle_id) or app_is_newer(cur.version, snap.version, snap.build)
-            if changed:
-                sig = (cur.bundle_id, cur.version, cur.build, _plist_mtime_ns(snap.bundle_path))
-                now_t = deps.clock()
-                if sig != last_sig:
-                    last_sig, stable_since = sig, now_t
-                if need_stable <= 0.0 or (stable_since is not None and now_t - stable_since >= need_stable) or now_t >= end:
-                    return "changed"
-            else:
-                last_sig, stable_since = None, None
-                if deps.clock() >= end:
-                    return "timeout_unchanged"
-        deps.pause(min(POLL_SLEEP_S, max(0.05, end - deps.clock())))
+    return cu_wait.wait_for_install_completion(
+        snap, overall_deadline, read_app=deps.read_app, pause=deps.pause, clock=deps.clock,
+        restart_wait_s=deps.restart_wait_s, stable_s=BUNDLE_STABLE_S, check_auth=check_auth,
+    )
 
 
 def _finalize(
@@ -213,27 +174,62 @@ def _finalize(
                       step=step, version_before=version_before, version_after=version_after, restored=restored, reason=clean_reason)
 
 
+def _after_stopped_or_not_offered(
+    store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
+    step_out: cu_steps.StepOutcome, *, version_wanted: str, launched_by_bosun: bool, deps: _RunnerDeps,
+) -> RunOutcome:
+    if step_out.status == "stopped" and step_out.mutated and not step_out.needs_password:
+        cu_store.update_run(store, run_id, step="after_check")
+        _update_active(step="after_check")
+        with trace.span("inapp", "after_check", plan=plan.family, bundle_id=snap.bundle_id) as sp:
+            res = guard.after(
+                snap, store=store, kept_root=guard.kept_root_for(data_dir), ok=False, mutated=True,
+                failure_reason=step_out.reason, verify_only=True, launch_fn=deps.launch_bg,
+                run=deps.run_cmd, read=deps.read_app, pause=deps.pause, clock=deps.clock,
+            )
+            sp.set(status=res.status, restored=res.restored, version_after=res.version_after)
+        return _finalize(
+            store, tr, run_id, plan_name=plan.family, step="after_check" if res.restored else step_out.step,
+            version_before=snap.version, version_after=res.version_after, status=res.status,
+            restored=res.restored, reason=res.reason, now_fn=deps.now,
+        )
+    if step_out.status == "not_offered" and version_wanted and not step_out.mutated and step_out.acted:
+        cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
+    if launched_by_bosun and step_out.status == "not_offered":
+        guard.quit_bundle(snap.bundle_path, deps.run_cmd)
+    cu_staging.discard_copy(snap.kept_copy)
+    return _finalize(
+        store, tr, run_id, plan_name=plan.family, step=step_out.step, version_before=snap.version,
+        version_after=snap.version, status=step_out.status, restored=False, reason=step_out.reason, now_fn=deps.now,
+    )
+
+
 def _after_steps(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
     step_out: cu_steps.StepOutcome, *,
     version_wanted: str, launched_by_bosun: bool, overall_deadline: float, deps: _RunnerDeps,
+    wait_state: str | None = None,
 ) -> RunOutcome:
     if step_out.status in ("not_offered", "stopped"):
-        if step_out.status == "not_offered" and version_wanted and not step_out.mutated:
-            cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
-        if launched_by_bosun and step_out.status == "not_offered":
-            guard.quit_bundle(snap.bundle_path, deps.run_cmd)
-        cu_staging.discard_copy(snap.kept_copy)
-        return _finalize(
-            store, tr, run_id, plan_name=plan.family, step=step_out.step, version_before=snap.version,
-            version_after=snap.version, status=step_out.status, restored=False, reason=step_out.reason, now_fn=deps.now,
+        return _after_stopped_or_not_offered(
+            store, data_dir, run_id, tr, plan, snap, step_out,
+            version_wanted=version_wanted, launched_by_bosun=launched_by_bosun, deps=deps,
         )
     cu_store.update_run(store, run_id, step="after_check")
     _update_active(step="after_check")
-    wait_state = "changed"
-    if step_out.mutated and (step_out.ok or step_out.helper_died):
-        wait_state = _wait_for_install_completion(snap, overall_deadline, deps)
-    if wait_state == "mid_swap":
+    resolved_wait = wait_state if wait_state is not None else (
+        _wait_for_install_completion(snap, overall_deadline, deps, check_auth=deps.security_agent_fn)
+        if step_out.mutated and (step_out.ok or step_out.helper_died) else "changed"
+    )
+    if resolved_wait == "needs_password":
+        cu_staging.discard_copy(snap.kept_copy)
+        return _finalize(
+            store, tr, run_id, plan_name=plan.family, step="needs_password", version_before=snap.version,
+            version_after=snap.version, status="stopped", restored=False,
+            reason=f"{snap.app_name} is asking for your administrator password; finish the update in {snap.app_name}.",
+            now_fn=deps.now,
+        )
+    if resolved_wait == "mid_swap":
         return _finalize(
             store, tr, run_id, plan_name=plan.family, step="after_check", version_before=snap.version,
             version_after="", status="partial", restored=False,
@@ -246,7 +242,7 @@ def _after_steps(
             run=deps.run_cmd, read=deps.read_app, pause=deps.pause, clock=deps.clock,
         )
         sp.set(status=res.status, restored=res.restored, version_after=res.version_after)
-    if res.status == "not_offered" and version_wanted and not step_out.mutated:
+    if res.status == "not_offered" and version_wanted and not step_out.mutated and step_out.acted:
         cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
     if launched_by_bosun and res.ok:
         guard.quit_bundle(snap.bundle_path, deps.run_cmd)
@@ -266,13 +262,30 @@ def _reason_for_actor(actor: str) -> str:
     return "offer_in_app_update" if registry.is_automation(actor) else "in_app_update"
 
 
+def _run_session_body(
+    store: Store, run_id: int, sess: Any, plan: Plan, snap: guard.BeforeSnapshot,
+    state: dict[str, Any], overall_deadline: float, deps: _RunnerDeps,
+) -> tuple[cu_steps.StepOutcome, str | None]:
+    step_out = cu_steps.run_plan_steps(
+        store, run_id, sess, plan, snap, state, overall_deadline=overall_deadline,
+        on_step=lambda name: _update_active(step=name), pause=deps.pause, clock=deps.clock,
+        staged_fn=deps.staged_fn, relaunch_fn=deps.relaunch_fn,
+        verify_bundle_fn=lambda s: guard.verify_bundle(s, run=deps.run_cmd, read=deps.read_app, pause=deps.pause),
+        staged_stable_s=deps.staged_stable_s, no_update_wait_s=deps.no_update_wait_s,
+    )
+    pre_wait: str | None = None
+    if step_out.ok and step_out.mutated:
+        check_auth = deps.security_agent_fn or (lambda: cu_steps.security_agent_active(sess))
+        pre_wait = _wait_for_install_completion(snap, overall_deadline, deps, check_auth=check_auth)
+    return step_out, pre_wait
+
+
 def _execute_in_session(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
     *, version_wanted: str, actor: str, deps: _RunnerDeps,
 ) -> RunOutcome:
-    state: dict[str, Any] = {"mutated": False, "last_step": plan.steps[0].name, "activated": [False]}
-    launched_by_bosun = False
-    overall_deadline = deps.clock() + plan.timeout_s
+    state: dict[str, Any] = {"mutated": False, "acted": False, "last_step": plan.steps[0].name, "activated": [False]}
+    launched_by_bosun, overall_deadline, pre_wait = False, deps.clock() + plan.timeout_s, None
     try:
         with deps.open_session(
             data_dir, bundle_id=snap.bundle_id, bundle_path=snap.bundle_path,
@@ -285,13 +298,7 @@ def _execute_in_session(
                     store, tr, run_id, plan_name=plan.family, step="launch", version_before=snap.version,
                     version_after=snap.version, status="failed", restored=False, reason=start_err, now_fn=deps.now,
                 )
-            step_out = cu_steps.run_plan_steps(
-                store, run_id, sess, plan, snap, state,
-                overall_deadline=overall_deadline,
-                on_step=lambda name: _update_active(step=name),
-                pause=deps.pause, clock=deps.clock,
-                staged_fn=deps.staged_fn, relaunch_fn=deps.relaunch_fn,
-            )
+            step_out, pre_wait = _run_session_body(store, run_id, sess, plan, snap, state, overall_deadline, deps)
     except cu_helper.HelperDeclined as exc:
         cu_staging.discard_copy(snap.kept_copy)
         return _finalize(
@@ -308,13 +315,39 @@ def _execute_in_session(
             )
         step_out = cu_steps.StepOutcome(
             False, "failed", str(state["last_step"]), True,
-            f"Bosun Helper session ended during {state['last_step']}: {exc}", helper_died=True,
+            f"Bosun Helper session ended during {state['last_step']}: {exc}",
+            helper_died=True, acted=bool(state.get("acted")),
         )
     return _after_steps(
         store, data_dir, run_id, tr, plan, snap, step_out,
         version_wanted=version_wanted, launched_by_bosun=launched_by_bosun,
-        overall_deadline=overall_deadline, deps=deps,
+        overall_deadline=overall_deadline, deps=deps, wait_state=pre_wait,
     )
+
+
+def _run_preflight_and_session(
+    store: Store, data_dir: Path, item: Mapping[str, Any], tr: trace.Run, rid: int,
+    plan: Plan | None, bundle_id: str, actor: str, deps: _RunnerDeps,
+) -> RunOutcome:
+    app_name, v_before, v_wanted = str(item.get("name") or ""), str(item.get("installed") or ""), str(item.get("available") or "")
+    plan_name = plan.family if plan is not None else ""
+    if not machine.IS_MAC:
+        return _finalize(store, tr, rid, plan_name=plan_name, step="before_check", version_before=v_before,
+                         version_after=v_before, status="failed", restored=False, reason=cu_policy.MAC_ONLY_MSG, now_fn=deps.now)
+    if plan is None:
+        return _finalize(store, tr, rid, plan_name="", step="before_check", version_before=v_before,
+                         version_after=v_before, status="failed", restored=False,
+                         reason=f"No scripted Tier 1 plan for {app_name or bundle_id}.", now_fn=deps.now)
+    with trace.span("inapp", "before_check", plan=plan.family, bundle_id=bundle_id) as sp:
+        snap, err = guard.before(str(item.get("location") or ""), kept_root=guard.kept_root_for(data_dir),
+                                 app_name=app_name, run=deps.run_cmd, read=deps.read_app, home=deps.home)
+        if err or snap is None:
+            sp.fail(err or "pre-update check failed")
+            return _finalize(store, tr, rid, plan_name=plan.family, step="before_check", version_before=v_before,
+                             version_after=v_before, status="failed", restored=False, reason=err or "Pre-update check failed.", now_fn=deps.now)
+        sp.set(version=snap.version, team=snap.team, kept=snap.kept_copy is not None)
+        cu_store.update_run(store, rid, version_before=snap.version, plan=plan.family)
+    return _execute_in_session(store, data_dir, rid, tr, plan, snap, version_wanted=v_wanted, actor=actor, deps=deps)
 
 
 def run_tier1(
@@ -323,44 +356,33 @@ def run_tier1(
     open_session_fn: OpenSessionFn | None = None, run_cmd: Callable[..., proc.Result] | None = None,
     read_app_fn: Callable[[Path], App | None] | None = None, launch_bg_fn: LaunchFn | None = None,
     staged_fn: cu_steps.StagedFn | None = None, relaunch_fn: cu_steps.RelaunchFn | None = None,
+    security_agent_fn: SecurityAgentFn | None = None,
     pause: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
     now_fn: Callable[[], float] = time.time, home: Path | None = None, restart_wait_s: float | None = None,
+    staged_stable_s: float | None = None, no_update_wait_s: float | None = None,
 ) -> RunOutcome:
     """Execute a Tier 1 scripted in-app update with single-run lock, before/after guard, and tracing."""
-    deps = _RunnerDeps(open_session_fn or cu_helper.open_session, run_cmd or proc.run, read_app_fn or read_app,
-                       launch_bg_fn or _default_launch_bg, pause, clock, now_fn, home, restart_wait_s,
-                       staged_fn or _default_staged, relaunch_fn or _default_relaunch)
+    deps = _RunnerDeps(
+        open_session_fn or cu_helper.open_session, run_cmd or proc.run, read_app_fn or read_app,
+        launch_bg_fn or _default_launch_bg, pause, clock, now_fn, home, restart_wait_s,
+        staged_fn or _default_staged, relaunch_fn or _default_relaunch, security_agent_fn,
+        config.BUNDLE_STABLE_S if staged_stable_s is None else staged_stable_s,
+        config.CHROMIUM_NO_UPDATE_WAIT_S if no_update_wait_s is None else no_update_wait_s,
+    )
     item_key, app_name = str(item.get("key") or ""), str(item.get("name") or "")
     v_before, v_wanted = str(item.get("installed") or ""), str(item.get("available") or "")
     bundle_id, is_sparkle = cu_store.resolve_item_bundle(item)
     plan = plan_for(bundle_id, is_sparkle=is_sparkle, kind=str(item.get("kind") or ""))
-    plan_name = plan.family if plan is not None else ""
     if not lock_held and not try_acquire({"item_key": item_key, "bundle_id": bundle_id, "app_name": app_name, "step": "starting"}):
         raise RuntimeError("Another in-app update is already running")
     try:
         with trace.run("in_app_update", subject=item_key or bundle_id, actor=actor, trace_id=trace_id) as tr:
             rid = run_id if run_id is not None else cu_store.create_run(
                 store, trace_id=tr.trace_id, item_key=item_key, bundle_id=bundle_id, app_name=app_name,
-                tier=1, plan=plan_name, version_before=v_before, version_wanted=v_wanted,
-                actor=actor, step="before_check", now=deps.now(),
+                tier=1, plan=plan.family if plan is not None else "", version_before=v_before,
+                version_wanted=v_wanted, actor=actor, step="before_check", now=deps.now(),
             )
-            if not machine.IS_MAC:
-                return _finalize(store, tr, rid, plan_name=plan_name, step="before_check", version_before=v_before,
-                                 version_after=v_before, status="failed", restored=False, reason=cu_policy.MAC_ONLY_MSG, now_fn=deps.now)
-            if plan is None:
-                return _finalize(store, tr, rid, plan_name="", step="before_check", version_before=v_before,
-                                 version_after=v_before, status="failed", restored=False,
-                                 reason=f"No scripted Tier 1 plan for {app_name or bundle_id}.", now_fn=deps.now)
-            with trace.span("inapp", "before_check", plan=plan.family, bundle_id=bundle_id) as sp:
-                snap, err = guard.before(str(item.get("location") or ""), kept_root=guard.kept_root_for(data_dir),
-                                         app_name=app_name, run=deps.run_cmd, read=deps.read_app, home=deps.home)
-                if err or snap is None:
-                    sp.fail(err or "pre-update check failed")
-                    return _finalize(store, tr, rid, plan_name=plan.family, step="before_check", version_before=v_before,
-                                     version_after=v_before, status="failed", restored=False, reason=err or "Pre-update check failed.", now_fn=deps.now)
-                sp.set(version=snap.version, team=snap.team, kept=snap.kept_copy is not None)
-                cu_store.update_run(store, rid, version_before=snap.version, plan=plan.family)
-            return _execute_in_session(store, data_dir, rid, tr, plan, snap, version_wanted=v_wanted, actor=actor, deps=deps)
+            return _run_preflight_and_session(store, data_dir, item, tr, rid, plan, bundle_id, actor, deps)
     finally:
         release_lock()
 
