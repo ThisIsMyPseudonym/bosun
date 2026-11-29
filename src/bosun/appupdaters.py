@@ -115,15 +115,16 @@ def parse_msupdate_list(text: str) -> set[str] | None:
     return None
 
 
-def mau_offers(store: Store | None, run: Callable[..., proc.Result] = proc.run,
+def mau_offers(store: Store | None, run: Callable[..., proc.Result] | None = None,
                msupdate: str = MSUPDATE) -> set[str] | None:
     """What Microsoft AutoUpdate offers right now, asked at most every six hours. None: couldn't ask."""
+    run_fn = run or proc.run
     cached = store.cache_get("updater", "mau", max_age_hours=MAU_CACHE_HOURS) if store else None
     if isinstance(cached, dict) and isinstance(cached.get("ids"), list):
         return set(cached["ids"])
     if not Path(msupdate).exists():
         return None
-    r = run([msupdate, "--list", "--format", "plist"], timeout=120)
+    r = run_fn([msupdate, "--list", "--format", "plist"], timeout=120)
     offered = parse_msupdate_list(r.stdout + "\n" + r.stderr) if r.ok else None
     if offered is None:
         log.warning("could not ask Microsoft AutoUpdate what it offers (exit %s)", r.returncode)
@@ -234,7 +235,7 @@ class Asker:
     """Answers for one refresh: AutoUpdate is asked once however many Microsoft apps are behind."""
 
     def __init__(self, store: Store | None = None, http: httpx.Client | None = None,
-                 run: Callable[..., proc.Result] = proc.run, msupdate: str = MSUPDATE):
+                 run: Callable[..., proc.Result] | None = None, msupdate: str = MSUPDATE):
         self.store, self._http, self._run, self._msupdate = store, http, run, msupdate
         self._mau: set[str] | None = None
         self._mau_asked = False

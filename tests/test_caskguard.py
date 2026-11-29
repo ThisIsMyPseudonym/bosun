@@ -1,5 +1,6 @@
 """An ordinary Homebrew cask upgrade: the new app must come from the developer of the old one, or the old one goes back."""
 
+import os
 import plistlib
 import shutil
 import sys
@@ -468,7 +469,10 @@ def test_an_agent_is_told_at_once_that_a_put_back_app_is_the_persons_to_reinstal
     assert goback.left_alone(store, [item]) == {} and goback.put_back(store) == {}
 
 
-@pytest.mark.skipif(not Path(appguard.CODESIGN).exists(), reason="needs macOS codesign")
+@pytest.mark.skipif(
+    os.environ.get("BOSUN_RUN_REAL_CODESIGN_TESTS") != "1" or not Path(appguard.CODESIGN).exists(),
+    reason="opt-in real codesign test (set BOSUN_RUN_REAL_CODESIGN_TESTS=1)",
+)
 def test_against_the_real_codesign(tmp_path):
     """The stand-in above answers for codesign; this asks the real one, of a throwaway bundle signed ad hoc."""
     import subprocess

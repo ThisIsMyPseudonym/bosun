@@ -67,9 +67,10 @@ def listing(root: Path, home: Path | None = None, read: Callable[[Path], App | N
     return out
 
 
-def restore(root: Path, bundle_id: str, run: Callable[..., proc.Result] = proc.run, home: Path | None = None,
+def restore(root: Path, bundle_id: str, run: Callable[..., proc.Result] | None = None, home: Path | None = None,
             read: Callable[[Path], App | None] = read_app) -> dict:
     """Put the kept copy back. -> {"name", "version", "left", "path"}. Raises GoBackError, with nothing changed."""
+    run_fn = run or proc.run
     folder = root / bundle_id
     entry = _entry(root, folder, home, read) if appguard._ID.fullmatch(bundle_id or "") else None
     if entry is None:
@@ -77,7 +78,7 @@ def restore(root: Path, bundle_id: str, run: Callable[..., proc.Result] = proc.r
     copy, was, path, now = entry
     if copy.parent.stat().st_mtime + appguard.KEEP_DAYS * 86400 <= time.time():
         raise GoBackError("Bosun has no earlier copy of that app to go back to.")  # past its keep date
-    ps = run([PS, "-axo", "comm="], timeout=30)
+    ps = run_fn([PS, "-axo", "comm="], timeout=30)
     if not ps.ok or appguard.running(path, ps.stdout):
         raise GoBackError(f"Quit {path.stem} first (save your work), then go back.")
     try:
@@ -89,17 +90,17 @@ def restore(root: Path, bundle_id: str, run: Callable[..., proc.Result] = proc.r
     # Who signed what is installed now is the reference, and it must hold (not only be printed). The kept copy
     # sits in the data folder, where anything running as you could have changed it: it is put back only if, as
     # copied into place, it is signed by that same developer (appguard.restore checks the copy it made).
-    there = appguard.signer(path, run)
-    if there is None or not appguard.signed_by(path, there.team, run):
+    there = appguard.signer(path, run_fn)
+    if there is None or not appguard.signed_by(path, there.team, run_fn):
         raise GoBackError(f"{path.stem} has no developer signature Bosun can check the kept copy against, so it "
                           "won't swap them.")
     # in full, nested code too, when what is installed passes that itself (some apps never do, as shipped)
-    deep = appguard.verifies_deep(path, run)
-    if not appguard.signed_by(copy, there.team, run, deep=deep):
+    deep = appguard.verifies_deep(path, run_fn)
+    if not appguard.signed_by(copy, there.team, run_fn, deep=deep):
         raise GoBackError(f"The kept copy of {path.stem} {was.version} is not signed by the developer of the one "
                           "installed now, or no longer verifies, so Bosun won't put it back.")
     try:
-        appguard.restore(copy, path, run, team=there.team, deep=deep)
+        appguard.restore(copy, path, run_fn, team=there.team, deep=deep)
     except (appguard.GuardError, OSError) as exc:
         raise GoBackError(str(exc)) from exc
     log.info("went back: %s %s -> %s", path, now.version, was.version)

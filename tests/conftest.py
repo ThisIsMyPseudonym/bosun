@@ -137,8 +137,8 @@ def _no_real_launch_relaunch_or_launchctl(monkeypatch):
 
     real_proc_run = proc.run
     forbidden_bins = frozenset({
-        "launchctl", "pkill", "pgrep", "taskkill", "tasklist",
-        "open", "ps", "osascript", "codesign", "spctl",
+        "launchctl", "pkill", "pgrep", "killall", "taskkill", "tasklist",
+        "open", "ps", "osascript", "codesign", "spctl", "msupdate",
     })
 
     @functools.wraps(real_proc_run)
