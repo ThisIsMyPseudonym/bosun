@@ -339,10 +339,24 @@ def refresh(s: Settings, store: Store, only: set[str] | None = None, auto_upgrad
     return out
 
 
+def _reconcile_pending_in_app(s: Settings, store: Store) -> None:
+    """Verify any pending post-password in-app updates (promote or roll back) before reading Mac apps."""
+    if not machine.IS_MAC or store.read_only:
+        return
+    try:
+        from .computer_use import guard as cu_guard, recovery as cu_recovery
+
+        cu_recovery.reconcile_pending_verifications(store, kept_root=cu_guard.kept_root_for(s.data_dir))
+    except Exception:
+        log.exception("reconciling pending in-app verifications failed")
+
+
 def _refresh(s: Settings, store: Store, only: set[str] | None, auto_upgrade: bool,
              upgrader: Upgrader | None = None) -> dict:
     started = time.time()
     outages.clear()
+    if only is None or (only & {"mac-apps", "brew"}):
+        _reconcile_pending_in_app(s, store)
     prev = store.latest_snapshot() if only else None
     tools, errors = _update_scanner(s, store, only)
     items, collect_errors = collect_all(s, only)
@@ -441,6 +455,8 @@ def _recheck(s: Settings, store: Store, sources: set[str]) -> dict:
     collectors = {COLLECTOR_FOR[x] for x in sources if x in COLLECTOR_FOR}
     if not collectors:
         return {"snapshot": prev["id"], "items": len(prev["items"]), "errors": [], "rechecked": []}
+    if collectors & {"mac-apps", "brew"}:
+        _reconcile_pending_in_app(s, store)
     fresh, errors = collect_all(s, collectors)
     fresh = [i for i in fresh if not i.project_scoped]
     projects = _projects_of(prev)

@@ -148,6 +148,13 @@ def _is_dialog_root(node: AxNode) -> bool:
     return node.role in _DIALOG_ROLES or node.subrole in _DIALOG_ROLES
 
 
+def _is_not_offered_root(node: AxNode, allowed_windows: set[str]) -> bool:
+    """True for dialog/sheet roots OR window roots whose title matches the plan's allowed update windows."""
+    if _is_dialog_root(node):
+        return True
+    return bool(allowed_windows and node.title and normalize_label(node.title) in allowed_windows)
+
+
 def _collect_not_offered_texts(node: AxNode, out: list[str]) -> None:
     if node.role in _SKIP_NOT_OFFERED_ROLES:
         return
@@ -162,21 +169,27 @@ def _collect_not_offered_texts(node: AxNode, out: list[str]) -> None:
         _collect_not_offered_texts(child, out)
 
 
-def _tree_texts(tree: AxTree) -> tuple[str, ...]:
-    """Collect short static/title text strictly from dialog and sheet roots (never main content windows)."""
+def _tree_texts(tree: AxTree, window_titles: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Collect short static/title text from dialog/sheet roots or windows matching `window_titles`."""
+    allowed_windows = {normalize_label(t) for t in window_titles if t.strip()}
     out: list[str] = []
     for root in tree.sheets:
         _collect_not_offered_texts(root, out)
     for root in tree.windows:
-        if _is_dialog_root(root):
+        if _is_not_offered_root(root, allowed_windows):
             _collect_not_offered_texts(root, out)
     return tuple(out)
 
 
-def detect_not_offered(tree: AxTree, phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES) -> str:
-    """Return the matched 'up to date' phrase from dialog/sheet static text or titles, else empty string."""
+def detect_not_offered(
+    tree: AxTree,
+    phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES,
+    *,
+    window_titles: tuple[str, ...] = (),
+) -> str:
+    """Return the matched 'up to date' phrase from dialog/sheet or matching update-window text, else ''."""
     norm_phrases = tuple(normalize_label(p) for p in phrases if p.strip())
-    for text in _tree_texts(tree):
+    for text in _tree_texts(tree, window_titles):
         norm = normalize_label(text)
         for phrase in norm_phrases:
             if phrase and phrase in norm:
@@ -253,6 +266,7 @@ def match_step(
     not_offered_phrases: tuple[str, ...] = DEFAULT_NOT_OFFERED_PHRASES,
     install_steps: tuple[tuple[Step, tuple[str, ...]], ...] = (),
     allow_not_offered: bool = True,
+    plan_window_titles: tuple[str, ...] = (),
 ) -> MatchResult:
     """Match a pruned `AxTree` against one planned `Step` with password, install-first, and up-to-date checks."""
     if tree.has_password_field or tree.security_agent_active:
@@ -263,7 +277,8 @@ def match_step(
     if allow_not_offered:
         has_install = any(_find_step_node(tree, st, ex)[0] is not None for st, ex in install_steps)
         if not has_install:
-            up_to_date = detect_not_offered(tree, not_offered_phrases)
+            scope_titles = (*step.window_titles, *plan_window_titles)
+            up_to_date = detect_not_offered(tree, not_offered_phrases, window_titles=scope_titles)
             if up_to_date:
                 return MatchResult("not_offered", reason=up_to_date)
     if disabled_hit is not None:

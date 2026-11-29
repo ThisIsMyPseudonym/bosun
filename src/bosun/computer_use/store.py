@@ -63,19 +63,9 @@ def _run_dict(row: Any) -> dict[str, Any] | None:
 
 
 def create_run(
-    store: Store,
-    *,
-    trace_id: str,
-    item_key: str,
-    bundle_id: str,
-    app_name: str,
-    tier: int = 1,
-    plan: str = "",
-    version_before: str = "",
-    version_wanted: str = "",
-    actor: str = "user",
-    step: str = "",
-    now: float | None = None,
+    store: Store, *, trace_id: str, item_key: str, bundle_id: str, app_name: str,
+    tier: int = 1, plan: str = "", version_before: str = "", version_wanted: str = "",
+    actor: str = "user", step: str = "", now: float | None = None,
 ) -> int:
     """Insert a new `running` row in `in_app_runs` and return its id."""
     ts = time.time() if now is None else now
@@ -84,19 +74,10 @@ def create_run(
             "INSERT INTO in_app_runs (trace_id, item_key, bundle_id, app_name, tier, plan, version_before, "
             "version_wanted, version_after, status, step, reason, restored, actor, created, finished) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'running', ?, '', 0, ?, ?, NULL)",
-            (
-                _clean(trace_id, 64),
-                _clean(item_key, 240),
-                _clean(bundle_id, 200),
-                _clean(app_name, 120),
-                int(tier),
-                _clean(plan, 40),
-                _clean(version_before, MAX_VERSION_CHARS),
-                _clean(version_wanted, MAX_VERSION_CHARS),
-                _clean(step, MAX_STEP_CHARS),
-                _clean(actor, 120) or "user",
-                ts,
-            ),
+            (_clean(trace_id, 64), _clean(item_key, 240), _clean(bundle_id, 200), _clean(app_name, 120),
+             int(tier), _clean(plan, 40), _clean(version_before, MAX_VERSION_CHARS),
+             _clean(version_wanted, MAX_VERSION_CHARS), _clean(step, MAX_STEP_CHARS),
+             _clean(actor, 120) or "user", ts),
         )
         return int(cur.lastrowid)
 
@@ -216,10 +197,18 @@ def latest_by_item(store: Store, *, limit: int = 200) -> dict[str, dict[str, Any
 
 def active_run(store: Store) -> dict[str, Any] | None:
     with store._tx() as db:
-        row = db.execute(
-            "SELECT * FROM in_app_runs WHERE status = 'running' ORDER BY created DESC, id DESC LIMIT 1"
-        ).fetchone()
+        row = db.execute("SELECT * FROM in_app_runs WHERE status = 'running' ORDER BY created DESC, id DESC LIMIT 1").fetchone()
     return _run_dict(row)
+
+
+def pending_verifications(store: Store, *, bundle_id: str | None = None) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM in_app_runs WHERE status = 'pending_verify'"
+    args: tuple[Any, ...] = (bundle_id,) if bundle_id else ()
+    if bundle_id:
+        sql += " AND bundle_id = ?"
+    with store._tx() as db:
+        rows = db.execute(f"{sql} ORDER BY created ASC, id ASC", args).fetchall()
+    return [r for r in (_run_dict(row) for row in rows) if r is not None]
 
 
 def recover_running(store: Store, *, now: float | None = None, kept_root: Path | None = None, **kw: Any) -> int:

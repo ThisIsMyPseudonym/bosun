@@ -14,13 +14,8 @@ from typing import Any
 from . import config, machine, proc, registry, relaunch, trace
 from .collectors.mac import App, read_app
 from .computer_use import (
-    guard,
-    helper as cu_helper,
-    policy as cu_policy,
-    staging as cu_staging,
-    steps as cu_steps,
-    store as cu_store,
-    wait as cu_wait,
+    guard, helper as cu_helper, policy as cu_policy, recovery as cu_recovery,
+    staging as cu_staging, steps as cu_steps, store as cu_store, wait as cu_wait,
 )
 from .computer_use.plans import (
     CHROMIUM_PLAN, DEFAULT_NOT_OFFERED_PHRASES, DOCKER_PLAN, FIREFOX_PLAN, SPARKLE_PLAN,
@@ -49,7 +44,7 @@ class RunOutcome:
     """Result of one Tier 1 scripted in-app update run."""
 
     ok: bool
-    status: str  # ok | not_offered | cancelled | stopped | failed | restored | partial
+    status: str  # ok | not_offered | no_update_staged | cancelled | stopped | failed | restored | partial
     run_id: int
     trace_id: str
     plan: str
@@ -159,12 +154,12 @@ def _wait_for_install_completion(
 def _finalize(
     store: Store, tr: trace.Run, run_id: int, *,
     plan_name: str, step: str, version_before: str, version_after: str,
-    status: str, restored: bool, reason: str, now_fn: Callable[[], float],
+    status: str, restored: bool, reason: str, now_fn: Callable[[], float], db_status: str | None = None,
 ) -> RunOutcome:
     clean_reason = cu_store.sanitize_reason(reason)
-    cu_store.finish_run(store, run_id, status=status, step=step, version_after=version_after,
+    cu_store.finish_run(store, run_id, status=db_status or status, step=step, version_after=version_after,
                         reason=clean_reason, restored=restored, now=now_fn())
-    if status in ("ok", "not_offered"):
+    if status in ("ok", "not_offered", "no_update_staged"):
         tr.note(clean_reason)
     elif status == "cancelled":
         tr.cancel(clean_reason)
@@ -174,11 +169,24 @@ def _finalize(
                       step=step, version_before=version_before, version_after=version_after, restored=restored, reason=clean_reason)
 
 
+def _pending_verify_stop(
+    store: Store, tr: trace.Run, run_id: int, plan: Plan, snap: guard.BeforeSnapshot,
+    reason: str, now_fn: Callable[[], float], *, version_after: str = "",
+) -> RunOutcome:
+    return _finalize(
+        store, tr, run_id, plan_name=plan.family, step="needs_password", version_before=snap.version,
+        version_after=version_after or snap.version, status="stopped", db_status="pending_verify",
+        restored=False, reason=reason, now_fn=now_fn,
+    )
+
+
 def _after_stopped_or_not_offered(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
     step_out: cu_steps.StepOutcome, *, version_wanted: str, launched_by_bosun: bool, deps: _RunnerDeps,
 ) -> RunOutcome:
-    if step_out.status == "stopped" and step_out.mutated and not step_out.needs_password:
+    if step_out.status == "stopped" and step_out.mutated and step_out.needs_password:
+        return _pending_verify_stop(store, tr, run_id, plan, snap, step_out.reason, deps.now)
+    if step_out.status == "stopped" and step_out.mutated:
         cu_store.update_run(store, run_id, step="after_check")
         _update_active(step="after_check")
         with trace.span("inapp", "after_check", plan=plan.family, bundle_id=snap.bundle_id) as sp:
@@ -197,61 +205,50 @@ def _after_stopped_or_not_offered(
         cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
     if launched_by_bosun and step_out.status == "not_offered":
         guard.quit_bundle(snap.bundle_path, deps.run_cmd)
-    cu_staging.discard_copy(snap.kept_copy)
-    return _finalize(
-        store, tr, run_id, plan_name=plan.family, step=step_out.step, version_before=snap.version,
-        version_after=snap.version, status=step_out.status, restored=False, reason=step_out.reason, now_fn=deps.now,
-    )
+    return _discard_and_finalize(store, tr, run_id, plan, snap, step=step_out.step,
+                                 status=step_out.status, reason=step_out.reason, now_fn=deps.now)
 
 
 def _after_steps(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
-    step_out: cu_steps.StepOutcome, *,
-    version_wanted: str, launched_by_bosun: bool, overall_deadline: float, deps: _RunnerDeps,
-    wait_state: str | None = None,
+    step_out: cu_steps.StepOutcome, *, version_wanted: str, launched_by_bosun: bool, overall_deadline: float,
+    deps: _RunnerDeps, wait_state: str | None = None, check_auth: SecurityAgentFn | None = None,
 ) -> RunOutcome:
-    if step_out.status in ("not_offered", "stopped"):
+    if step_out.status in ("not_offered", "no_update_staged", "stopped"):
         return _after_stopped_or_not_offered(
             store, data_dir, run_id, tr, plan, snap, step_out,
             version_wanted=version_wanted, launched_by_bosun=launched_by_bosun, deps=deps,
         )
+    auth_fn = check_auth or deps.security_agent_fn
     cu_store.update_run(store, run_id, step="after_check")
     _update_active(step="after_check")
     resolved_wait = wait_state if wait_state is not None else (
-        _wait_for_install_completion(snap, overall_deadline, deps, check_auth=deps.security_agent_fn)
+        _wait_for_install_completion(snap, overall_deadline, deps, check_auth=auth_fn)
         if step_out.mutated and (step_out.ok or step_out.helper_died) else "changed"
     )
     if resolved_wait == "needs_password":
-        cu_staging.discard_copy(snap.kept_copy)
-        return _finalize(
-            store, tr, run_id, plan_name=plan.family, step="needs_password", version_before=snap.version,
-            version_after=snap.version, status="stopped", restored=False,
-            reason=f"{snap.app_name} is asking for your administrator password; finish the update in {snap.app_name}.",
-            now_fn=deps.now,
-        )
+        why = f"{snap.app_name} is asking for your administrator password; finish the update in {snap.app_name}."
+        return _pending_verify_stop(store, tr, run_id, plan, snap, why, deps.now)
     if resolved_wait == "mid_swap":
-        return _finalize(
-            store, tr, run_id, plan_name=plan.family, step="after_check", version_before=snap.version,
-            version_after="", status="partial", restored=False,
-            reason=f"{snap.app_name} is still installing; check back after it finishes.", now_fn=deps.now,
-        )
+        why = f"{snap.app_name} is still installing; check back after it finishes."
+        return _finalize(store, tr, run_id, plan_name=plan.family, step="after_check", version_before=snap.version,
+                         version_after="", status="partial", restored=False, reason=why, now_fn=deps.now)
     with trace.span("inapp", "after_check", plan=plan.family, bundle_id=snap.bundle_id) as sp:
         res = guard.after(
             snap, store=store, kept_root=guard.kept_root_for(data_dir), ok=step_out.ok, mutated=step_out.mutated,
             failure_reason=step_out.reason, helper_died=step_out.helper_died, launch_fn=deps.launch_bg,
-            run=deps.run_cmd, read=deps.read_app, pause=deps.pause, clock=deps.clock,
+            check_auth=auth_fn, run=deps.run_cmd, read=deps.read_app, pause=deps.pause, clock=deps.clock,
         )
         sp.set(status=res.status, restored=res.restored, version_after=res.version_after)
+    if res.status == "needs_password":
+        return _pending_verify_stop(store, tr, run_id, plan, snap, res.reason, deps.now, version_after=res.version_after)
     if res.status == "not_offered" and version_wanted and not step_out.mutated and step_out.acted:
         cu_store.record_verdict(store, snap.bundle_id, snap.version, version_wanted, "not_offered", now=deps.now())
     if launched_by_bosun and res.ok:
         guard.quit_bundle(snap.bundle_path, deps.run_cmd)
     final_step = "after_check" if (step_out.ok or res.ok or res.restored) else step_out.step
-    return _finalize(
-        store, tr, run_id, plan_name=plan.family, step=final_step,
-        version_before=snap.version, version_after=res.version_after, status=res.status,
-        restored=res.restored, reason=res.reason, now_fn=deps.now,
-    )
+    return _finalize(store, tr, run_id, plan_name=plan.family, step=final_step, version_before=snap.version,
+                     version_after=res.version_after, status=res.status, restored=res.restored, reason=res.reason, now_fn=deps.now)
 
 
 def _reason_for_actor(actor: str) -> str:
@@ -280,6 +277,15 @@ def _run_session_body(
     return step_out, pre_wait
 
 
+def _discard_and_finalize(
+    store: Store, tr: trace.Run, run_id: int, plan: Plan, snap: guard.BeforeSnapshot,
+    *, step: str, status: str, reason: str, now_fn: Callable[[], float],
+) -> RunOutcome:
+    cu_staging.discard_copy(snap.kept_copy)
+    return _finalize(store, tr, run_id, plan_name=plan.family, step=step, version_before=snap.version,
+                     version_after=snap.version, status=status, restored=False, reason=reason, now_fn=now_fn)
+
+
 def _execute_in_session(
     store: Store, data_dir: Path, run_id: int, tr: trace.Run, plan: Plan, snap: guard.BeforeSnapshot,
     *, version_wanted: str, actor: str, deps: _RunnerDeps,
@@ -293,35 +299,28 @@ def _execute_in_session(
         ) as sess:
             ok_start, launched_by_bosun, start_err = _ensure_running(snap.bundle_path, deps)
             if not ok_start:
-                cu_staging.discard_copy(snap.kept_copy)
-                return _finalize(
-                    store, tr, run_id, plan_name=plan.family, step="launch", version_before=snap.version,
-                    version_after=snap.version, status="failed", restored=False, reason=start_err, now_fn=deps.now,
-                )
+                return _discard_and_finalize(store, tr, run_id, plan, snap, step="launch", status="failed", reason=start_err, now_fn=deps.now)
             step_out, pre_wait = _run_session_body(store, run_id, sess, plan, snap, state, overall_deadline, deps)
+            auth_fn = deps.security_agent_fn or (lambda: cu_steps.security_agent_active(sess))
+            return _after_steps(
+                store, data_dir, run_id, tr, plan, snap, step_out, version_wanted=version_wanted,
+                launched_by_bosun=launched_by_bosun, overall_deadline=overall_deadline,
+                deps=deps, wait_state=pre_wait, check_auth=auth_fn,
+            )
     except cu_helper.HelperDeclined as exc:
-        cu_staging.discard_copy(snap.kept_copy)
-        return _finalize(
-            store, tr, run_id, plan_name=plan.family, step="confirm_dialog", version_before=snap.version,
-            version_after=snap.version, status="cancelled", restored=False,
-            reason=str(exc) or "Cancelled by user", now_fn=deps.now,
-        )
+        return _discard_and_finalize(store, tr, run_id, plan, snap, step="confirm_dialog", status="cancelled",
+                                     reason=str(exc) or "Cancelled by user", now_fn=deps.now)
     except cu_helper.HelperError as exc:
         if not state["mutated"]:
-            cu_staging.discard_copy(snap.kept_copy)
-            return _finalize(
-                store, tr, run_id, plan_name=plan.family, step="helper", version_before=snap.version,
-                version_after=snap.version, status="failed", restored=False, reason=str(exc), now_fn=deps.now,
-            )
+            return _discard_and_finalize(store, tr, run_id, plan, snap, step="helper", status="failed", reason=str(exc), now_fn=deps.now)
         step_out = cu_steps.StepOutcome(
             False, "failed", str(state["last_step"]), True,
             f"Bosun Helper session ended during {state['last_step']}: {exc}",
             helper_died=True, acted=bool(state.get("acted")),
         )
     return _after_steps(
-        store, data_dir, run_id, tr, plan, snap, step_out,
-        version_wanted=version_wanted, launched_by_bosun=launched_by_bosun,
-        overall_deadline=overall_deadline, deps=deps, wait_state=pre_wait,
+        store, data_dir, run_id, tr, plan, snap, step_out, version_wanted=version_wanted,
+        launched_by_bosun=launched_by_bosun, overall_deadline=overall_deadline, deps=deps, wait_state=pre_wait,
     )
 
 
@@ -331,13 +330,14 @@ def _run_preflight_and_session(
 ) -> RunOutcome:
     app_name, v_before, v_wanted = str(item.get("name") or ""), str(item.get("installed") or ""), str(item.get("available") or "")
     plan_name = plan.family if plan is not None else ""
-    if not machine.IS_MAC:
-        return _finalize(store, tr, rid, plan_name=plan_name, step="before_check", version_before=v_before,
-                         version_after=v_before, status="failed", restored=False, reason=cu_policy.MAC_ONLY_MSG, now_fn=deps.now)
-    if plan is None:
-        return _finalize(store, tr, rid, plan_name="", step="before_check", version_before=v_before,
-                         version_after=v_before, status="failed", restored=False,
-                         reason=f"No scripted Tier 1 plan for {app_name or bundle_id}.", now_fn=deps.now)
+    if not machine.IS_MAC or plan is None:
+        why = cu_policy.MAC_ONLY_MSG if not machine.IS_MAC else f"No scripted Tier 1 plan for {app_name or bundle_id}."
+        return _finalize(store, tr, rid, plan_name=plan_name if not machine.IS_MAC else "", step="before_check",
+                         version_before=v_before, version_after=v_before, status="failed", restored=False, reason=why, now_fn=deps.now)
+    cu_recovery.reconcile_pending_verifications(
+        store, kept_root=guard.kept_root_for(data_dir), bundle_id=bundle_id, now=deps.now(),
+        run_cmd=deps.run_cmd, read_app_fn=deps.read_app, home=deps.home, pause=deps.pause, force_settle=True,
+    )
     with trace.span("inapp", "before_check", plan=plan.family, bundle_id=bundle_id) as sp:
         snap, err = guard.before(str(item.get("location") or ""), kept_root=guard.kept_root_for(data_dir),
                                  app_name=app_name, run=deps.run_cmd, read=deps.read_app, home=deps.home)

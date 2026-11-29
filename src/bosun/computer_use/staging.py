@@ -181,3 +181,22 @@ def find_staged(kept_root: Path, bundle_id: str) -> StagedMeta | None:
         if meta is not None:
             return meta
     return None
+
+
+def prune_expired_staging(kept_root: Path, *, max_age_s: float, now: float) -> int:
+    """Remove any staging slots older than `max_age_s` seconds."""
+    base = kept_root / STAGING_DIR
+    if base.is_symlink() or not base.is_dir():
+        return 0
+    removed = 0
+    for slot in list(base.iterdir()):
+        if slot.is_symlink() or not slot.is_dir():
+            continue
+        try:
+            age = now - slot.stat().st_mtime
+        except OSError:
+            continue
+        if age >= max_age_s:
+            shutil.rmtree(slot, ignore_errors=True)
+            removed += 1
+    return removed
