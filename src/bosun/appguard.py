@@ -78,22 +78,22 @@ def parse_codesign(text: str) -> Signer | None:
     return Signer(team[1], authority[1].strip() if authority else "")
 
 
-def signer(path: Path, run: Run = proc.run) -> Signer | None:
-    r = run([CODESIGN, "-dv", "--verbose=2", str(path)], timeout=60)
+def signer(path: Path, run: Run | None = None) -> Signer | None:
+    r = (run or proc.run)([CODESIGN, "-dv", "--verbose=2", str(path)], timeout=60)
     return parse_codesign(f"{r.stderr}\n{r.stdout}") if r.ok else None  # codesign describes on stderr
 
 
-def described(path: Path, run: Run = proc.run) -> tuple[Signer | None, bool]:
+def described(path: Path, run: Run | None = None) -> tuple[Signer | None, bool]:
     """-> (who the bundle says signed it, whether codesign could say). (None, True): unsigned or ad-hoc signed.
     (None, False): codesign failed for another reason, so nothing is known and nothing may be assumed."""
-    r = run([CODESIGN, "-dv", "--verbose=2", str(path)], timeout=60)
+    r = (run or proc.run)([CODESIGN, "-dv", "--verbose=2", str(path)], timeout=60)
     text = f"{r.stderr}\n{r.stdout}"
     if r.ok:
         return parse_codesign(text), True
     return None, "not signed at all" in text
 
 
-def signed_by(path: Path, team: str, run: Run = proc.run, deep: bool = False) -> bool:
+def signed_by(path: Path, team: str, run: Run | None = None, deep: bool = False) -> bool:
     """Does the bundle's signature verify, and chain to Apple with a leaf certificate of this team? `codesign
     -dv` only prints the Team ID a bundle claims; this is the check that the claim holds. The team is ten
     letters and digits, checked here, so the requirement text is fixed but for it.
@@ -103,19 +103,20 @@ def signed_by(path: Path, team: str, run: Run = proc.run, deep: bool = False) ->
     if not re.fullmatch(r"[A-Z0-9]{10}", team or ""):
         return False
     need = f'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
-    return run([CODESIGN, "--verify", *(["--deep", "--strict"] if deep else []), f"-R={need}", str(path)], timeout=600).ok
+    return (run or proc.run)([CODESIGN, "--verify", *(["--deep", "--strict"] if deep else []), f"-R={need}", str(path)], timeout=600).ok
 
 
-def verifies_deep(path: Path, run: Run = proc.run) -> bool:
-    return run([CODESIGN, "--verify", "--deep", "--strict", str(path)], timeout=600).ok
+def verifies_deep(path: Path, run: Run | None = None) -> bool:
+    return (run or proc.run)([CODESIGN, "--verify", "--deep", "--strict", str(path)], timeout=600).ok
 
 
-def assess(path: Path, run: Run = proc.run) -> str:
+def assess(path: Path, run: Run | None = None) -> str:
     """"" when the bundle's signature verifies in full and Gatekeeper accepts it; otherwise why not."""
-    verify = run([CODESIGN, "--verify", "--deep", "--strict", str(path)], timeout=600)
+    run_fn = run or proc.run
+    verify = run_fn([CODESIGN, "--verify", "--deep", "--strict", str(path)], timeout=600)
     if not verify.ok:
         return f"its signature does not verify ({_last_line(verify)})"
-    gate = run([SPCTL, "--assess", "--type", "execute", str(path)], timeout=600)
+    gate = run_fn([SPCTL, "--assess", "--type", "execute", str(path)], timeout=600)
     return "" if gate.ok else f"Gatekeeper does not accept it ({_last_line(gate)})"
 
 
@@ -161,7 +162,7 @@ def _copy(src: Path, dst: Path, run: Run) -> None:
         raise GuardError(f"could not copy {src.name}: {_last_line(r)}")
 
 
-def keep(path: Path, root: Path, bundle_id: str, version: str, run: Run = proc.run) -> Path:
+def keep(path: Path, root: Path, bundle_id: str, version: str, run: Run | None = None) -> Path:
     """Copy the bundle to `<root>/<bundle id>/<version>/<Name>.app` and return the copy. One version per app:
     an older kept copy of the same app is dropped once the new one is safely there."""
     home = root / _name(bundle_id, "bundle id")
@@ -169,7 +170,7 @@ def keep(path: Path, root: Path, bundle_id: str, version: str, run: Run = proc.r
     if dest.exists():
         shutil.rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _copy(path, dest, run)
+    _copy(path, dest, run or proc.run)
     try:  # where it came from, for the way back (goback.py)
         (dest.parent / ORIGIN).write_text(str(path), encoding="utf-8")
     except OSError:
@@ -230,7 +231,7 @@ def recover(path: Path) -> bool:
     return moved
 
 
-def restore(copy: Path, path: Path, run: Run = proc.run, team: str = "", deep: bool = False) -> None:
+def restore(copy: Path, path: Path, run: Run | None = None, team: str = "", deep: bool = False) -> None:
     """Put a kept bundle back at `path`. The copy lands beside the target first and, given `team`, must be
     signed by that team as it lies there (the kept copy sits in the user's data folder, where anything running
     as the user could have changed it). Then two renames: what is there moves aside, the copy moves in. If the
@@ -238,6 +239,7 @@ def restore(copy: Path, path: Path, run: Run = proc.run, team: str = "", deep: b
     The copy is staged under its own name, inside a hidden folder: an app whose Info.plist names no executable
     is found by macOS through the bundle's name, and under any other name codesign calls it unsigned (seen with
     a real app, DB Browser for SQLite)."""
+    run_fn = run or proc.run
     holder = path.with_name(f".{path.stem}.bosun-restore")
     staging = holder / path.name
     aside = path.with_name(f".{path.stem}.bosun-replaced.app")
@@ -246,11 +248,11 @@ def restore(copy: Path, path: Path, run: Run = proc.run, team: str = "", deep: b
     _clear(aside)
     holder.mkdir()
     try:
-        _copy(copy, staging, run)
+        _copy(copy, staging, run_fn)
     except GuardError:
         shutil.rmtree(holder, ignore_errors=True)
         raise
-    if team and not signed_by(staging, team, run, deep=deep):
+    if team and not signed_by(staging, team, run_fn, deep=deep):
         shutil.rmtree(holder, ignore_errors=True)
         raise GuardError(f"the kept copy of {path.name} could not be verified as signed by its developer, so it was not put back")
     there = path.exists() or path.is_symlink()

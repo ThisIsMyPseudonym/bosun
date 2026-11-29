@@ -113,8 +113,10 @@ def _default_staged(app_id: str, bundle_path: Path) -> str | None:
     return relaunch.staged(replace(app, mac_bundle=str(bundle_path))) if app is not None else None
 
 
-def _default_relaunch(app_id: str, bundle_path: Path) -> tuple[bool, str]:
-    return relaunch.relaunch(app_id, bundle_path=bundle_path)
+def _default_relaunch(
+    app_id: str, bundle_path: Path, *, verify_fn: relaunch.VerifyFn | None = None,
+) -> tuple[bool, str]:
+    return relaunch.relaunch(app_id, bundle_path=bundle_path, verify_fn=verify_fn)
 
 
 def _default_launch_bg(bundle_path: Path) -> None:

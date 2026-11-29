@@ -237,14 +237,20 @@ def test_decide_offer_approve_spends_approval_once_and_records_audit(tmp_path, m
     from conftest import signed_in
 
     from bosun import trace
+    from bosun import appguard
     from bosun.server import create_app
 
     st = Store(tmp_path / "bosun.db")
     base = time.time() - 60.0
-    chrome = Item(Source.BREW_CASK, "google-chrome", "Google Chrome", "130.0", "131.0", self_updates=True)
+    apps_dir = tmp_path / "Applications"
+    chrome_app = apps_dir / "Google Chrome.app"
+    (chrome_app / "Contents").mkdir(parents=True)
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    chrome = Item(Source.BREW_CASK, "google-chrome", "Google Chrome", "130.0", "131.0",
+                  location=str(chrome_app), self_updates=True)
     snap1 = st.save_snapshot([item_to_dict(chrome)], [])
     relaunches: list[str] = []
-    monkeypatch.setattr("bosun.relaunch.relaunch", lambda app_id: relaunches.append(app_id) or (True, "ok"))
+    monkeypatch.setattr("bosun.relaunch.relaunch", lambda app_id, **kw: relaunches.append(app_id) or (True, "ok"))
     monkeypatch.setattr("bosun.server.recheck", lambda *a, **k: None)
     monkeypatch.setattr("bosun.server.time.sleep", lambda _s: None)
     monkeypatch.setattr("bosun.server.trace.thread", lambda fn, args=(), name="": fn(*args))

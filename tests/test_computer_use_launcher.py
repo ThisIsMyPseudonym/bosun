@@ -198,6 +198,9 @@ def test_helper_client_refuses_stale_or_tampered_installed_helper(tmp_path, monk
 def test_built_helper_bundle_passes_codesign_verify_strict_deep_on_mac(tmp_path, monkeypatch):
     if not machine.IS_MAC or not launcher.swiftc() or not Path("/usr/bin/codesign").exists():
         pytest.skip("swiftc and codesign on macOS not available")
+    from conftest import REAL_PROC_RUN
+
+    monkeypatch.setattr(proc, "run", REAL_PROC_RUN)
 
     app = tmp_path / "Bosun.app"
     data_dir = tmp_path / "data"

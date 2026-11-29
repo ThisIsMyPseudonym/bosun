@@ -137,7 +137,11 @@ def compose(exploited: list[str], failed: list[str], ready: list[str], fresh: li
         lines.append((f"{_names(failed, 2)} didn't update" if len(failed) <= 2 else f"{len(failed)} updates didn't finish",
                       _failed_body(failed_causes)))
     if ready:
-        lines.append((f"{_names(ready, 2)}: update ready", "Relaunch it from Bosun to finish; your tabs come back."))
+        lines.append((
+            f"{_names(ready, 2)}: update ready",
+            "Relaunch it from Bosun to finish. It closes and reopens with your tabs. "
+            "Text typed into a form that isn't saved may be lost.",
+        ))
     if fresh:
         lines.append((f"{_names(fresh, 2)} need{'s' if len(fresh) == 1 else ''} you" if len(fresh) <= 2
                       else f"{len(fresh)} updates need you", f"{_names(fresh)}."))

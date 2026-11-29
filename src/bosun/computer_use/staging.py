@@ -57,9 +57,10 @@ def stage_before_copy(
     team: str,
     authority: str,
     deep_passed: bool,
-    run: RunFn = proc.run,
+    run: RunFn | None = None,
 ) -> Path:
     """Clone `path` into `<kept_root>/.in-app-staging/<bundle_id>-<tok>/<Name>.app` without touching Go back."""
+    run_fn = run or proc.run
     clean_id = appguard._name(bundle_id, "bundle id")
     base = kept_root / STAGING_DIR
     base.mkdir(parents=True, exist_ok=True)
@@ -67,7 +68,7 @@ def stage_before_copy(
     slot.mkdir(parents=True, exist_ok=True)
     dest = slot / path.name
     try:
-        appguard._copy(path, dest, run)
+        appguard._copy(path, dest, run_fn)
         (slot / appguard.ORIGIN).write_text(str(path), encoding="utf-8")
         _write_meta(
             slot / META_FILE,

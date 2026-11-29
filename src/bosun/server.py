@@ -434,12 +434,32 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             log.exception("checking for staged app updates failed")
             return []
 
+    def _resolve_relaunch_bundle(app_id: str) -> Path | None:
+        known = _items_by_key()
+        for key in relaunch.APPS[app_id].item_keys:
+            item = known.get(key)
+            bundle = _app_bundle(item) if item else None
+            if bundle is not None and bundle.is_dir():
+                return bundle
+        fallback = appguard.bundle(relaunch.APPS[app_id].mac_bundle, home=Path.home())
+        return fallback if (fallback is not None and fallback.is_dir()) else None
+
     def _run_relaunch(app_id: str, job_id: int) -> None:
         job = store.job(job_id) or {}
         with trace.run("relaunch", subject=app_id, actor=job.get("actor") or None,
                        trace_id=job.get("trace_id") or None, parent=job.get("parent_trace", "")) as run:
             try:
-                ok, message = relaunch.relaunch(app_id)
+                if machine.IS_MAC:
+                    bundle_path = _resolve_relaunch_bundle(app_id)
+                    if bundle_path is None:
+                        ok, message = False, (
+                            f"Could not resolve an installed app bundle for {relaunch.APPS[app_id].name}; "
+                            "refusing to relaunch by process name."
+                        )
+                    else:
+                        ok, message = relaunch.relaunch(app_id, bundle_path=bundle_path)
+                else:
+                    ok, message = relaunch.relaunch(app_id)
             except Exception as exc:
                 log.exception("relaunch of %s failed", app_id)
                 ok, message = False, f"Relaunch failed: {exc}"

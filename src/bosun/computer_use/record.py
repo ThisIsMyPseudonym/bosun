@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TextIO
 
-from .. import machine, proc, redact
+from .. import machine, redact
 from ..collectors.mac import App, scan_apps
 from . import helper, policy, tree
 
@@ -309,7 +309,7 @@ def _fetch_raw_tree(
     app: App,
     *,
     helper_app: Path | None,
-    run: helper.RunFn,
+    run: helper.RunFn | None,
     stream: TextIO,
 ) -> dict[str, Any]:
     print(
@@ -339,7 +339,7 @@ def record_ax(
     out_root: Path = DEFAULT_OUT_ROOT,
     state: str = "",
     helper_app: Path | None = None,
-    run: helper.RunFn = proc.run,
+    run: helper.RunFn | None = None,
     out: TextIO | None = None,
     inp: TextIO | None = None,
     yes: bool = False,

@@ -103,9 +103,21 @@ def test_cancel_waiting_job(client):
     assert client.post(f"/api/jobs/{job_id}/cancel", headers=h).status_code == 409
 
 
-def test_relaunch_endpoint(client, monkeypatch):
+def test_relaunch_endpoint(client, tmp_path, monkeypatch):
+    import dataclasses
+
+    from bosun import appguard, relaunch
+
     done = []
-    monkeypatch.setattr("bosun.relaunch.relaunch", lambda app: done.append(app) or (True, "restarted"))
+    apps_dir = tmp_path / "Applications"
+    chrome = apps_dir / "Google Chrome.app"
+    (chrome / "Contents").mkdir(parents=True)
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (apps_dir,))
+    monkeypatch.setattr(relaunch, "APPS", {
+        **relaunch.APPS,
+        "chrome": dataclasses.replace(relaunch.APPS["chrome"], mac_bundle=str(chrome)),
+    })
+    monkeypatch.setattr("bosun.relaunch.relaunch", lambda app, **kw: done.append(app) or (True, "restarted"))
     monkeypatch.setattr("bosun.relaunch.pending", lambda: [{"app": "chrome", "name": "Google Chrome", "version": "2", "keys": []}])
     assert client.get("/api/state").json()["relaunch"][0]["app"] == "chrome"
     h = {"x-bosun-token": TOKEN}

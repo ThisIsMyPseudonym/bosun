@@ -31,26 +31,26 @@ def test_windows_staged_when_new_exe_is_waiting(tmp_path):
     assert relaunch.win_staged(CHROME, tmp_path / "missing") is None
 
 
-def test_relaunch_never_force_kills_and_reports_a_stuck_app(monkeypatch):
+def test_relaunch_never_force_kills_and_reports_a_stuck_app(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(relaunch.proc, "run", lambda argv, **kw: calls.append(argv) or Result(tuple(argv), 0, "", ""))
     monkeypatch.setattr(relaunch, "_running", lambda app: True)  # it never closes
     monkeypatch.setattr(relaunch, "_launch", lambda app: calls.append(["launch"]))
     monkeypatch.setattr(relaunch, "CLOSE_WAIT_S", 0.2)
-    ok, msg = relaunch.relaunch("chrome")
+    ok, msg = relaunch.relaunch("chrome", bundle_path=tmp_path / "Google Chrome.app")
     assert not ok and "didn't close" in msg
     assert ["launch"] not in calls
     assert all("/F" not in argv and "-KILL" not in argv and "-9" not in argv for argv in calls)
 
 
-def test_relaunch_reopens_with_session_restore(monkeypatch):
+def test_relaunch_reopens_with_session_restore(tmp_path, monkeypatch):
     state = {"running": True}
     monkeypatch.setattr(relaunch.proc, "run", lambda argv, **kw: state.update(running=False) or Result(tuple(argv), 0, "", ""))
     monkeypatch.setattr(relaunch, "_running", lambda app: state["running"])
     monkeypatch.setattr(relaunch, "_staged_exe_present", lambda app: False)
     launched = []
     monkeypatch.setattr(relaunch, "_launch", lambda app: launched.append(app.id))
-    ok, msg = relaunch.relaunch("chrome")
+    ok, msg = relaunch.relaunch("chrome", bundle_path=tmp_path / "Google Chrome.app")
     assert ok and launched == ["chrome"] and "reopened" in msg
 
 
@@ -156,6 +156,6 @@ def test_brave_is_in_relaunch_apps_with_mac_staged_and_tab_safe_relaunch(tmp_pat
     monkeypatch.setattr(relaunch, "_staged_exe_present", lambda app: False)
     launched: list[str] = []
     monkeypatch.setattr(relaunch, "_launch", lambda app: launched.append(app.id))
-    ok, msg = relaunch.relaunch("brave")
+    ok, msg = relaunch.relaunch("brave", bundle_path=tmp_path / "Brave Browser.app")
     assert ok and launched == ["brave"] and "Brave Browser" in msg and "reopened" in msg
     assert all("/F" not in argv and "-KILL" not in argv and "-9" not in argv for argv in calls)
