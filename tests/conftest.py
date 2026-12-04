@@ -30,8 +30,12 @@ import pytest  # noqa: E402
 SESSION_KEY = "k" * 48
 
 from bosun import auth as _auth  # noqa: E402
+from bosun.automations import engine as _aengine  # noqa: E402
+from bosun.triage import worker as _tworker  # noqa: E402
 
 REAL_LOAD_KEY = _auth.load_key  # for the tests of the key file itself
+REAL_TRIAGER_RUN = _tworker.Triager.run  # for tests of the background triage loop itself
+REAL_AUTOMATOR_RUN = _aengine.Automator.run  # for tests of the background automations loop itself
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +80,18 @@ def _no_notification_loop(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_triage_loop(monkeypatch):
+    """Every dashboard a test builds would start the background triage loop; tests drive Triager.tick directly."""
+    monkeypatch.setattr("bosun.triage.worker.Triager.run", lambda self, interval=0: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_automations_loop(monkeypatch):
+    """Every dashboard a test builds would start the background automations loop; tests drive Automator.tick directly."""
+    monkeypatch.setattr("bosun.automations.engine.Automator.run", lambda self, interval=0: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_store_apps(monkeypatch, tmp_path):
     """The check for an App Store copy before a cask install looks in an empty folder, never this Mac's
     /Applications (tests/test_storeguard.py gives it its own)."""
@@ -92,10 +108,11 @@ def providers_ready(request, monkeypatch):
     from bosun.providers import accounts, contract, limits, run
     from bosun.providers.catalog import CATALOG
 
-    monkeypatch.setattr(contract, "check", lambda store, provider, binary, now=None, include_fixer=False:
+    monkeypatch.setattr(contract, "check", lambda store, provider, binary, now=None, include_fixer=False, extra_flags=():
                         contract.ContractStatus(provider, "test", True, (), ""))
     monkeypatch.setattr(contract, "due", lambda binary, now=None: False)
-    monkeypatch.setattr(contract, "cached", lambda store, provider, binary, now=None, stale_ok=False:
+    monkeypatch.setattr(contract, "cached", lambda store, provider, binary, now=None, stale_ok=False,
+                        include_fixer=False, extra_flags=():
                         contract.ContractStatus(provider, "test", True, (), ""))
     monkeypatch.setattr(accounts, "installed", lambda: {p: f"/test/bin/{s.binary}" for p, s in CATALOG.items()})
     monkeypatch.setattr(run, "COOLDOWNS", limits.Cooldowns())

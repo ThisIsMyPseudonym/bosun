@@ -34,7 +34,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import (appwatch, askpass, attention, auth, autopilot, diagnose, handoff, icons, kinds, listprefs, lock, machine, mcp_pin, notify, ptyrun, query, recipes,
+from . import (appwatch, askpass, attention, auth, autopilot, diagnose, handoff, icons, kinds, listprefs, lock, machine, mcp_pin, mcp_server, notify, ptyrun, query, recipes,
                registry, relaunch, selfupdate, status as status_mod, takeover, terminal, trace)
 from . import appguard, goback  # noqa: E402
 from . import approvals as approving
@@ -45,13 +45,18 @@ from .enrich.exposure import REACH_EXPLAIN, REACH_LABEL, impact, profile, reach
 from .fixer import Fixer
 from .config import Settings
 from .refresh import COLLECTORS, recheck, recheck_project, refresh
-from .registry import (ActionContext, ActionError, Actions, ActionSpec, AgentPolicyIn, AskIn, Conflict, ConversationIn,
-                       ConversationsIn, DecideIn, Empty, Failed, FixIdIn, FixIn, Invalid, DiagnoseIn, JobIn, BundleIn, KeyIn, KeysIn, ListPrefsIn,
-                       NotFound, OnIn, PinIn, PrefIn, ProjectIn, RecipesIn, RefreshIn, RelaunchIn, QueryIn, Risk, RunIn, RunManyIn, RunsIn,
-                       TraceIn, TypeIn, ViewIn, UsageIn, AiLoginIn, AiLoginSetIn, AiRoutingIn, AiOverrideIn)
+from .registry import (ActionContext, ActionError, Actions, ActionSpec, AgentPolicyIn, AskIn, AutomationFiringsIn,
+                       AutomationIdIn, AutomationToggleIn, Conflict, ConversationIn, ConversationsIn, DecideIn, Empty,
+                       Failed, FixIdIn, FixIn, Forbidden, Invalid, DiagnoseIn, JobIn, BundleIn, KeyIn, KeysIn, ListPrefsIn,
+                       NotFound, OfferDecideIn, OnIn, PinIn, PrefIn, ProjectIn, RecipesIn, RefreshIn, RelaunchIn, QueryIn, Risk,
+                       RunbookIn, RunIn, RunManyIn, RunsIn, SaveAutomationIn, TraceIn, TriageFeedbackIn, TriageIn,
+                       TriageSettingsIn, TypeIn, ViewIn, UsageIn, AiLoginIn, AiLoginSetIn, AiRoutingIn, AiOverrideIn)
 from .serialize import compact, item_from_dict
 from .store import Store
-from .providers import accounts as ai_accounts, routing as ai_routing, usage as ai_usage
+from .providers import accounts as ai_accounts, router as ai_router, routing as ai_routing, usage as ai_usage
+from .automations import (api as aapi, engine as aengine, offer_decide as adecide, offers as aoffers,
+                          presets as apresets, store as astore)
+from .triage import model as tmodel, settings as tsettings, store as tstore, worker as tworker
 
 log = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
@@ -76,12 +81,14 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     icon_dir = store.path.parent  # app icons read from this machine are cached beside the database
     sessions = auth.Sessions(session_key or auth.load_key(s.data_dir))
     assistant_tokens = auth.AssistantTokens()
+    triage_tokens = auth.TriageTokens()
     cookie = auth.cookie_name(s.port)
     refresh_file_lock = lock.FileLock(store.path.parent / "refresh.lock")
     # with a `bosun refresh` running on its own, only what no process is doing any more: some may be its own
-    stale = store.abandon_stale_jobs(keep_live=lock.is_locked(refresh_file_lock.path))
-    if stale:
-        log.info("marked %d jobs from a previous run as abandoned", stale)
+    if not store.read_only:
+        stale = store.abandon_stale_jobs(keep_live=lock.is_locked(refresh_file_lock.path))
+        if stale:
+            log.info("marked %d jobs from a previous run as abandoned", stale)
     token = token or secrets.token_urlsafe(32)
     refresh_state: dict = {"running": False, "last_result": None, "error": None, "rechecking": [], "trace_id": None}
     refresh_lock = threading.Lock()
@@ -113,6 +120,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     threading.Thread(target=notifier.run, daemon=True, name="notify").start()
     running = selfupdate.version()
     assistant: Assistant | None = None
+    automator: aengine.Automator | None = None
     if s.self_update:  # once the daily refresh pulls new code, move onto it when nothing is running
         def _not_started(why: str) -> None:
             store.set_setting(selfupdate.STATUS, json.dumps({"status": "failed", "detail": why, "at": time.time(),
@@ -120,16 +128,25 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
         def _selfupdate_busy() -> bool:
             return (refresh_state["running"] or store.busy() or selfupdate.is_pending(store)
-                    or (assistant is not None and assistant.busy()))
+                    or (assistant is not None and assistant.busy())
+                    or (automator is not None and automator.busy()))
 
         threading.Thread(target=selfupdate.restart_when_idle, args=(_selfupdate_busy,),
                          kwargs={"report": _not_started},
                          daemon=True, name="self-update").start()
-    if store.abandon_stale_fixes():
-        log.info("marked interrupted fixes as failed")
-    interrupted = store.mark_interrupted_runs("serve")
-    if interrupted:
-        log.info("marked %d runs from a previous dashboard as interrupted", interrupted)
+    if not store.read_only:
+        if store.abandon_stale_fixes():
+            log.info("marked interrupted fixes as failed")
+        interrupted = store.mark_interrupted_runs("serve")
+        if interrupted:
+            log.info("marked %d runs from a previous dashboard as interrupted", interrupted)
+        reset = tstore.reset_running(store)
+        if reset:
+            log.info("returned %d interrupted triage rows to queued", reset)
+        recovered = astore.recover_running(store)
+        if recovered:
+            log.info("recovered %d interrupted automation firings", recovered)
+        apresets.seed(store)
     fixer = Fixer(store, s)
     explainer = Explainer(store, s.model, s.claude_sandbox)
     allowed_hosts = {f"127.0.0.1:{s.port}", f"localhost:{s.port}"}
@@ -149,6 +166,9 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             response = RedirectResponse("/", status_code=303)
             response.set_cookie(cookie, value, max_age=auth.COOKIE_MAX_AGE_S, httponly=True, samesite="strict", path="/")
             return response
+        triage_token = request.headers.get(auth.TRIAGE_TOKEN_HEADER)
+        if triage_token is not None and not path.startswith(OPEN_PATHS):
+            return _refuse_triage(request, triage_token)
         assistant_token = request.headers.get(auth.ASSISTANT_TOKEN_HEADER)
         if assistant_token is not None and not path.startswith(OPEN_PATHS):
             return _refuse_assistant(request, assistant_token)
@@ -228,6 +248,34 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         request.state.actor, request.state.surface = registry.ASSISTANT, "assistant"
         request.state.assistant_grant = grant
         request.state.assistant_token = assistant_token
+        return None
+
+    def _refuse_triage(request: Request, triage_token: str) -> Response | None:
+        """A read-only error triage MCP call (`bosun mcp --as triage`): per-job token in header, 8-call cap."""
+        if request.headers.get("origin") is not None or request.headers.get("sec-fetch-site") is not None:
+            return JSONResponse({"error": "triage requests must not come from a browser"}, status_code=403)
+        if request.headers.get("authorization") is not None or request.headers.get(auth.ASSISTANT_TOKEN_HEADER) is not None:
+            return JSONResponse({"error": "conflicting credentials"}, status_code=403)
+        if triage_tokens.verify(triage_token) is None:
+            return JSONResponse({"error": "invalid or expired triage token"}, status_code=401)
+        raw = request.scope.get("raw_path") or request.url.path.encode()
+        target = raw.decode("ascii", "replace") + (f"?{request.scope['query_string'].decode('ascii', 'replace')}"
+                                                   if request.scope.get("query_string") else "")
+        request.state.reply_proof = auth.triage_reply_proof(triage_tokens.reply_key(triage_token),
+                                                            request.method, target)
+        path = request.url.path
+        if not path.startswith("/api/") or path == "/api/state":
+            return JSONResponse({"error": "triage can only call read-only actions"}, status_code=403)
+        if path.startswith(("/api/assistant", "/api/icon", "/api/terminal")):
+            return JSONResponse({"error": "this panel route is not open to triage"}, status_code=403)
+        grant = triage_tokens.consume_call(triage_token)
+        if grant is None:
+            return JSONResponse(
+                {"error": "Triage tool-call limit reached. Stop calling tools and emit your JSON verdict now."},
+                status_code=429,
+            )
+        request.state.actor, request.state.surface = registry.TRIAGE, "triage"
+        request.state.triage_grant = grant
         return None
 
     @app.middleware("http")
@@ -323,6 +371,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                             "coverage": _coverage(), "kept": _kept(), "rejected": _rejected()},
                 "history": store.history(), "autopilot": _autopilot(snap), "relaunch": _pending_relaunch(),
                 "notify": {"on": notify.is_on(store)},
+                "demo": s.demo,
+                "automation_offers": adecide.waiting_offers(store),
                 "agents": registry.agent_policy(store),
                 "assistant": {"model": assistant.model if assistant else s.model,
                               "login": assistant.login if assistant else "claude"},
@@ -377,7 +427,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
     def _run_relaunch(app_id: str, job_id: int) -> None:
         job = store.job(job_id) or {}
-        with trace.run("relaunch", subject=app_id, trace_id=job.get("trace_id") or None) as run:
+        with trace.run("relaunch", subject=app_id, actor=job.get("actor") or None,
+                       trace_id=job.get("trace_id") or None, parent=job.get("parent_trace", "")) as run:
             try:
                 ok, message = relaunch.relaunch(app_id)
             except Exception as exc:
@@ -396,8 +447,16 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     app.state.actions = actions  # the in-process surface (the assistant) calls these directly
     assistant = Assistant(store, s, actions, approvals, tokens=assistant_tokens)
     app.state.assistant, app.state.approvals, app.state.assistant_tokens = assistant, approvals, assistant_tokens
+    triager = tworker.Triager(store, s, triage_tokens)
+    app.state.triage_tokens, app.state.triager = triage_tokens, triager
+    if not s.demo and not store.read_only:
+        threading.Thread(target=triager.run, daemon=True, name="triage").start()
+    automator = aengine.Automator(store, s, actions)
+    app.state.automator = automator
+    if not s.demo and not store.read_only:
+        threading.Thread(target=automator.run, daemon=True, name="automations").start()
     app.state.terminals, app.state.upgrader = terminals, upgrader
-    if store.close_open_messages():
+    if not store.read_only and store.close_open_messages():
         log.info("closed approvals and tool calls a previous dashboard left open")
 
     @actions.bind("assistant_ask")
@@ -585,10 +644,19 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     def start_relaunch(ctx: ActionContext, body: RelaunchIn):
         if body.app not in relaunch.APPS:
             raise NotFound("Unknown app")
+        if registry.is_automation(ctx.actor):
+            when = time.time() if ctx.now is None else ctx.now
+            known = _items_by_key()
+            for k in relaunch.APPS[body.app].item_keys:
+                if k in known:
+                    why = aoffers._check_app_item_guards(store, k, when)
+                    if why is not None:
+                        raise Forbidden(f"relaunch_app refused for automation: {why}")
         key = f"relaunch:{body.app}"
         if store.active_job_for(key):
             raise Conflict("Already relaunching")
-        job_id = store.create_job(key, ["relaunch", body.app], status="running")
+        actor = None if ctx.actor == "user" else ctx.actor
+        job_id = store.create_job(key, ["relaunch", body.app], status="running", actor=actor)
         trace.thread(_run_relaunch, (body.app, job_id), name="relaunch")
         return {"job": job_id}
 
@@ -655,15 +723,54 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         found = _items_by_key().get(body.keys[0])
         if found is None:
             raise NotFound("Unknown item; refresh and try again")
+        is_auto = registry.is_automation(ctx.actor)
         try:
-            return explainer.explain(item_from_dict(found))
+            when = ctx.now
+            clock = (lambda: when) if when is not None else time.time
+            return explainer.explain(item_from_dict(found), background=is_auto, now=clock)
+        except ai_router.QuotaHeld as exc:
+            if is_auto:
+                raise
+            log.warning("explain failed for %s: %s", body.keys[0], exc)
+            raise Failed(f"Assessment failed: {exc}")
         except RuntimeError as exc:
             log.warning("explain failed for %s: %s", body.keys[0], exc)
             raise Failed(f"Assessment failed: {exc}")
 
+    def _job_triage_summary(trace_id: str | None) -> dict | None:
+        if not trace_id:
+            return None
+        row = tstore.get_by_trace(store, trace_id)
+        if not isinstance(row, dict) or row.get("status") != "done":
+            return None
+        v = row.get("verdict")
+        if not isinstance(v, dict):
+            return None
+        category, cause, confidence, next_step = (
+            v.get("category"), v.get("cause"), v.get("confidence"), v.get("next_step"),
+        )
+        if not (isinstance(category, str) and isinstance(cause, str) and isinstance(confidence, str)
+                and isinstance(next_step, dict) and isinstance(next_step.get("kind"), str)):
+            return None
+        return {
+            "status": str(row.get("status") or ""),
+            "source": str(row.get("source") or ""),
+            "category": category,
+            "cause": cause,
+            "confidence": confidence,
+            "next_step": next_step,
+        }
+
     @actions.bind("list_jobs")
     def jobs(ctx: ActionContext, body: Empty):
-        return [{**j, "hint": failure_hint(j["item_key"], j["output"]) if j["status"] == "failed" else ""} for j in store.jobs()]
+        return [
+            {
+                **j,
+                "hint": failure_hint(j["item_key"], j["output"]) if j["status"] == "failed" else "",
+                "triage": _job_triage_summary(j.get("trace_id")) if j["status"] == "failed" else None,
+            }
+            for j in store.jobs()
+        ]
 
     @actions.bind("cancel_job")
     def cancel_job(ctx: ActionContext, body: JobIn):
@@ -751,6 +858,11 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         bundle = _app_bundle(item) if item else None
         if bundle is None or not bundle.is_dir():
             raise NotFound("Unknown app; refresh and try again")
+        if registry.is_automation(ctx.actor):
+            when = time.time() if ctx.now is None else ctx.now
+            why = aoffers._check_app_item_guards(store, body.key, when)
+            if why is not None:
+                raise Forbidden(f"open_app refused for automation: {why}")
         try:
             subprocess.Popen(["/usr/bin/open", str(bundle)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
@@ -837,6 +949,9 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         keys, held = list(body.keys), []
         if ctx.actor != "user":
             yours = goback.left_alone(store, [known[k] for k in body.keys])
+            auto_actor = registry.is_automation(ctx.actor)
+            prefs = store.prefs() if auto_actor else {}
+            skip = autopilot.hands_off(store, list(known.values())) if auto_actor else {}
             for k in body.keys:
                 until = autopilot.held_until(known[k])
                 if k in yours:  # an earlier copy was put back: installing the newer one again is the person's call
@@ -849,6 +964,14 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                     held.append({"key": k, "reason": f"This release is new: Bosun installs nothing unattended until it has "
                                  f"been on offer {autopilot.wait_label(known[k])} (about {time.strftime('%A %d %B', time.localtime(until))}). "
                                  "The user can update it now from the dashboard."})
+                elif auto_actor and k in skip:
+                    keys.remove(k)
+                    held.append({"key": k, "reason": f"Left to you: {skip[k]}"})
+                elif auto_actor and not autopilot.qualifies(known[k], prefs, skip):
+                    keys.remove(k)
+                    held.append({"key": k, "reason": "Does not qualify for unattended automation upgrades "
+                                 "(Autopilot rules apply: no major jumps, drivers/hardware, self-updating apps, "
+                                 "or ignored/snoozed items)."})
         # a password window needs you at the machine: only a person clicking in the dashboard gets one
         out = upgrader.start_many([item_from_dict(known[k]) for k in keys], allow_password=ctx.actor == "user",
                                   actor=None if ctx.actor == "user" else ctx.actor)
@@ -861,7 +984,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                 for item, job_id in zip(items, job_ids):
                     store.mark_job(job_id, "running")
                     job = store.job(job_id) or {}
-                    with trace.run("pin", subject=item["key"], trace_id=job.get("trace_id") or None) as run:
+                    with trace.run("pin", subject=item["key"], actor=job.get("actor") or None,
+                                   trace_id=job.get("trace_id") or None, parent=job.get("parent_trace", "")) as run:
                         try:
                             out = mcp_pin.pin(item, client, backed_up)
                             store.finish_job(job_id, "succeeded", out)
@@ -880,14 +1004,39 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     def pin_mcp(ctx: ActionContext, body: PinIn):
         """Pin unpinned MCP servers to the newest version that has been out three days (Bosun edits the config; see mcp_pin)."""
         known = _items_by_key()
-        items = [known[k] for k in dict.fromkeys(body.keys)
-                 if k in known and known[k]["source"] == "mcp" and known[k].get("fix_kind") == "pin"
-                 and not store.active_job_for(k)]
+        pinnable = [known[k] for k in dict.fromkeys(body.keys)
+                    if k in known and known[k]["source"] == "mcp" and known[k].get("fix_kind") == "pin"
+                    and not store.active_job_for(k)]
+        items, held = list(pinnable), []
+        auto_actor = registry.is_automation(ctx.actor)
+        if auto_actor and pinnable:
+            prefs = store.prefs()
+            skip = autopilot.hands_off(store, list(known.values()))
+            items = []
+            for it in pinnable:
+                k = it["key"]
+                until = (None if (not it.get("available") and "offered" not in it)
+                         else autopilot.held_until(it, ctx.now))
+                if k in skip:
+                    held.append({"key": k, "reason": f"Left to you: {skip[k]}"})
+                elif not attention.autopilot_may(it, prefs, ctx.now):
+                    held.append({"key": k, "reason": "Ignored or snoozed; automations leave it to you."})
+                elif until is not None:
+                    held.append({"key": k, "reason": f"This release is new: Bosun installs nothing unattended until it "
+                                 f"has been on offer {autopilot.wait_label(it)}."})
+                else:
+                    items.append(it)
         if not items:
+            if auto_actor and held:
+                return {"queued": [], "skipped": held}
             raise Invalid("Nothing here Bosun can pin; refresh and try again")
-        job_ids = [store.create_job(i["key"], ["pin", i["package_id"]]) for i in items]
+        actor = None if ctx.actor == "user" else ctx.actor
+        job_ids = [store.create_job(i["key"], ["pin", i["package_id"]], actor=actor) for i in items]
         trace.thread(_run_pins, (items, job_ids), name="mcp-pin")
-        return {"queued": job_ids, "skipped": [k for k in body.keys if k not in {i["key"] for i in items}]}
+        queued_keys = {i["key"] for i in items}
+        held_keys = {h["key"] for h in held}
+        other_skipped = [k for k in body.keys if k not in queued_keys and k not in held_keys]
+        return {"queued": job_ids, "skipped": [*other_skipped, *held]}
 
     @actions.bind("start_fix")
     def fix(ctx: ActionContext, body: FixIn):
@@ -896,11 +1045,32 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if missing:
             raise NotFound("Unknown item; refresh and try again")
         try:
-            return {"fix": fixer.start([item_from_dict(known[k]) for k in body.keys])}
+            when = ctx.now
+            clock = (lambda: when) if when is not None else None
+            return {"fix": fixer.start([item_from_dict(known[k]) for k in body.keys],
+                                       background=registry.is_automation(ctx.actor), now=clock)}
+        except ai_router.QuotaHeld:
+            raise
         except ValueError as exc:
             raise Invalid(str(exc))
         except RuntimeError as exc:
             raise Conflict(str(exc))
+
+    def _fix_verdicts_for(items: list) -> dict[str, dict]:
+        want = {i.key for i in items}
+        found: dict[str, dict] = {}
+        for fx in store.fixes():
+            if fx.get("status") not in ("failed", "partial", "needs_human") or not fx.get("trace_id"):
+                continue
+            keys = (fx.get("result") or {}).get("keys") if isinstance(fx.get("result"), dict) else None
+            matched = [k for k in (keys or [fx.get("item_key")]) if k in want and k not in found]
+            if not matched:
+                continue
+            tri = tstore.get_by_trace(store, str(fx["trace_id"]))
+            if tri and tri.get("status") == "done" and isinstance(tri.get("verdict"), dict):
+                for k in matched:
+                    found[k] = tri["verdict"]
+        return found
 
     @actions.bind("agent_prompt")
     def agent_prompt(ctx: ActionContext, body: FixIn):
@@ -911,8 +1081,9 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             raise NotFound("Unknown item; refresh and try again")
         items = [item_from_dict(known[k]) for k in body.keys]
         assessments = {i.key: a for i in items if (a := explainer.cached(i))}
+        verdicts = _fix_verdicts_for(items)
         try:
-            return {"prompt": handoff.prompt(items, assessments), "count": len(items)}
+            return {"prompt": handoff.prompt(items, assessments, verdicts=verdicts), "count": len(items)}
         except ValueError as exc:
             raise Invalid(str(exc))
 
@@ -942,22 +1113,147 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
     @actions.bind("list_runs")
     def list_runs(ctx: ActionContext, body: RunsIn):
-        return store.runs(limit=body.limit, kind=body.kind, status=body.status, subject=body.subject,
-                          before=body.before)
+        return aapi.decorate_runs(
+            store,
+            store.runs(limit=body.limit, kind=body.kind, status=body.status, subject=body.subject, before=body.before),
+        )
+
+    def _triage_availability() -> tuple[bool, str]:
+        if s.demo:
+            return False, "Model triage is off in demo mode"
+        try:
+            return tmodel.availability(store, cached_only=True)
+        except Exception:  # noqa: BLE001 - never break the run page
+            log.exception("triage availability check failed")
+            return False, "Model triage availability could not be checked"
+
+    def _check_triage_trace(ctx: ActionContext, requested: str) -> None:
+        if ctx.actor == registry.TRIAGE and (not ctx.triage_trace_id or not ctx.triage_trace_id.startswith(requested)):
+            raise registry.Forbidden("triage token is bound to a different run")
+
+    def _verify_triage_trace(ctx: ActionContext, resolved: str) -> None:
+        if ctx.actor == registry.TRIAGE and resolved != ctx.triage_trace_id:
+            raise registry.Forbidden("triage token is bound to a different run")
 
     @actions.bind("get_trace")
     def get_trace(ctx: ActionContext, body: TraceIn):
+        _check_triage_trace(ctx, body.trace_id)
         found = store.trace(body.trace_id)
         if found is None:
             raise NotFound("No run with that id (or the prefix matches more than one)")
-        return {**found, "tree": diagnose.span_tree(found["spans"]), "failures": diagnose.failures(found["spans"])}
+        tid = found["run"]["trace_id"]
+        _verify_triage_trace(ctx, tid)
+        avail, reason = _triage_availability()
+        return {
+            **found,
+            "run": aapi.decorate_actor(store, found["run"]),
+            "parent": aapi.decorate_actor(store, found["parent"]) if found.get("parent") else found.get("parent"),
+            "children": aapi.decorate_runs(store, found.get("children") or []),
+            "tree": diagnose.span_tree(found["spans"]),
+            "failures": diagnose.failures(found["spans"]),
+            "related_failures": diagnose.related(store, found["run"]),
+            "triage": _triage_or_none(tid),
+            "triage_available": avail,
+            "triage_unavailable_reason": reason,
+        }
 
     @actions.bind("diagnose")
     def diagnose_run(ctx: ActionContext, body: DiagnoseIn):
-        found = diagnose.bundle(store, s, body.trace_id, facts=body.facts)
+        _check_triage_trace(ctx, body.trace_id)
+        facts = False if ctx.actor == registry.TRIAGE else body.facts
+        found = diagnose.bundle(store, s, body.trace_id, facts=facts)
         if found is None:
             raise NotFound("No run with that id (or the prefix matches more than one)")
+        _verify_triage_trace(ctx, str((found.get("run") or {}).get("trace_id") or ""))
         return found
+
+    @actions.bind("get_triage")
+    def get_triage(ctx: ActionContext, body: TraceIn):
+        _check_triage_trace(ctx, body.trace_id)
+        found = store.trace(body.trace_id)
+        if found is None:
+            raise NotFound("No run with that id (or the prefix matches more than one)")
+        tid = found["run"]["trace_id"]
+        _verify_triage_trace(ctx, tid)
+        avail, reason = _triage_availability()
+        base = _triage_or_none(tid) or {"trace_id": tid, "status": None, "verdict": None}
+        return {**base, "triage_available": avail, "triage_unavailable_reason": reason}
+
+    @actions.bind("triage")
+    def run_triage(ctx: ActionContext, body: TriageIn):
+        return triager.triage_click(body.trace_id, deep=body.deep)
+
+    def _triage_or_none(tid: str) -> dict | None:
+        """A run's verdict, worked out on first read. Triage is advice: a bug in it never breaks the run page."""
+        try:
+            return tworker.triage_for(store, tid, save=not s.demo and not store.read_only)
+        except Exception:  # noqa: BLE001 - logged; the run itself still shows
+            log.exception("triage failed for run %s", tid[:12])
+            return None
+
+    @actions.bind("triage_feedback")
+    def triage_feedback(ctx: ActionContext, body: TriageFeedbackIn):
+        found = store.trace(body.trace_id)
+        if found is None:
+            raise NotFound("No run with that id (or the prefix matches more than one)")
+        row = tstore.get_by_trace(store, found["run"]["trace_id"])
+        if row is None:
+            raise NotFound("No triage verdict recorded for this run")
+        return tstore.set_feedback(store, row["failure"], body.feedback)
+
+    @actions.bind("triage_settings")
+    def triage_settings_get(ctx: ActionContext, body: Empty):
+        return tsettings.overview(store)
+
+    @actions.bind("set_triage_settings")
+    def triage_settings_set(ctx: ActionContext, body: TriageSettingsIn):
+        return tsettings.update(store, auto=body.auto, daily_limit=body.daily_limit)
+
+    @actions.bind("list_automations")
+    def list_automations(ctx: ActionContext, body: Empty):
+        return aapi.list_automations(store, demo=s.demo)
+
+    @actions.bind("list_automation_firings")
+    def list_automation_firings(ctx: ActionContext, body: AutomationFiringsIn):
+        return aapi.list_firings(
+            store, automation_id=body.automation_id, status=body.status, limit=body.limit, demo=s.demo,
+        )
+
+    @actions.bind("save_automation")
+    def save_automation(ctx: ActionContext, body: SaveAutomationIn):
+        return aapi.save_automation(store, body, actor=ctx.actor)
+
+    @actions.bind("set_automation_enabled")
+    def set_automation_enabled(ctx: ActionContext, body: AutomationToggleIn):
+        return aapi.set_automation_enabled(
+            store, body.automation_id, body.enabled, confirm_grant=body.confirm_grant, actor=ctx.actor,
+        )
+
+    @actions.bind("renew_automation")
+    def renew_automation(ctx: ActionContext, body: AutomationIdIn):
+        return aapi.renew_automation(store, body.automation_id, actor=ctx.actor)
+
+    @actions.bind("delete_automation")
+    def delete_automation(ctx: ActionContext, body: AutomationIdIn):
+        return aapi.delete_automation(store, body.automation_id)
+
+    @actions.bind("pause_automations")
+    def pause_automations(ctx: ActionContext, body: OnIn):
+        return aapi.pause_automations(store, body.on)
+
+    @actions.bind("decide_offer")
+    def decide_offer(ctx: ActionContext, body: OfferDecideIn):
+        return adecide.decide_offer(
+            store, actions, approvals, body.firing_id, body.approve, actor=ctx.actor, now=ctx.now,
+        )
+
+    @actions.bind("get_runbook")
+    def get_runbook(ctx: ActionContext, body: RunbookIn):
+        found = mcp_server.resources().get(f"{mcp_server.SCHEME}runbook/{body.topic}")
+        if found is None:
+            raise NotFound(f"No runbook named {body.topic!r}")
+        _, title, path = found
+        return {"topic": body.topic, "title": title, "markdown": path.read_text(encoding="utf-8")}
 
     @actions.bind("llm_usage")
     def usage(ctx: ActionContext, body: UsageIn):
@@ -1074,7 +1370,12 @@ def _endpoint(actions: Actions, spec: ActionSpec, assistant: Assistant | None = 
             headers = {TRACE_HEADER: tid} if tid else None
             return JSONResponse(jsonable_encoder(result), status_code=spec.status_code, headers=headers)
         # the guard (create_app's _refuse_agent) names an agent; anyone else it let through is you, in the browser
-        ctx = ActionContext(actor=getattr(request.state, "actor", "user"), surface=getattr(request.state, "surface", "http"))
+        triage_grant = getattr(request.state, "triage_grant", None)
+        ctx = ActionContext(
+            actor=getattr(request.state, "actor", "user"),
+            surface=getattr(request.state, "surface", "http"),
+            triage_trace_id=triage_grant.trace_id if triage_grant is not None else None,
+        )
         # an action that changes something is a run: say which, so whoever asked can follow it (wait_run, the Runs page)
         headers = {TRACE_HEADER: ctx.trace_id} if spec.risk != Risk.READ else None
         try:  # handlers block (subprocesses, Claude): keep them off the event loop, as plain `def` routes were

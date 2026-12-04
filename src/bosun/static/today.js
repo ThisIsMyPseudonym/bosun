@@ -1,7 +1,58 @@
 // Today: what needs you (one sentence + one verb each), overall health, and the Autopilot rail.
 "use strict";
 (() => {
-const { el, plural } = MC;
+const { el, api, plural } = MC;
+const STALE_STEPS = new Set();
+
+function rescanFromToday() {
+  return api("/api/refresh", { method: "POST" })
+    .then(() => { STALE_STEPS.clear(); if (MC.refreshNow) MC.refreshNow().catch(() => {}); })
+    .catch((err) => { if (MC.banner) MC.banner(`Could not start re-scan: ${err.message}`); });
+}
+
+async function runTodayStep(staleKey, fn) {
+  try {
+    await fn();
+  } catch (err) {
+    STALE_STEPS.add(staleKey);
+    if (MC.banner) MC.banner(`This step no longer applies: ${err.message}. Re-scan to refresh.`);
+    MC.render();
+  }
+}
+
+function failedEntry(e, lead, job) {
+  const staleKey = `${lead.key}|${job.id}`;
+  if (STALE_STEPS.has(staleKey)) {
+    return { ...e, line: "This step no longer applies. Re-scan to refresh.", verb: "Re-scan", act: rescanFromToday };
+  }
+  const tri = job.triage;
+  if (!tri || tri.status !== "done" || !tri.cause) {
+    return { ...e, line: job.hint || "The last try failed.", verb: "Retry", act: () => MC.actions.upgrade([lead.key]) };
+  }
+  const step = tri.next_step || { kind: "none" };
+  const base = { ...e, line: tri.cause };
+  if (step.kind === "runbook" && step.runbook) {
+    return { ...base, verb: "Open guide", act: () => MC.triageHelpers && MC.triageHelpers.openRunbook(step.runbook) };
+  }
+  if (step.kind === "recipe" && step.recipe) {
+    return { ...base, verb: "Run fix", act: () => runTodayStep(staleKey, async () => {
+      const r = await api("/api/terminal/run", { method: "POST", body: JSON.stringify({ key: lead.key, recipe: step.recipe }) });
+      if (r && r.terminal && MC.termOpen) MC.termOpen(r.job, lead.key, e.name);
+      if (MC.refreshNow) MC.refreshNow().catch(() => {});
+    }) };
+  }
+  if (step.kind === "retry") {
+    return { ...base, verb: "Try again", act: () => runTodayStep(staleKey, async () => {
+      await api("/api/upgrade", { method: "POST", body: JSON.stringify({ keys: [lead.key] }) });
+      if (MC.refreshNow) MC.refreshNow().catch(() => {});
+    }) };
+  }
+  if (step.kind === "rescan") return { ...base, verb: "Re-scan", act: rescanFromToday };
+  if (step.kind === "agent_prompt") {
+    return { ...base, verb: "Details", act: () => { location.hash = MC.runHref(job.trace_id) || "#/runs"; } };
+  }
+  return { ...base, status: "Nothing to do" };
+}
 const HIGH = ["now", "plan", "watch"];
 const queuedSet = (S) => new Set(S.autopilot.on ? S.autopilot.queued : []);
 const runTime = (S) => S.autopilot.time ? `at ${S.autopilot.time}` : "on the next daily check";
@@ -19,7 +70,7 @@ function machineEntry(S, p) {
               ver: `${p.installed} → ${p.available || "no fix yet"}`, open: () => MC.actions.open(lead.key) };
   if (job && job.status === "waiting") return { ...e, line: "In use right now. Bosun updates it the moment it's free.", status: "Waiting" };
   if (job && ["queued", "running", "succeeded"].includes(job.status)) return { ...e, line: "Updating now…", status: MC.jobLabel(job) };
-  if (job && job.status === "failed") return { ...e, line: job.hint || "The last try failed.", verb: "Retry", act: () => MC.actions.upgrade([lead.key]) };
+  if (job && job.status === "failed") return failedEntry(e, lead, job);
   if (lead.malicious) return { ...e, line: "Reported as malware. Remove it, then change the keys and tokens on this machine.", verb: "Details", act: e.open };
   if (p.lane === "watch") return { ...e, line: "No fixed version yet. Bosun checks again every day.", status: "Watching" };
   // the same button the row and the details show; where there is none, one sentence says the next step
@@ -77,6 +128,44 @@ function systemUpdatesEntry(pkgs) {
            verb: `Open ${MC.MACHINE.updates}`, act: () => MC.actions.openUpdates(), open: () => { location.hash = "#/pc"; } };
 }
 
+const OFFER_BUSY = new Set();
+async function decideTodayOffer(offer, approve, btns = []) {
+  if (OFFER_BUSY.has(offer.id)) return;
+  OFFER_BUSY.add(offer.id);
+  const prev = btns.map((b) => [b, !!(b && b.disabled)]);
+  for (const [b] of prev) if (b) b.disabled = true;
+  try { await api(`/api/automations/firings/${offer.id}/decide`, { method: "POST", body: JSON.stringify({ approve: !!approve }) }); }
+  catch (err) {
+    const conflict = err && (err.status === 409 || /already (decided|declined)|no longer open/i.test(String(err.message || "")));
+    if (!conflict && MC.banner) MC.banner(`Could not ${approve ? "approve" : "decline"} offer: ${err.message}`);
+  } finally {
+    OFFER_BUSY.delete(offer.id);
+    for (const [b, was] of prev) if (b) b.disabled = was;
+    if (MC.refreshNow) MC.refreshNow().catch(() => {});
+  }
+}
+
+const cleanOffer = (raw, limit = 80) => (MC.automationsHelpers && MC.automationsHelpers.cleanOfferText
+  ? MC.automationsHelpers.cleanOfferText(raw, limit) : String(raw == null ? "" : raw).replace(/\s+/g, " ").trim().slice(0, limit));
+function offerCard(offer, isDemo) {
+  const expired = !!(offer.expired || offer.status === "expired" || (offer.deadline && Date.now() / 1000 >= offer.deadline));
+  const ah = MC.automationsHelpers || {}, busy = OFFER_BUSY.has(offer.id);
+  const items = ah.offerItemsText ? ah.offerItemsText(offer.items, 4) : "";
+  const sub = [cleanOffer(offer.why || "Waiting for approval", 120), ah.offerTargetText ? ah.offerTargetText(offer) : cleanOffer(offer.action, 40)].filter(Boolean).join(" · ");
+  const stop = (fn) => (ev) => { ev.stopPropagation(); return fn(); };
+  const btns = [], mk = (cls, text, approve) => { const b = el("button", { class: cls, disabled: isDemo || expired || busy || null, text, onclick: stop(() => decideTodayOffer(offer, approve, btns)) }); btns.push(b); return b; };
+  return el("div", { class: `need need-offer${expired ? " need-offer-expired" : ""}` }, MC.glyph("bolt", "md"),
+    el("div", { class: "body" },
+      el("div", { class: "title" },
+        el("strong", { class: "name", text: cleanOffer(offer.automation_name || `Automation #${offer.automation_id}`, 80) }),
+        el("span", { class: "chip", text: expired ? "Expired" : "Automation offer" })),
+      el("div", { class: "line", text: cleanOffer(offer.action_label || offer.action || "Run automation", 140) }),
+      items ? el("div", { class: "line offer-sub", text: items }) : null,
+      el("div", { class: "line offer-sub", text: expired ? "This offer expired after 24 hours and can no longer be approved." : sub })),
+    el("div", { class: "offer-btns" }, mk("quiet", "Decline", false), mk("primary", "Approve", true)));
+}
+MC.todayHelpers = { machineEntry, failedEntry, offerCard, decideTodayOffer };
+
 MC.needsYou = function needsYou(S, scopes) {
   const staged = S.relaunch || [], covered = new Set(staged.flatMap((r) => r.keys));
   const high = HIGH.flatMap((l) => scopes.pc.sum.lanes[l]).filter((p) => !p.members.some((m) => covered.has(m.key)));
@@ -105,14 +194,16 @@ function needRow(n, filled) {
 }
 
 function needsPanel(S, scopes, needs) {
+  const offers = S.automationOffers || [];
   const shown = S.needsAll ? needs : needs.slice(0, 6);
   const first = shown.findIndex((n) => n.verb);
   return el("section", { class: "panel needs" },
     el("div", { class: "sec" }, el("h3", { text: "Needs you" }),
       S.claude && needs.length ? el("button", { class: "link accent", text: "What should I do first?", title: "Ask Bosun",
         onclick: () => MC.ask("What should I do first?", { page: "today" }) }) : null),
-    needs.length ? el("div", {}, ...shown.map((n, i) => needRow(n, i === first)))
-      : el("p", { class: "empty", text: "Nothing urgent. Bosun will say when something is." }),
+    offers.length ? el("div", { class: "need-offers" }, ...offers.map((o) => offerCard(o, !!S.demo))) : null,
+    needs.length ? el("div", {}, ...shown.map((n, i) => needRow(n, !offers.length && i === first)))
+      : offers.length ? null : el("p", { class: "empty", text: "Nothing urgent. Bosun will say when something is." }),
     needs.length > shown.length ? el("button", { class: "link", text: `Show all ${needs.length}`, onclick: () => { S.needsAll = true; MC.render(); } }) : null);
 }
 

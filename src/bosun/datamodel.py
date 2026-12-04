@@ -60,6 +60,27 @@ VIEWS: dict[str, tuple[str, dict[str, str], str]] = {
          "failed_output": "The tail of its stderr, or of its stdout when stderr was empty. Kept for 30 days."},
         "SELECT datetime(ts, 'unixepoch', 'localtime') AS at, what, kind, subject, error, failed_command "
         "FROM v_failures ORDER BY ts DESC LIMIT 20"),
+    "v_triage": (
+        "One triage verdict per failed job, fix or run, with the unpacked cause, confidence and suggested next step.",
+        {"failure": "job:<id>, fix:<id> or run:<trace_id>; unique.",
+         "trace_id": "The failed run's trace id.",
+         "signature": "SHA-256 over the normalized failure kind, source, command verb, exit code and error line.",
+         "status": "queued, running, waiting_quota, done, skipped, failed or fixed_since.",
+         "source": "rules, cache or model.",
+         "same_as": "For cache rows: the origin triage.id whose verdict this reuses.",
+         "triage_trace": "The model triage run's own trace id, if a model ran.",
+         "feedback": "helpful, wrong, disputed, or empty.",
+         "category": "One of the 16 verdict categories (permissions, busy_or_locked, network, ...).",
+         "cause": "One-sentence explanation of why the run failed.",
+         "confidence": "high, medium or low.",
+         "next_step_kind": "recipe, retry, rescan, runbook, agent_prompt or none.",
+         "next_step_recipe": "Terminal recipe name when next_step_kind is recipe.",
+         "next_step_runbook": "Runbook topic under docs/runbooks/ when next_step_kind is runbook.",
+         "next_step_why": "One sentence explaining the suggested next step.",
+         "needs_person": "1 = retrying unattended would fail the same way.",
+         "transient": "1 = likely to succeed on a later try with no change."},
+        "SELECT datetime(created, 'unixepoch', 'localtime') AS at, failure, source, category, cause, next_step_kind "
+        "FROM v_triage WHERE status = 'done' ORDER BY created DESC LIMIT 20"),
     "v_llm_spend": (
         "What Claude cost: calls, tokens and list-price cost per day, purpose, model and item.",
         {"day": "Local date.",
@@ -96,6 +117,22 @@ VIEWS: dict[str, tuple[str, dict[str, str], str]] = {
          "runs_started": "Runs this action started (the upgrade it queued, the refresh it began)."},
         "SELECT datetime(ts, 'unixepoch', 'localtime') AS at, actor, action, input, outcome, error FROM v_actions "
         "ORDER BY ts DESC LIMIT 20"),
+    "v_automations": (
+        "Owner-written automation rules: trigger, conditions, action, scope, mode, limits and 90-day INSTALL grant expiry.",
+        {"enabled": "1 = active, 0 = off.",
+         "paused_reason": "Non-empty when paused by the circuit breaker after consecutive failures.",
+         "mode": "run (runs on its own) or ask (asks first).",
+         "grant_expires_at": "Unix time a runs-on-its-own INSTALL grant expires (granted_at + 90 days); NULL for LOCAL, notify or ask."},
+        "SELECT id, name, action, mode, enabled, paused_reason, grant_expires_at FROM v_automations ORDER BY id"),
+    "v_automation_firings": (
+        "History of every automation firing: matching event, status, resolved input, linked action run and offer decision.",
+        {"automation_name": "Copied when created so history survives rule deletion.",
+         "dedup_key": "Unique per automation_id to prevent double runs.",
+         "status": "scheduled, waiting_quota, offered, running, done, failed, skipped, missed, declined, expired or refused.",
+         "trace_id": "Action run trace_id started by this firing, if any.",
+         "decided_by": "Who approved or declined an offer (`user`), or empty."},
+        "SELECT datetime(created, 'unixepoch', 'localtime') AS at, automation_name, event_kind, status, reason "
+        "FROM v_automation_firings ORDER BY created DESC LIMIT 20"),
 }
 
 TABLES: dict[str, str] = {
@@ -121,12 +158,20 @@ TABLES: dict[str, str] = {
                 "The words themselves are not readable here; the panel shows them. Deleted with the conversation.",
     "quota_windows": "The latest reading of each plan usage window (5-hour, weekly, per model) per AI login. A "
                      "reading past `resets_at`, or undated and a week old, says nothing about now.",
+    "triage": "One error-triage verdict per failed job, fix or run: cause, confidence, evidence and suggested next step. "
+              "Kept for a year.",
+    "triage_disputed_rules": "Failure signatures whose deterministic rules verdict the user marked wrong, so later "
+                             "runs skip that rule even after a model triage attempt.",
+    "automations": "Owner-written automation rules (trigger, conditions, action, scope, grant and limits).",
+    "automation_firings": "One row per event that matched an automation, with status, resolved input, trace_id and "
+                          "reason. Terminal rows are kept for a year.",
 }
 
 # for columns the schema has no comment on (tables from before comments were written)
 NOTES: dict[str, dict[str, str]] = {
     "snapshots": {"errors": "JSON list of what failed in that refresh.",
                   "meta": "JSON: `projects` (key, name, path, last commit) and `lanes` (items per lane)."},
+    "triage": {"last_error": "Redacted error from the latest failed model triage attempt (empty when none)."},
     "jobs": {"item_key": "The item, or relaunch:<app>.", "status": "waiting, queued, running, succeeded, failed, "
              "cancelled, abandoned.", "trace_id": "The run that did the work.",
              "parent_trace": "The run that asked for it.", "actor": "Who asked for it."},

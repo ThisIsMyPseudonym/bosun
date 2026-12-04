@@ -159,3 +159,16 @@ def test_gemini_deny_rules_sit_at_the_top_of_their_tier():
 
     rules = tomllib.loads(GEMINI_POLICY.read_text(encoding="utf-8"))["rule"]
     assert rules and all(r["decision"] == "deny" and r["priority"] == 999 for r in rules)
+
+
+def test_codex_schema_marks_all_declared_properties_required_and_forbids_extra(tmp_path):
+    from bosun.triage.schema import Verdict
+
+    argv.build("codex", binary="codex", model="m", schema=Verdict.model_json_schema(),
+               system="S", prompt="P", workdir=tmp_path)
+    loaded = json.loads((tmp_path / "schema.json").read_text(encoding="utf-8"))
+    assert set(loaded["required"]) == set(loaded["properties"])
+    next_step = loaded["$defs"]["NextStep"]
+    assert set(next_step["required"]) == set(next_step["properties"])
+    assert {"recipe", "runbook"} <= set(next_step["required"])
+    assert next_step["additionalProperties"] is False

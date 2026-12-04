@@ -3,9 +3,9 @@
 (() => {
 const { el, api, plural } = MC;
 const $ = (s) => document.querySelector(s);
-const S = { raw: false, prefs: {}, items: [], allItems: [], projects: [], history: [], openKey: null,
+const S = { raw: false, demo: false, prefs: {}, items: [], allItems: [], projects: [], history: [], openKey: null,
             list: { group: "route", sort: "risk" }, find: "", jobs: [], fixes: [], trayOpen: false, dormantOpen: false, showIgnored: false, needsAll: false,
-            autopilot: { on: false, time: null, queued: [] }, relaunch: [], notify: { on: true }, agents: { system: false, external: false } };
+            autopilot: { on: false, time: null, queued: [] }, relaunch: [], automationOffers: [], notify: { on: true }, agents: { system: false, external: false } };
 
 // What you said about an item, and whether it is back: worked out by the server (attention.py), never here.
 MC.standing = (i) => i.standing || { state: "", back: "", said: "" };
@@ -44,6 +44,7 @@ MC.render = function render() {
     : route.page === "packages" ? MC.views.packages(S)
     : route.page === "runs" ? MC.views.runs(S)
     : route.page === "usage" ? MC.views.usage(S)
+    : route.page === "automations" ? MC.views.automations(S)
     : route.page === "trace" ? MC.views.trace(S, route.id) : MC.views.today(S, scopes);
   // the page is rebuilt every few seconds while updates run: whoever had the keyboard keeps it
   const had = document.activeElement && $("#main").contains(document.activeElement) ? document.activeElement : null;
@@ -65,11 +66,12 @@ async function load(forceRender = false) {
     const sig = JSON.stringify([
       st.snapshot?.ts, st.snapshot?.errors, st.refresh, st.prefs, st.autopilot,
       st.relaunch, st.watches, st.notify, st.agents, st.view, st.claude_enabled, st.assistant_available,
-      st.terminal, st.kept, st.rejected, st.assistant,
+      st.terminal, st.kept, st.rejected, st.assistant, st.demo, st.automation_offers,
     ]);
     changed = changed || sig !== lastStateSig;
     lastStateSig = sig;
     S.notify = st.notify || S.notify; renderBell();
+    S.demo = !!st.demo; S.automationOffers = st.automation_offers || [];
     S.claude = st.claude_enabled || Boolean(st.assistant_available); S.view = st.view || "auto";
     S.agents = st.agents || S.agents;
     MC.assistantInfo = st.assistant || null;  // the Ask Bosun panel's model and login

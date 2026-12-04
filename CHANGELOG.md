@@ -3,6 +3,29 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## 1.2.0 - 2026-12-04
+
+Automatic error triage for failed runs and an Automations engine with presets, schedules, verdict triggers, and
+approval-gated offers.
+
+### Added
+- **Error Triage** (migrations v12–v14): deterministic failure rules and 30-day cache on the run page; read-only
+  model diagnosis on click through `bosun mcp --as triage`; automatic background triage with a privacy switch
+  and daily cap; verdicts surfaced on Today, notifications, and Ask Bosun; offline and opt-in live eval suite
+  (`BOSUN_LIVE_EVALS=1`, verified 6/6 on Claude Code and 6/6 on Codex).
+- **Automations** (migration v15): automation engine with `permit()` enforcement and Autopilot parity;
+  shipped-off presets ("What changed", "Nightly Branch + test", "Retry when busy"), dedicated `#/automations`
+  page, 90-day renewal, kill switch, and CLI controls; verdict triggers with delays, merging, and chain limits;
+  approval-gated "asks first" offers with in-app update hooks.
+- Demo mode now also seeds example deterministic triage verdicts and automation firing/offer history.
+
+### Fixed
+- Normalized Codex `--output-schema` JSON schemas recursively (`additionalProperties: false` and all declared
+  properties in `required`) so OpenAI Structured Outputs accepts Pydantic models with optional fields.
+- Fixed Windows `OSError: [Errno 22]` in `ledger.format_reset()` for low epoch timestamps and Windows thread
+  patching in `test_triage_tick.py`.
+- Fixed `triage_live_evals._stub_non_read_handlers()` referencing `actions.specs` instead of `_specs`.
+
 ## 1.1.0 - 2026-12-04
 
 Multi-provider AI routing measured by subscription quota windows instead of dollar budgets, plus Codex support

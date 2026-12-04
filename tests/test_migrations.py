@@ -279,7 +279,7 @@ def test_v11_retires_stored_budgets_and_keeps_the_old_rows(tmp_path):
     Store(path).close()
     after = sqlite3.connect(path)
     rows = dict(after.execute("SELECT key, value FROM settings").fetchall())
-    assert migrations.current_version(after) == 11
+    assert migrations.current_version(after) == migrations.latest_version()
     assert rows["llm_daily_budget_usd"] == "4"
     assert rows["llm_refresh_budget_usd"] == "1.5"
     assert rows["llm_assistant_budget_usd"] == "3"
@@ -327,3 +327,136 @@ def test_v11_records_only_real_caps(tmp_path):
     retired = json.loads(rows["ai_budgets_retired"])
     assert retired["assistant_usd"] == 2.5 and "daily_usd" not in retired and "refresh_usd" not in retired
     db.close()
+
+
+def test_v12_adds_triage_table_and_view_without_touching_older_rows(tmp_path):
+    import json
+
+    from bosun import query
+
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:11])  # a v11 database
+    db.execute("INSERT INTO settings (key, value) VALUES ('kept_v11', 'yes')")
+    db.commit()
+    db.close()
+
+    store = Store(path)
+    assert migrations.current_version(store._db) == migrations.latest_version()
+    assert store.setting("kept_v11") == "yes"
+    verdict = {
+        "category": "permissions",
+        "cause": "Not writable.",
+        "confidence": "high",
+        "evidence": [],
+        "next_step": {"kind": "runbook", "recipe": None, "runbook": "homebrew-permissions", "why": "Fix."},
+        "needs_person": True,
+        "transient": False,
+    }
+    with store._tx(write=True) as tx:
+        tx.execute(
+            "INSERT INTO triage (failure, trace_id, signature, status, source, verdict, created, finished) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("job:1", "abcd1234", "sig1", "done", "rules", json.dumps(verdict), 1000.0, 1001.0),
+        )
+    got = query.run(store.path, "SELECT failure, category, confidence, next_step_kind, next_step_runbook FROM v_triage")
+    assert got["rows"] == [["job:1", "permissions", "high", "runbook", "homebrew-permissions"]]
+    store.close()
+
+
+def test_v13_adds_triage_disputed_rules_and_backfills_existing_disputes(tmp_path):
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:12])
+    db.execute(
+        "INSERT INTO triage (failure, trace_id, signature, status, source, verdict, feedback, feedback_ts, created, finished) "
+        "VALUES ('job:1', 'abcd1234', 'sig-disputed', 'disputed', 'rules', '{}', 'wrong', 1200.0, 1000.0, 1001.0)"
+    )
+    db.commit()
+    db.close()
+
+    store = Store(path)
+    assert migrations.current_version(store._db) == migrations.latest_version()
+    rows = store._db.execute("SELECT signature, disputed_at FROM triage_disputed_rules").fetchall()
+    assert [(r[0], r[1]) for r in rows] == [("sig-disputed", 1200.0)]
+    store.close()
+
+
+def test_v15_adds_automations_tables_views_and_prunes_old_firings(tmp_path):
+    from bosun import query
+
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:14])  # a v14 database
+    db.close()
+
+    store = Store(path)
+    assert migrations.current_version(store._db) == 15
+    with store._tx(write=True) as tx:
+        tx.execute(
+            "INSERT INTO automations (name, preset, enabled, trigger, conditions, action, scope, mode, "
+            "grant_digest, granted_by, granted_at, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "What changed",
+                "what_changed",
+                1,
+                '{"kind":"refresh"}',
+                "{}",
+                "notify",
+                '{"digest":"what_changed"}',
+                "run",
+                "abc",
+                "user",
+                1000.0,
+                1000.0,
+                1000.0,
+            ),
+        )
+        aid = tx.execute("SELECT last_insert_rowid()").fetchone()[0]
+        tx.execute(
+            "INSERT INTO automations (name, preset, enabled, trigger, conditions, action, scope, mode, "
+            "grant_digest, granted_by, granted_at, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "Nightly fix",
+                "nightly_fix",
+                1,
+                '{"kind":"schedule","time":"02:00","days":[]}',
+                '{"project":"p1","lane":"now"}',
+                "start_fix",
+                '{"project":"p1","lane":"now"}',
+                "run",
+                "def",
+                "user",
+                2000.0,
+                2000.0,
+                2000.0,
+            ),
+        )
+        tx.execute(
+            "INSERT INTO automation_firings (automation_id, automation_name, event_kind, event_ref, dedup_key, "
+            "depth, status, due, created, finished) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (aid, "What changed", "refresh", "snap:1", "refresh:snap:1", 0, "done", 1000.0, 1000.0, 1001.0),
+        )
+        tx.execute(
+            "INSERT INTO automation_firings (automation_id, automation_name, event_kind, event_ref, dedup_key, "
+            "depth, status, due, created) VALUES (?,?,?,?,?,?,?,?,?)",
+            (aid, "What changed", "refresh", "snap:2", "refresh:snap:2", 0, "scheduled", 1000.0, 1000.0),
+        )
+    got_a = query.run(store.path, "SELECT name, action, mode, enabled, grant_expires_at FROM v_automations ORDER BY id")
+    got_f = query.run(
+        store.path,
+        "SELECT automation_name, event_kind, status, decided_by FROM v_automation_firings ORDER BY id",
+    )
+    assert got_a["rows"] == [
+        ["What changed", "notify", "run", 1, None],
+        ["Nightly fix", "start_fix", "run", 1, 2000.0 + 90 * 86400],
+    ]
+    assert got_f["rows"] == [
+        ["What changed", "refresh", "done", ""],
+        ["What changed", "refresh", "scheduled", ""],
+    ]
+    pruned = store._prune_records(now=1001.0 + 400 * 86400)
+    assert pruned["automation_firings"] == 1  # terminal done pruned; active scheduled kept
+    store.close()
+
+

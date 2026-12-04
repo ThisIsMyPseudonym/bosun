@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -294,7 +294,7 @@ def _notice_text(bucket: str, hit: Hit) -> tuple[str, str]:
 
 def format_reset(resets_at: float) -> str:
     """A reset in local time, as "Tue 4:05 PM"."""
-    return datetime.fromtimestamp(resets_at).astimezone().strftime("%a %I:%M %p").replace(" 0", " ")
+    return datetime.fromtimestamp(resets_at, tz=timezone.utc).astimezone().strftime("%a %I:%M %p").replace(" 0", " ")
 
 
 def _parse_notice(raw: str) -> dict[str, Any] | None:

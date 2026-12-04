@@ -109,9 +109,9 @@ running, the server starts it the way the app icon does.
 (`uv run bosun actions` prints it), with the same input checks:
 
 - *Read:* `status` (what needs attention today), `get_item`, `list_runs`, `get_trace`, `diagnose` (the failed
-  command and its output for one run), `list_jobs`, `list_fixes`, `llm_usage`, `query` (read-only SQL, see Ask
-  the database), `agent_prompt`, `list_recipes` (what Bosun's terminal can run for an item or a failed run;
-  only you can start one).
+  command, its output, and its triage verdict for one run), `get_triage`, `get_runbook`, `triage_settings`,
+  `list_jobs`, `list_fixes`, `llm_usage`, `query` (read-only SQL, see Ask the database), `agent_prompt`,
+  `list_recipes` (what Bosun's terminal can run for an item or a failed run; only you can start one).
 - *Act:* `refresh`, `recheck_project`, `upgrade`, `pin_mcp`, `start_fix`, `explain_item`, `cancel_job`,
   `discard_fix`, `set_pref`, `set_view`, `set_notify`. Each answers at once with the id of its run;
   `wait_run` follows it until the work it started has finished.
@@ -125,7 +125,7 @@ running, the server starts it the way the app icon does.
    state and install. It may **not** quit and reopen apps, open system updaters, push a branch or open a pull
    request unless you turn that on: **AI usage → Agents** has two switches, "Let agents quit and reopen apps
    and open system updaters" and "Let agents push branches and open pull requests", both off at first. An
-   agent can never change those switches, AI logins, routing, quota overrides, or Autopilot, and never gets a password window:
+   agent can never change those switches, AI logins, routing, quota overrides, automatic triage settings, or Autopilot, and never gets a password window:
    an update that needs your password waits for you.
 
 The MCP server does nothing itself. Every call goes to the dashboard, so upgrades still run one at a time
@@ -162,7 +162,7 @@ your reason if you type one. A card nobody answers counts as declined after five
 allow": the next action gets its own card. **Stop** ends an answer and declines whatever was waiting.
 
 **What it will never do,** approved or not: acknowledge, snooze or ignore an item or a project, turn Autopilot or notifications on
-or off, change AI logins, routing, or quota overrides, or change what agents may do. Those are yours; it tells you where in the
+or off, change AI logins, routing, or quota overrides, start error triage or change automatic triage settings, or change what agents may do. Those are yours; it tells you where in the
 dashboard they are. It cannot ask itself questions, answer its own cards, or read your other conversations.
 An upgrade that needs your password is not started for it: it looks up what Bosun's terminal can run for that
 item and the panel shows it as a button under the answer, for you to press (see [Run it here](sources.md#run-it-here)). When something
@@ -187,7 +187,7 @@ can see that a conversation happened and which tools ran, but not what was said 
 Bosun measures AI use by each plan's own usage windows (5-hour, weekly) rather than list-price dollars.
 
 - **Windows and pace:** every call parses the CLI's own quota report and saves the latest reading in `quota_windows`. **Pace** is share used divided by share of window time gone (`1.0×` finishes the window right at reset). A stale or missing reading shows as **unknown**, never `0% used`. CLIs that do not report windows yet are counted from calls and tokens and marked **Estimated**.
-- **The 75% line:** background work (release-note summaries) skips any login whose current window is at or past 75% and raises one notice per window. Jobs you click ("Will this break?", Branch + test, Ask Bosun) keep going until the provider refuses.
+- **The 75% line:** background work (release-note summaries and automatic error triage) skips any login whose current window is at or past 75% and raises one notice per window. Jobs you click ("Will this break?", Branch + test, Ask Bosun, clicked **Triage**) keep going until the provider refuses.
 - **Logins that report no window** (Gemini CLI, and the other estimated CLIs): there is no 75% line to read, so background work there stops after 40 calls in one refresh or 200 in a day. Jobs you click are not counted.
 - **Owner-only override:** on **AI usage**, click **Let background work go past 75% until it resets** on any paused login to lift the 75% line until that window resets. Agents and Ask Bosun can never set overrides or change routing.
 - **Bosun's share and detail:** each login card shows Bosun's own share (the sum of `window_draw` since that window started) and the top jobs by draw. Tokens, prompt-cache hit rates, and list-price cost stay collapsed under **Detail**. `uv run bosun usage` prints the token breakdown from a terminal.
@@ -195,3 +195,67 @@ Bosun measures AI use by each plan's own usage windows (5-hour, weekly) rather t
 
 When several releases' notes run long (over 16,000 characters), each release keeps its opening and every
 line about breaking changes or security, so no release in the range is dropped.
+
+## Error triage
+
+When an upgrade, fix, or refresh fails, Bosun produces one **verdict**: the likely cause, a confidence level, quoted evidence lines, and one next step. Triage never runs an action on its own, and Autopilot never acts on verdicts.
+
+**Cheapest step first.** Every failure passes through the same pipeline:
+
+1. **Superseded:** if a later run of the same kind and item already succeeded, Bosun marks the failure `fixed_since` and stops.
+2. **Rules:** deterministic patterns match known errors (permissions, locks, passwords, recipes, and runbooks) on this machine with no AI call.
+3. **Cache:** if the same normalized failure signature already has a non-disputed verdict from the last 30 days, Bosun reuses it and re-checks the next step for this item.
+4. **Model:** only failures that rules and cache cannot place go to a locked-down AI CLI (`claude`, `codex`, or `gemini`).
+
+**Automatic background triage.** Every 30 seconds the dashboard checks new failures. Rules and cache run right away. Unplaced failures queue one at a time for the light model, deduplicated by failure signature so a burst of identical failures makes one call. Automatic model triage skips outage-only partial refreshes and runs started by agents or Ask Bosun. It pauses at the 75% line (and unmeasured call caps), retries after the quota reset while the failure is under 24 hours old, and stops at the daily limit (default 10 automatic runs per 24 hours). Clicking **Triage** or **Look deeper** on a run uses the strong model, bypasses the 75% line, and does not count toward the daily limit.
+
+**Privacy and off switch.** Model triage sends redacted failure output (secrets stripped) to your chosen AI provider. Open **AI usage → Error triage** to turn **Triage failures automatically** off or change the daily limit (0–100). Turning it off keeps failure output on your computer unless you click **Triage**; rules and cache still run. Only you can change this setting, start model triage, or mark a verdict **Helpful** or **Wrong**; agents and Ask Bosun can read verdicts (`get_triage`, `diagnose`, `v_triage`) and nothing more.
+
+**Safety.** A model triage call runs as actor `triage` with read-only tools scoped to that single run and Bosun's runbooks, capped at 8 tool calls and 120 seconds. Before saving a verdict, Bosun verifies every evidence line against redacted output, checks any recipe or runbook name against what Bosun actually offers, and strips URLs, shell commands, or markup from text fields. Demo mode runs rules only and never starts an AI CLI.
+
+**Evaluating error triage.** Normal test runs execute the offline fixture suite under `tests/fixtures/triage/` with zero real AI calls (rules, cache, outage-only, and scripted model/hostile cases). To evaluate real installed locked-down CLIs (`claude`, `codex`, `gemini`) on a bounded temporary database (spends real tokens and prints per-case tokens, window draw, category accuracy, and invalid-step count):
+
+```
+BOSUN_LIVE_EVALS=1 uv run pytest tests/test_triage_evals.py -k live -s
+```
+
+## Automations
+
+An automation is one owner-written rule: **when** a trigger fires, **if** its conditions hold, **do** one Bosun action. There are no branches, loops, or free-text expressions. Every field is chosen from a fixed list in **Automations** (sidebar, developer view).
+
+**What automations can do.** Triggers are a completed full refresh, a local schedule (daily or chosen weekdays at `HH:MM`), a stored triage verdict, or a waiting in-app update. The in-app update trigger and its preset do nothing yet. They wait for project 4 (computer use for in-app updates) to add a reader. Allowed actions are:
+
+- **Runs on its own or asks first:** `refresh` (always `auto_upgrade: false`), `recheck_project`, `explain_item`, `upgrade`, `start_fix`, and `pin_mcp`.
+- **Runs on its own only:** `notify` (a code-built "What changed" summary line, no model call).
+- **Always asks first (never runs on its own):** `relaunch_app` and `open_app` (`Risk.SYSTEM`).
+
+**What automations cannot do.** An automation can never call a `user_only` action (such as `set_autopilot`, `set_pref`, `set_notify`, `set_agent_policy`, `set_quota_override`, or any automation write/decision action) and can never push a branch or open a pull request (`Risk.EXTERNAL`). Automation installs are unattended, so every Autopilot guard applies: the 3-day release wait (24 hours for a KEV fix), `hands_off`, `caskguard`, `storeguard`, and no major jumps, drivers, ignored, or snoozed items. Agents and Ask Bosun can read automations (`list_automations`, `list_automation_firings`, `v_automations`, `v_automation_firings`), but can never create, edit, enable, renew, delete, pause, or approve them.
+
+**Presets.** Four presets ship disabled and ungranted:
+
+- **What changed:** after a full refresh, add a code-built summary line to your notifications.
+- **Nightly Branch + test:** daily at `02:00`, run sandboxed Branch + test on Do-now items in a project you pick (never pushes).
+- **Retry when busy:** when a rules verdict marks a failed upgrade `busy_or_locked` and transient, retry that same item and version in 15 minutes.
+- **Offer in-app updates:** when an app has an in-app update waiting, offer to open it so its updater can run (always asks first). This preset does nothing until project 4 (computer use for in-app updates) adds a reader.
+
+**Grants and 90-day renewal.** Saving or enabling a runs-on-its-own `INSTALL` rule (`upgrade`, `start_fix`, `pin_mcp`) shows one sentence with its exact scope and requires checking the grant box. That grant is tied to a digest of the rule and expires after **90 days**; expired rules stop firing and show **Still want this?** with a one-click **Renew** button. `LOCAL` and `notify` grants do not expire. Editing or deleting a rule cancels its waiting firings and open offers while keeping history.
+
+**Offers (asks first).** Any `mode="ask"` rule—and every `Risk.SYSTEM` action—never runs on its own. When triggered, Bosun creates an **offer card** at the top of **Automations** and inside **Needs you** on **Today**, plus at most one notification when notifications are on. Each card shows code-built text naming the action, items, versions, target, and why it fired (never raw input JSON or model prose). Clicking **Approve** re-checks the grant, kill switch, scope, and item guards, atomically claims the offer and its stored input, and spends a single-use approval (`approvals.py`) through `Actions.permit` so the action runs once. Unanswered offers expire after **24 hours** (or sooner if conditions no longer hold) and cannot be approved after expiry. Open offers are capped at 5 per rule and 20 in total.
+
+**Kill switch and CLI.** Click **Pause all automations** on the **Automations** page, or run:
+
+```sh
+uv run bosun automations status   # read-only status (never creates a missing database)
+uv run bosun automations pause    # freeze all automations immediately
+uv run bosun automations resume   # allow automations to run again
+```
+
+Waiting firings and offers stay frozen while paused until you resume.
+
+**Limits and runaway guards.**
+
+- **Dedup and merging:** one firing per automation and event subject; due `upgrade` or `pin_mcp` firings in the same minute merge into one call (up to 20 items).
+- **Rate and global caps:** per-rule `max_per_day` (default 6, max 48), `cooldown_s` (default 15 minutes), `model_jobs_per_day` (default 3), a global cap of 30 firings per day, one automation `INSTALL` in flight at a time, and a 1-hour skip when another rule already did the same work.
+- **Chain limit and circuit breaker:** runs started by an automation can never re-trigger the same rule and stop at chain depth 1 (a failed retry is never retried again). Three consecutive failures pause that rule and notify you once; safety skips do not trip the breaker.
+- **AI quota:** automation `start_fix` and `explain_item` calls always route as background work under the 75% line and call caps, waiting as `waiting_quota` until reset or skipping past their deadline.
+- **Untrusted text and demo mode:** triage verdicts can only decide *whether* a rule matches; action and target come strictly from the saved rule and recorded run tables, never verdict prose. Demo mode never runs the engine, shows disabled controls and seeded offers, and refuses every automation mutation.
