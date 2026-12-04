@@ -303,7 +303,7 @@ def _tilde(path: str | None) -> str | None:
         return path
     for home in dict.fromkeys((str(Path.home()), os.path.realpath(Path.home()))):
         if path == home or path.startswith(home + os.sep):
-            return "~" + path[len(home):]
+            return "~" + path[len(home):].replace("\\", "/")
     return path
 
 

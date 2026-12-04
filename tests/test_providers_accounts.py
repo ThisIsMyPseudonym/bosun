@@ -123,8 +123,9 @@ def test_an_added_grok_login_gets_a_short_per_login_leader_socket():
     import stat
     folder = os.path.dirname(got[1])
     assert not folder.rstrip("/") == "/tmp" and not folder.startswith("/tmp/bosun-grok")
-    st = os.stat(folder)
-    assert st.st_uid == os.getuid() and not stat.S_IMODE(st.st_mode) & 0o077
+    if os.name != "nt":
+        st = os.stat(folder)
+        assert st.st_uid == os.getuid() and not stat.S_IMODE(st.st_mode) & 0o077
     assert accounts.login_args(work, ("--version",)) == ("--version",)  # only a prompt call starts a leader
     assert accounts.login_args(work, ("usage", "--json")) == ("usage", "--json")
     assert accounts.login_args(accounts.default("grok", "grok"), prompt_call) == prompt_call
