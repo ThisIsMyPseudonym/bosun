@@ -1,7 +1,10 @@
 """`bosun doctor`: what this machine has and lacks for Bosun to work, in plain words.
 
-It only looks. It never creates the data folder, opens the database, starts the dashboard, installs a service or
+It only looks. It never creates the data folder or the database, starts the dashboard, installs a service or
 downloads a tool, so it is safe to run on a machine where Bosun isn't set up yet (that is when it is most useful).
+The one thing it reads from an existing database, opened read-only, is each AI CLI's cached contract verdict; it
+asks the CLIs themselves only `--version`, `--help` and, for Codex, `codex features list`, never a prompt
+(up to a minute per CLI on a cold cache, one after another).
 Everything it asks the machine goes through `Probe`, so a test can describe a machine without having one.
 """
 
@@ -10,16 +13,27 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import sqlite3
 import sys
 from importlib import metadata
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import BaseModel
+
 from . import diagnose, launcher, machine, proc, selfupdate
 from .config import PROJECT_ROOT, Settings
+from .providers import accounts, contract, ledger, quota, run as ai_run, windows
+from .providers.catalog import CATALOG
 
 OK, MISSING, OPTIONAL = "[ok]", "[!!]", "[--]"  # plain ASCII: a Windows console may not print a tick
 MIN_PYTHON = (3, 13)
+PING_PROMPT = 'Reply with {"ok": true} and nothing else.'
+PING_SYSTEM = "Return only valid JSON matching the schema."
+
+
+class _Ping(BaseModel):
+    ok: bool
 
 
 @dataclass(frozen=True)
@@ -81,6 +95,25 @@ class Probe:
             return True, proc.run(["systemctl", "--user", "is-active", "bosun-serve.service"], timeout=15).stdout.strip() == "active"
         return (launcher.start_menu() / "Startup" / launcher.STARTUP_NAME).exists(), None
 
+    def ai_clis(self) -> dict[str, str]:
+        """provider -> binary, for each AI CLI Bosun can use that is on PATH."""
+        return accounts.installed()
+
+    def ai_contract(self, db: Path, provider: str, binary: str) -> contract.ContractStatus:
+        """Whether that CLI's version honours Bosun's lockdown flags: only --version and --help are run, and the
+        cached verdict comes from a database that already exists, opened read-only (or none)."""
+        from .store import Store
+
+        try:
+            with Store(db, read_only=True) as store:
+                return contract.check(store, provider, binary)
+        except (FileNotFoundError, sqlite3.Error):  # no database yet, or one this machine can't read: ask afresh
+            return contract.check(None, provider, binary)
+
+    def live_providers(self, s: Settings) -> list[Line]:
+        """Opt-in live check (`bosun doctor --providers`): one tiny call per login, recording its readings."""
+        return check_providers(s)
+
     def signing(self, root: Path) -> list[str]:
         """What stops self-update from verifying a commit here; empty when nothing does."""
         problems = []
@@ -125,7 +158,70 @@ def _managers(probe: Probe, tools: dict[str, str], s: Settings) -> list[Line]:
     return lines
 
 
-def check(s: Settings, probe: Probe | None = None, root: Path = PROJECT_ROOT) -> list[Line]:
+CLAUDE_WHY = ("optional. Bosun works without it; it adds plain-language release-note summaries, the Ask Bosun "
+              "assistant, 'Let Claude Code try it' on a project, and the Claude Code link (`bosun mcp install`)")
+
+
+def _ai_clis(probe: Probe, s: Settings) -> list[Line]:
+    """One line per AI CLI Bosun can use: its version, or why Bosun won't send it a prompt."""
+    found, out = probe.ai_clis(), []
+    for provider, sp in CATALOG.items():
+        runbook = f"docs/runbooks/{provider}-setup.md"
+        binary = found.get(provider)
+        if binary is None:
+            why = CLAUDE_WHY if provider == "claude" else (
+                f"optional. Install it and sign in to let Bosun use your {sp.label} plan for release-note summaries "
+                "and 'Will this break?'")
+            out.append(Line(OPTIONAL, f"{sp.label}: not found", f"{why} (see {runbook})"))
+            continue
+        status = probe.ai_contract(s.db_path, provider, binary)
+        detail = status.finding if status.finding.startswith(sp.label) else f"{sp.label}: {status.finding}"
+        out.append(Line(OK, f"{sp.label}: {status.version}") if status.ok else
+                   Line(OPTIONAL, f"{detail}; Bosun sends it no prompt until it passes",
+                        f"update it, or check that `{sp.binary} --help` runs (see {runbook})"))
+    return out
+
+
+def _retired_budget_env() -> list[Line]:
+    """Note any retired BOSUN_*_BUDGET_USD variables still set in the environment."""
+    found = sorted(k for k, v in os.environ.items()
+                   if k.startswith("BOSUN_") and k.endswith("_BUDGET_USD") and v.strip())
+    return [Line(OPTIONAL, f"{name} is set and ignored: AI use is now measured by your plans' windows",
+                 f"unset {name} in your shell or service environment") for name in found]
+
+
+def _reading_summary(readings: tuple[windows.Reading, ...]) -> str:
+    parts = [
+        f"{ledger.window_label(r.window)} {round(used * 100)}%"
+        for r in readings
+        if (used := quota.share(r)) is not None
+    ]
+    return ", ".join(parts) if parts else "no window readings"
+
+
+def check_providers(s: Settings) -> list[Line]:
+    """Opt-in live check: send one tiny prompt to each installed, non-excluded login and record its readings."""
+    from .store import Store
+
+    with Store(s.db_path) as store:
+        found = accounts.logins(store, usable=True)
+        if not found:
+            return [Line(OPTIONAL, "live provider check: no installed AI logins to check")]
+        out: list[Line] = []
+        for lg in found:
+            sp = CATALOG[lg.provider]
+            res = ai_run.run(store, "explain", prompt=PING_PROMPT, system=PING_SYSTEM, schema=_Ping,
+                             tier="light", clicked=True, pin=lg, timeout=60.0)
+            if res.ok:
+                summary = _reading_summary(ledger.readings(store, lg.bucket))
+                out.append(Line(OK, f"live {sp.label} ({lg.label}): ok ({summary})"))
+            else:
+                out.append(Line(OPTIONAL, f"live {sp.label} ({lg.label}): {res.reason}",
+                                f"check your {sp.label} login (see docs/runbooks/{lg.provider}-setup.md)"))
+        return out
+
+
+def check(s: Settings, probe: Probe | None = None, root: Path = PROJECT_ROOT, *, providers: bool = False) -> list[Line]:
     p = probe or Probe()
     tools = p.tools()
     out: list[Line] = []
@@ -158,10 +254,10 @@ def check(s: Settings, probe: Probe | None = None, root: Path = PROJECT_ROOT) ->
 
     out += _managers(p, tools, s)
 
-    out.append(Line(OK, f"Claude Code: {tools['claude']}") if "claude" in tools else
-               Line(OPTIONAL, "Claude Code: not found",
-                    "optional. Bosun works without it; it adds plain-language release-note summaries, the Ask Bosun "
-                    "assistant, 'Let Claude Code try it' on a project, and the Claude Code link (`bosun mcp install`)"))
+    out += _ai_clis(p, s)
+    if providers:
+        out += p.live_providers(s)
+    out += _retired_budget_env()
 
     scanner = s.osv_scanner
     out.append(Line(OK, f"osv-scanner: {_tilde(scanner)}") if scanner.exists() else

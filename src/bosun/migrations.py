@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -451,6 +452,87 @@ CREATE TABLE IF NOT EXISTS offers (
 """
 
 
+# The latest reading of each plan usage window per AI login (providers/ledger.py): what the router and the usage page
+# judge a login by. One row per login and window; a newer reading replaces it.
+QUOTA_WINDOWS = """
+CREATE TABLE IF NOT EXISTS quota_windows (
+    bucket TEXT NOT NULL,                -- a login: claude, or claude@work for an added one
+    provider TEXT NOT NULL,              -- claude, codex, gemini, grok, antigravity, muse
+    account TEXT NOT NULL DEFAULT 'default',  -- the login's id within its CLI (default, or the added login's name)
+    window TEXT NOT NULL,                -- five_hour, seven_day, quota:gemini-3.8-flash (one per model), or limit (a refusal it named)
+    status TEXT NOT NULL,                -- allowed, allowed_warning, rejected
+    used REAL,                           -- share used, 0 to 1; NULL = the CLI gave no figure (unknown, not 0%)
+    resets_at REAL,                      -- when it resets (epoch seconds); NULL = not said
+    at REAL NOT NULL,                    -- when it was read
+    source TEXT NOT NULL DEFAULT 'output',  -- output (a call's own output), probe, coho, limit
+    PRIMARY KEY (bucket, window)
+);
+"""
+
+AI_SPEND = """
+CREATE INDEX IF NOT EXISTS llm_calls_by_job ON llm_calls (job, ts);
+CREATE VIEW IF NOT EXISTS v_ai_spend AS
+SELECT date(ts, 'unixepoch', 'localtime') AS day, provider, account, job, model,
+       SUM(outcome NOT IN ('cached', 'skipped')) AS calls, SUM(outcome = 'cached') AS cached,
+       SUM(outcome = 'skipped') AS skipped,
+       SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) AS tokens,
+       SUM(window_draw) AS window_draw, SUM(estimated) AS estimated, ROUND(SUM(cost_usd), 6) AS cost_usd
+FROM llm_calls GROUP BY day, provider, account, job, model;
+"""
+
+
+def _llm_calls_providers(db: sqlite3.Connection) -> None:
+    cols = _columns(db, "llm_calls")
+    for col, col_def in (
+        ("provider", "TEXT NOT NULL DEFAULT ''"),        # which CLI: claude, codex, gemini, grok, antigravity, muse
+        ("account", "TEXT NOT NULL DEFAULT ''"),         # which login: default or an added one's id
+        ("job", "TEXT NOT NULL DEFAULT ''"),             # summarize, explain, triage, fix, assistant, computer_use
+        ("window_draw", "REAL"),                         # the largest rise in a usage window this call caused, 0 to 1; NULL = unknown
+        ("estimated", "INTEGER NOT NULL DEFAULT 0"),     # 1 = the CLI reports no windows: use counted from calls and tokens
+    ):
+        if col not in cols:
+            db.execute(f"ALTER TABLE llm_calls ADD COLUMN {col} {col_def}")
+    db.execute("UPDATE llm_calls SET provider = 'claude', account = 'default', job = purpose WHERE provider = ''")
+    for stmt in statements(AI_SPEND):
+        db.execute(stmt)
+
+
+RETIRED_BUDGET_KEYS = (
+    ("llm_refresh_budget_usd", "refresh_usd"),
+    ("llm_daily_budget_usd", "daily_usd"),
+    ("llm_assistant_budget_usd", "assistant_usd"),
+)
+
+
+def _budget_number(raw: object) -> float | None:
+    """A stored cap that was really enforced: a finite amount above 0 (0 meant no cap, and text was ignored)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) and val > 0 else None
+
+
+def _retire_budgets(db: sqlite3.Connection) -> None:
+    """Record any stored dollar-budget settings once and raise a one-time notice; old rows stay for rollback."""
+    rows = dict(db.execute(
+        "SELECT key, value FROM settings WHERE key IN (?, ?, ?)",
+        tuple(k for k, _ in RETIRED_BUDGET_KEYS),
+    ).fetchall())
+    retired: dict[str, object] = {}
+    for key, field in RETIRED_BUDGET_KEYS:
+        if key in rows:
+            parsed = _budget_number(rows[key])
+            if parsed is not None:
+                retired[field] = parsed
+    if not retired:
+        return
+    retired["at"] = time.time()
+    db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("ai_budgets_retired", json.dumps(retired)))
+    db.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", ("ai_budgets_notice", "pending"))
+
 def _withhold_http_addresses(db: sqlite3.Connection) -> None:
     """Snapshots saved before v8 kept a plain-http MCP server's address as the URL's netloc, which carries any
     user:password in it (and, when a password has an unencoded / ? or #, part of one with no "@" to see). Every
@@ -563,6 +645,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(6, "item_states", fn=_item_states),
     Migration(7, "offers", sql=OFFERS),
     Migration(8, "withhold_http_addresses", fn=_withhold_http_addresses, after=_vacuum),
+    Migration(9, "quota_windows", sql=QUOTA_WINDOWS),
+    Migration(10, "llm_calls_providers", fn=_llm_calls_providers),
+    Migration(11, "retire_budgets", fn=_retire_budgets),
 )
 
 

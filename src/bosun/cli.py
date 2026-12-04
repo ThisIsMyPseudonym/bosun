@@ -581,7 +581,7 @@ def _install_windows(args, s) -> int:
 def cmd_doctor(args, s) -> int:
     from . import doctor
 
-    text, rc = doctor.report(doctor.check(s))
+    text, rc = doctor.report(doctor.check(s, providers=bool(getattr(args, "providers", False))))
     print(text)
     return rc
 
@@ -606,11 +606,11 @@ def cmd_install_launcher(args, s) -> int:
 
 
 def cmd_mcp(args, s) -> int:
-    """Bosun for Claude Code: the MCP server itself (stdio), or adding it to and removing it from Claude Code."""
+    """Bosun as an MCP server (stdio) for agents or Ask Bosun, or adding/removing it in Claude Code."""
     if args.mcp_cmd is None:
         from . import mcp_server
 
-        return mcp_server.serve(s)  # stdout is the protocol from here on: nothing else may print to it
+        return mcp_server.serve(s, as_role=args.as_role)  # stdout is the protocol from here on
     from . import mcp_install
 
     ok, lines = mcp_install.install() if args.mcp_cmd == "install" else mcp_install.uninstall()
@@ -844,26 +844,22 @@ def cmd_diagnose(args, s) -> int:
 
 
 def cmd_usage(args, s) -> int:
-    """Where Claude tokens went, and what Bosun's cache and budgets saved."""
-    from . import llm
-
+    """Where AI calls and tokens went, and what Bosun's cache saved."""
     try:
         with Store(s.db_path, read_only=True) as store:
             u = store.llm_usage(days=args.days)
-            b = llm.budgets(store)
     except FileNotFoundError:
         if args.json:
-            print(json.dumps({"days": args.days, "totals": {"calls": 0, "cost_usd": 0},
-                              "budgets": llm.budgets(None)}, indent=2))
+            print(json.dumps({"days": args.days, "totals": {"calls": 0, "cost_usd": 0}}, indent=2))
         else:
-            print(f"No Claude calls recorded in the last {args.days:g} days.")
+            print(f"No AI calls recorded in the last {args.days:g} days.")
         return 0
     if args.json:
-        print(json.dumps({**u, "budgets": b}, indent=2, default=str))
+        print(json.dumps(u, indent=2, default=str))
         return 0
     t = u["totals"]
     if not t["calls"]:
-        print(f"No Claude calls recorded in the last {args.days:g} days.")
+        print(f"No AI calls recorded in the last {args.days:g} days.")
         return 0
     k = lambda n: f"{(n or 0) / 1000:,.1f}k"  # noqa: E731
     print(f"Last {args.days:g} days: {t['calls']} calls, ${t['cost_usd'] or 0:.2f} at list price · "
@@ -871,8 +867,7 @@ def cmd_usage(args, s) -> int:
           f"{k(t['cache_write_tokens'])} · output {k(t['output_tokens'])}")
     c = u["cache"]
     if c["summaries_asked"]:
-        print(f"Summaries from Bosun's cache: {c['summaries_from_cache']} of {c['summaries_asked']} ({c['hit_rate']:.0%})")
-    print(f"Budgets: ${b['refresh_usd']:.2f} per refresh for summaries, ${b['daily_usd']:.2f} per 24 h (0 = none)\n")
+        print(f"Summaries from Bosun's cache: {c['summaries_from_cache']} of {c['summaries_asked']} ({c['hit_rate']:.0%})\n")
     print("By purpose")
     for p in u["by_purpose"]:
         print(f"  {p['purpose']:<10} {p['calls']:>5} calls  ${p['cost_usd'] or 0:>8.3f}  avg ${p['avg_cost_usd'] or 0:.4f}"
@@ -916,7 +911,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="run the dashboard on 127.0.0.1")
     sub.add_parser("demo", help="the dashboard on made-up data, with every action that changes anything refused "
                    "(for a first look and for screenshots)")
-    sub.add_parser("doctor", help="what this machine has and lacks for Bosun to work (changes nothing)")
+    doc = sub.add_parser("doctor", help="what this machine has and lacks for Bosun to work (changes nothing)")
+    doc.add_argument("--providers", action="store_true",
+                     help="opt-in live check: send one tiny prompt to each installed AI login and record its windows")
     op = sub.add_parser("open", help="open the dashboard in its own window, starting it first if it isn't running")
     op.add_argument("--print-url", action="store_true", help=argparse.SUPPRESS)  # for Bosun's own window on macOS
     sub.add_parser("install-launcher", help="a Bosun app icon: Start menu, ~/Applications, or your Linux app list "
@@ -927,6 +924,9 @@ def main(argv: list[str] | None = None) -> int:
     mc = sub.add_parser("mcp", help="Bosun as an MCP server for Claude Code (stdio); `mcp install` adds it to Claude Code")
     mc.add_argument("mcp_cmd", nargs="?", choices=("install", "uninstall"),
                     help="install: add it to Claude Code for every project; uninstall: remove it")
+    mc.add_argument("--as", dest="as_role", choices=("agent", "assistant"), default="agent",
+                    help="who is calling: agent (default) or assistant (Ask Bosun per-turn token)")
+    mc.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
     a = sub.add_parser("actions", help="everything Bosun can do, with its risk tier")
     a.add_argument("--json", action="store_true", help="with input schemas, as JSON")
     db = sub.add_parser("db", help="where the database is and which schema migrations it has (read-only unless --migrate)")
@@ -969,10 +969,20 @@ def main(argv: list[str] | None = None) -> int:
         s = dataclasses.replace(s, data_dir=Path(demo_folder.name), demo=True, self_update=False, osv_auto_update=False)
         if not os.environ.get("BOSUN_PORT"):  # never the real dashboard's port: that one may be running right now
             s = dataclasses.replace(s, port=_free_port(s.host))
-    read_only = args.cmd in _READ_ONLY_CMDS or (args.cmd == "db" and not args.migrate)
+    if args.cmd == "mcp" and getattr(args, "port", None) is not None and 1 <= args.port <= 65535:
+        import dataclasses
+        s = dataclasses.replace(s, port=args.port)
+    read_only = (
+        (args.cmd in _READ_ONLY_CMDS and not (args.cmd == "doctor" and getattr(args, "providers", False)))
+        or (args.cmd == "db" and not args.migrate)
+    )
+    assistant_mcp = args.cmd == "mcp" and args.mcp_cmd is None and getattr(args, "as_role", "agent") == "assistant"
     # Read-only commands must never create directories, write logs, or open/migrate the database.
+    # `mcp --as assistant` logs to stderr only so it never needs BOSUN_DATA_DIR forwarded.
     # `refresh` defers logging/DB setup until it knows the dashboard is not running (offline fallback).
-    if not read_only and args.cmd != "refresh":
+    if assistant_mcp:
+        logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    elif not read_only and args.cmd != "refresh":
         _setup_logging(s, "serve" if args.cmd == "serve" else "cli", open_db=args.cmd not in _NO_DB_LOG_CMDS)
     handler = {"status": cmd_status, "refresh": cmd_refresh, "update-scanner": cmd_update_scanner,
                "self-update": cmd_self_update, "serve": cmd_serve, "demo": cmd_demo, "doctor": cmd_doctor,

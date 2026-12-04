@@ -172,22 +172,54 @@ class UsageIn(_In):
     days: float = Field(30, gt=0, le=366, description="How far back to look")
 
 
-class BudgetIn(_In):
-    refresh_usd: float | None = Field(None, ge=0, le=1000, description="Cap on summaries per refresh, list-price USD; 0 = none")
-    daily_usd: float | None = Field(None, ge=0, le=10000, description="Rolling 24-hour cap on summaries and explanations; 0 = none")
-    assistant_usd: float | None = Field(None, ge=0, le=10000, description="Rolling 24-hour cap on the Ask Bosun assistant; 0 = none")
-
-
 class QueryIn(_In):
     sql: str = Field(min_length=1, max_length=4000,
                      description="One SELECT over the views and tables in docs/data-model.md (start with v_current_items, "
-                                 "v_item_history, v_open_vulns, v_failures, v_llm_spend, v_actions)")
+                                 "v_item_history, v_open_vulns, v_failures, v_llm_spend, v_ai_spend, v_actions)")
     limit: int = Field(500, ge=1, le=5000, description="Most rows to return")
 
 
 class AgentPolicyIn(_In):
     system: bool | None = Field(None, description="Let agents quit and reopen apps and open system updaters")
     external: bool | None = Field(None, description="Let agents push branches and open pull requests")
+
+
+# AI logins: which folder each CLI is pointed at. Ids are slugs (they become part of a quota bucket name).
+_AI_PROVIDER = r"^[a-z]{2,20}$"
+
+
+class AiLoginIn(_In):
+    provider: str = Field(pattern=_AI_PROVIDER, description="A CLI that can hold more than one login: claude, codex, "
+                          "gemini or grok")
+    id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,19}$", description="A short name, unique for its CLI (e.g. work)")
+    label: str = Field(min_length=1, max_length=30, description="What you call it, shown beside its windows")
+    home: str = Field(min_length=1, max_length=500, description="The login's config folder, an absolute path the CLI "
+                      "was signed in with (CLAUDE_CONFIG_DIR, CODEX_HOME, GEMINI_CLI_HOME or GROK_HOME)")
+
+
+class AiLoginSetIn(_In):
+    provider: str = Field(pattern=_AI_PROVIDER)
+    id: str = Field(pattern=r"^[a-z][a-z0-9-]{1,19}$", description="The login's id; default for the CLI's own")
+    excluded: bool = Field(description="True: Bosun never routes a job to this login")
+
+
+_AI_BUCKET = r"^[a-z]{2,20}(?:@[a-z][a-z0-9-]{1,19})?$"
+
+
+class AiRoutingIn(_In):
+    mode: Literal["default", "balance"] | None = Field(
+        None, description="How Bosun picks a login: default (your order) or balance (furthest behind pace)")
+    order: list[str] | None = Field(
+        None, max_length=64, description="Preference order of login buckets (e.g. ['codex', 'claude'])")
+    pins: dict[str, str | None] | None = Field(
+        None, description="Job -> login bucket to pin it to, or null to unpin")
+    job_modes: dict[str, str | None] | None = Field(
+        None, description="Per-job mode override: default, balance, pinned:<bucket>, or null to clear")
+
+
+class AiOverrideIn(_In):
+    bucket: str = Field(pattern=_AI_BUCKET, description="Login bucket (e.g. claude or claude@work)")
+    on: bool = Field(description="True: let background work past 75% until the window resets; False: clear")
 
 
 class DiagnoseIn(TraceIn):
@@ -307,8 +339,8 @@ SPECS: dict[str, ActionSpec] = _specs(
     ActionSpec("diagnose", "A redacted troubleshooting bundle for one run: failed steps first, timeline, log "
                "lines, related failures, machine and tool versions", Risk.READ, DiagnoseIn, "GET",
                "/api/runs/{trace_id}/diagnose"),
-    ActionSpec("llm_usage", "Where Claude tokens went: per day, purpose, model, source and item; costliest calls, "
-               "outliers, cache hit rate, budgets", Risk.READ, UsageIn, "GET", "/api/usage"),
+    ActionSpec("llm_usage", "AI plan usage windows, pace, Bosun's share, top jobs, notices, and token detail",
+               Risk.READ, UsageIn, "GET", "/api/usage"),
     ActionSpec("query", "Ask the database a question: one read-only SELECT over the documented views and tables "
                "(row cap, 2-second limit)", Risk.READ, QueryIn, "GET", "/api/query"),
     ActionSpec("agent_prompt", "A ready-to-paste prompt for your own coding agent to fix these items",
@@ -327,8 +359,22 @@ SPECS: dict[str, ActionSpec] = _specs(
                Risk.LOCAL, ListPrefsIn, "POST", "/api/list-prefs", user_only=True, panel=True),
     ActionSpec("set_notify", "Turn desktop notifications on or off", Risk.LOCAL, OnIn, "POST", "/api/notify",
                user_only=True),  # off would silence "actively exploited" for you
-    ActionSpec("set_llm_budget", "Cap what Bosun spends on Claude: per refresh, per 24 hours, and for the assistant",
-               Risk.LOCAL, BudgetIn, "POST", "/api/usage/budget", user_only=True),
+    ActionSpec("ai_logins", "Each installed AI CLI's logins (its own folder plus added ones), with its version, "
+               "whether it passed its lockdown check, and whether you excluded it", Risk.READ, Empty, "GET",
+               "/api/ai/logins"),
+    # which company's CLI sees this machine's data, and whose plan pays: the owner's call alone
+    ActionSpec("add_ai_login", "Add another login of an AI CLI: a config folder it was signed in with",
+               Risk.LOCAL, AiLoginIn, "POST", "/api/ai/logins", user_only=True),
+    ActionSpec("set_ai_login", "Exclude an AI login from Bosun's jobs, or bring it back",
+               Risk.LOCAL, AiLoginSetIn, "POST", "/api/ai/logins/{provider}/{id}", user_only=True),
+    ActionSpec("ai_routing", "How Bosun picks an AI login: default order or balance by pace, per-job pins, and "
+               "active 75% line overrides", Risk.READ, Empty, "GET", "/api/ai/routing"),
+    ActionSpec("set_ai_routing", "Set AI routing mode (default or balance), login preference order, and per-job pins",
+               Risk.LOCAL, AiRoutingIn, "POST", "/api/ai/routing", user_only=True),
+    ActionSpec("set_quota_override", "Let background AI work go past the 75% line on one login until its window "
+               "resets, or clear that override", Risk.LOCAL, AiOverrideIn, "POST", "/api/ai/override", user_only=True),
+    ActionSpec("dismiss_ai_notice", "Dismiss the one-time retired-budget notice on the AI usage page",
+               Risk.LOCAL, Empty, "POST", "/api/ai/notice/dismiss", user_only=True),
     ActionSpec("set_agent_policy", "Choose whether agents (Claude Code over MCP) may quit and reopen apps and open "
                "system updaters, and whether they may push branches and open pull requests",
                Risk.LOCAL, AgentPolicyIn, "POST", "/api/agents/policy", user_only=True),
@@ -424,7 +470,9 @@ ASSISTANT = "assistant"  # the built-in Ask Bosun assistant (assistant.py)
 # What `bosun demo` refuses, besides everything that installs, upgrades, pins, fixes, quits, opens or restores
 # (Risk.INSTALL and above): the small actions that would look at, or run something on, the real computer.
 DEMO_REFUSED = frozenset({"refresh", "recheck_project", "explain_item", "discard_fix", "watch_app", "check_app",
-                          "assistant_ask", "terminal_input", "terminal_stop"})
+                          "assistant_ask", "terminal_input", "terminal_stop",
+                          "ai_logins", "add_ai_login", "set_ai_login",
+                          "ai_routing", "set_ai_routing", "set_quota_override"})
 
 
 def is_agent(actor: Actor) -> bool:

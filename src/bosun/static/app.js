@@ -64,15 +64,15 @@ async function load(forceRender = false) {
     const st = await api(`/api/state${visible ? "?visible=1" : ""}`);
     const sig = JSON.stringify([
       st.snapshot?.ts, st.snapshot?.errors, st.refresh, st.prefs, st.autopilot,
-      st.relaunch, st.watches, st.notify, st.agents, st.view, st.claude_enabled,
+      st.relaunch, st.watches, st.notify, st.agents, st.view, st.claude_enabled, st.assistant_available,
       st.terminal, st.kept, st.rejected, st.assistant,
     ]);
     changed = changed || sig !== lastStateSig;
     lastStateSig = sig;
     S.notify = st.notify || S.notify; renderBell();
-    S.claude = st.claude_enabled; S.view = st.view || "auto";
+    S.claude = st.claude_enabled || Boolean(st.assistant_available); S.view = st.view || "auto";
     S.agents = st.agents || S.agents;
-    MC.assistantInfo = st.assistant || null;  // the Ask Bosun panel's model and what is left of its budget
+    MC.assistantInfo = st.assistant || null;  // the Ask Bosun panel's model and login
     S.prefs = st.prefs; S.history = st.history || []; S.autopilot = st.autopilot || S.autopilot; S.relaunch = st.relaunch || [];
     if (st.machine) MC.MACHINE = st.machine;
     S.watches = st.watches || {}; announceWatches();
@@ -91,8 +91,8 @@ async function load(forceRender = false) {
     $("#claude").textContent = st.claude_enabled ? `Claude Code summaries (${st.model})` : "Basic summaries (claude CLI not found)";
     const askBtn = $("#ask");
     if (askBtn) {
-      askBtn.disabled = !st.claude_enabled;
-      askBtn.title = st.claude_enabled ? "Ask Bosun about this computer" : "Ask Bosun requires the Claude Code CLI (claude) on PATH";
+      askBtn.disabled = !S.claude;
+      askBtn.title = S.claude ? "Ask Bosun about this computer" : "Ask Bosun requires Claude Code or Codex CLI on PATH";
     }
     $("#refresh").disabled = r.running;
     $("#refresh").title = r.running ? "Checking…" : "Check for updates now";

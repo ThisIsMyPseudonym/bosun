@@ -202,3 +202,128 @@ def test_a_refused_command_says_so_once_and_exits(tmp_path, monkeypatch, capsys)
     assert cli.main(["db", "--migrate"]) == 2
     err = capsys.readouterr().err
     assert err.count("Not migrating") == 1 and "BOSUN_DATA_DIR=$(mktemp -d)" in err
+
+
+def test_v9_adds_quota_windows_and_an_older_database_keeps_its_rows(tmp_path):
+    path = tmp_path / "bosun.db"
+    old = sqlite3.connect(path)
+    migrate(old, path, migrations.MIGRATIONS[:8])  # a v8 database
+    old.execute("INSERT INTO settings (key, value) VALUES ('kept', 'yes')")
+    old.commit()
+    old.close()
+    Store(path)
+    db = sqlite3.connect(path)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(quota_windows)")}
+    assert cols == {"bucket", "provider", "account", "window", "status", "used", "resets_at", "at", "source"}
+    assert migrations.current_version(db) == migrations.latest_version() and list(tmp_path.glob("bosun.db.bak-v8"))
+    assert db.execute("SELECT value FROM settings WHERE key='kept'").fetchone() == ("yes",)
+    keys = [r[5] for r in db.execute("PRAGMA table_info(quota_windows)") if r[5]]
+    assert keys == [1, 2]  # one row per login and window
+
+
+def test_v9_migration_is_idempotent_on_rerun(tmp_path):
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:9])
+    db.execute("INSERT INTO quota_windows VALUES ('claude', 'claude', 'default', 'five_hour', 'allowed', 0.4, NULL, 100.0, 'output')")
+    db.execute("DELETE FROM schema_migrations WHERE version = 9")
+    db.commit()
+    assert migrate(db, path, migrations.MIGRATIONS[:9]) == [9]
+    assert migrations.current_version(db) == 9
+    row = db.execute("SELECT bucket, window, used FROM quota_windows").fetchone()
+    assert row == ("claude", "five_hour", 0.4)
+
+
+def test_v10_tags_every_old_call_as_claude_and_its_purpose_as_its_job(tmp_path):
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:9])
+    db.execute("INSERT INTO llm_calls (ts, purpose, outcome, input_tokens, output_tokens) VALUES (1, 'summarize', 'ok', 100, 20)")
+    db.commit()
+    db.close()
+    Store(path)
+    after = sqlite3.connect(path)
+    row = after.execute("SELECT provider, account, job, window_draw, estimated FROM llm_calls").fetchone()
+    assert row == ("claude", "default", "summarize", None, 0)
+    assert after.execute("SELECT provider, account, job, calls, tokens FROM v_ai_spend").fetchone() == (
+        "claude", "default", "summarize", 1, 120)
+    assert migrations.current_version(after) == migrations.latest_version() and list(tmp_path.glob("bosun.db.bak-v9"))
+
+
+def test_v10_migration_is_idempotent_on_rerun(tmp_path):
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:10])
+    db.execute("INSERT INTO llm_calls (ts, purpose, outcome, provider, account, job, window_draw, estimated) "
+               "VALUES (1, 'summarize', 'ok', 'codex', 'work', 'summarize', 0.05, 1)")
+    db.execute("DELETE FROM schema_migrations WHERE version = 10")
+    db.commit()
+    assert migrate(db, path, migrations.MIGRATIONS[:10]) == [10]
+    assert migrations.current_version(db) == 10
+    row = db.execute("SELECT provider, account, job, window_draw, estimated FROM llm_calls").fetchone()
+    assert row == ("codex", "work", "summarize", 0.05, 1)
+
+
+def test_v11_retires_stored_budgets_and_keeps_the_old_rows(tmp_path):
+    import json
+
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:10])
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_daily_budget_usd', '4')")
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_refresh_budget_usd', '1.5')")
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_assistant_budget_usd', '3')")
+    db.commit()
+    db.close()
+
+    Store(path).close()
+    after = sqlite3.connect(path)
+    rows = dict(after.execute("SELECT key, value FROM settings").fetchall())
+    assert migrations.current_version(after) == 11
+    assert rows["llm_daily_budget_usd"] == "4"
+    assert rows["llm_refresh_budget_usd"] == "1.5"
+    assert rows["llm_assistant_budget_usd"] == "3"
+    assert rows["ai_budgets_notice"] == "pending"
+    retired = json.loads(rows["ai_budgets_retired"])
+    assert retired["daily_usd"] == 4.0 and retired["refresh_usd"] == 1.5 and retired["assistant_usd"] == 3.0
+    assert isinstance(retired["at"], float) and retired["at"] > 0
+    after.close()
+
+
+def test_v11_skips_notice_when_no_budgets_were_stored_and_is_idempotent(tmp_path):
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:10])
+    db.commit()
+    assert migrate(db, path, migrations.MIGRATIONS[:11]) == [11]
+    rows = dict(db.execute("SELECT key, value FROM settings").fetchall())
+    assert "ai_budgets_retired" not in rows and "ai_budgets_notice" not in rows
+
+    # re-running v11 never overwrites an already dismissed notice or existing record
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_daily_budget_usd', '7')")
+    db.execute("INSERT INTO settings (key, value) VALUES ('ai_budgets_retired', '{\"daily_usd\": 4.0}')")
+    db.execute("INSERT INTO settings (key, value) VALUES ('ai_budgets_notice', 'shown')")
+    db.execute("DELETE FROM schema_migrations WHERE version = 11")
+    db.commit()
+    assert migrate(db, path, migrations.MIGRATIONS[:11]) == [11]
+    rows = dict(db.execute("SELECT key, value FROM settings").fetchall())
+    assert rows["ai_budgets_notice"] == "shown"
+    assert rows["ai_budgets_retired"] == '{"daily_usd": 4.0}'
+    db.close()
+
+
+def test_v11_records_only_real_caps(tmp_path):
+    import json
+
+    path = tmp_path / "bosun.db"
+    db = sqlite3.connect(path)
+    migrate(db, path, migrations.MIGRATIONS[:10])
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_daily_budget_usd', 'abc')")  # never a cap
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_refresh_budget_usd', '0')")  # 0 meant no cap
+    db.execute("INSERT INTO settings (key, value) VALUES ('llm_assistant_budget_usd', '2.5')")
+    db.commit()
+    assert migrate(db, path, migrations.MIGRATIONS[:11]) == [11]
+    rows = dict(db.execute("SELECT key, value FROM settings").fetchall())
+    retired = json.loads(rows["ai_budgets_retired"])
+    assert retired["assistant_usd"] == 2.5 and "daily_usd" not in retired and "refresh_usd" not in retired
+    db.close()

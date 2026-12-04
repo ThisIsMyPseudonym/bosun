@@ -3,6 +3,34 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 - 2026-12-04
+
+Multi-provider AI routing measured by subscription quota windows instead of dollar budgets, plus Codex support
+for Ask Bosun.
+
+### Added
+- Multi-provider AI catalog, CLI lockdown contract checks, and multi-login support (`bosun doctor --providers`,
+  Claude Code, Codex, Gemini CLI, Grok, Antigravity, Muse).
+- Quota-window ledger, pace tracking, and provider router with automatic failover and per-job pins; background
+  work pauses at the 75% quota line while interactive clicks keep running (SQLite migrations v9–v11).
+- Redesigned `#/usage` dashboard showing plan quota windows, pace, Bosun's share, routing pins, and call caps.
+- Ask Bosun engine abstraction with Codex support through `bosun mcp --as assistant` and per-turn scoped tokens.
+- Experimental macOS whole-process Seatbelt jail for Codex `Branch + test` fixes (`BOSUN_EXPERIMENTAL_JAILED_FIX=1`,
+  opt-in only).
+- Design and implementation plans for AI providers, error triage, automations, and computer use under `docs/plans/`.
+- Demo mode now seeds AI quota windows, sample calls, recent updates, and a release-note summary.
+
+### Changed
+- **Breaking:** Dollar budgets (`BOSUN_*_BUDGET_USD`, `set_llm_budget` / `/api/usage/budget`) are retired in
+  favor of subscription quota windows and call caps.
+
+### Fixed
+- Live CLI compatibility verified on macOS: updated Codex disabled-feature list for Codex 0.174.0 (`skill_search`
+  removed), Antigravity `--print ""` invocation, default model inheritance, and nested `stream-json` result /
+  `step_update` tool-refusal parsing.
+- Fixed Windows CI tests across provider accounts, tilde paths, Seatbelt quoting assertions, proxy socket resets,
+  and POSIX-only engine subprocess tests.
+
 ## 1.0.5 - 2026-12-04
 
 ### Security

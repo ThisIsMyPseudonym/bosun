@@ -15,6 +15,7 @@ from collections import Counter
 from . import lanes
 from .models import Item, Source, Summary, Vuln
 from .projects import Project
+from .providers import ledger, windows
 from .serialize import item_to_dict, project_to_dict
 from .store import Store
 
@@ -62,7 +63,10 @@ def items() -> list[Item]:
     plan_vuln = _vuln(3, "Path traversal when unpacking an archive", 8.1, epss=0.12)
     return [
         # the project that has something exploited
-        _dep(ORCHARD, "npm", "tiny-parse", "2.3.1", "2.3.4", fixed=[exploited], spec="^2.3.0"),
+        _dep(ORCHARD, "npm", "tiny-parse", "2.3.1", "2.3.4", fixed=[exploited], spec="^2.3.0",
+             summary=Summary("Fixes the prototype pollution bug; nothing else changes",
+                             security_fixes=("prototype pollution",), upgrade_value="high", migration_effort="none",
+                             generated_by="demo")),
         _dep(ORCHARD, "npm", "url-sanitize-lite", "1.4.0", "2.0.2", fixed=[plan_vuln], spec="^1.4.0",
              summary=Summary("Major release: the options object was renamed", breaking_changes=("options renamed",),
                              upgrade_value="high", migration_effort="high", generated_by="demo")),
@@ -129,19 +133,72 @@ def items() -> list[Item]:
     ]
 
 
+def _seed_ai_usage(store: Store, now: float) -> None:
+    """Seed made-up plan usage windows and AI calls so the usage page shows a full view in demo mode."""
+    ledger.save(store, "claude", (
+        windows.Reading("five_hour", "allowed", 0.41, now + 2.5 * 3600, now - 300, "output"),
+        windows.Reading("seven_day", "allowed", 0.63, now + 3 * DAY, now - 300, "output"),
+    ), now=now)
+    ledger.save(store, "codex", (
+        windows.Reading("five_hour", "allowed", 0.12, now + 3.5 * 3600, now - 600, "output"),
+    ), now=now)
+    rows = [
+        # (offset_s, provider, account, job, item_key, model, in_tok, out_tok, cache_r, cost_usd, draw, est, outcome)
+        (1200, "claude", "default", "summarize", "brew-cask:firefox", "haiku", 1400, 260, 0, 0.008, 0.02, 0, "ok"),
+        (1800, "claude", "default", "summarize", "brew:python@3.12", "sonnet", 2100, 390, 0, 0.024, 0.03, 0, "ok"),
+        (2400, "claude", "default", "explain", f"repo:npm:url-sanitize-lite@{ORCHARD}", "sonnet", 3200, 620, 0, 0.042, 0.04, 0, "ok"),
+        (3000, "claude", "default", "assistant", "", "sonnet", 480, 410, 4200, 0.031, 0.02, 0, "ok"),
+        (3600, "codex", "default", "summarize", f"repo:npm:router-lite@{TIDEPOOL}", "gpt-5.6-luna", 1800, 310, 0, 0.011, 0.02, 1, "ok"),
+        (DAY + 900, "claude", "default", "summarize", "brew:jq", "haiku", 0, 0, 0, 0.0, None, 0, "cached"),
+        (DAY + 1200, "claude", "default", "summarize", "brew:ripgrep", "haiku", 0, 0, 0, 0.0, None, 0, "cached"),
+        (2 * DAY, "claude", "default", "fix", f"repo:npm:tiny-parse@{ORCHARD}", "sonnet", 4500, 1200, 14000, 0.18, 0.06, 0, "ok"),
+    ]
+    with store._tx(write=True) as db:
+        db.executemany(
+            "INSERT INTO llm_calls (ts, purpose, item_key, model, input_tokens, output_tokens, cache_read_tokens, "
+            "cost_usd, outcome, provider, account, job, window_draw, estimated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(now - off, job, key, model, inp, out, cr, cost, outcome, prov, acct, job, draw, est)
+             for off, prov, acct, job, key, model, inp, out, cr, cost, draw, est, outcome in rows],
+        )
+
+
+HOUR = 3600
+
+
+def _seed_recent(db, now: float) -> None:
+    """A few finished updates and one fix for Today's Recent card. None of them is in the list any more."""
+    for hours, key, frm, to, actor in ((0.5, "brew:git", "2.47.0", "2.47.1", "autopilot"),
+                                       (0.6, "brew:ffmpeg", "7.1", "7.1.1", "autopilot"),
+                                       (3, "brew-cask:slack", "4.41.97", "4.41.105", "user"),
+                                       (26, "brew:node", "23.2.0", "23.3.0", "autopilot")):
+        package = key.split(":", 1)[1]
+        db.execute("INSERT INTO jobs (item_key, argv, status, output, started, finished, actor) VALUES (?,?,?,?,?,?,?)",
+                   (key, json.dumps(["brew", "upgrade", package]), "succeeded", f"{package} {frm} -> {to}",
+                    now - hours * HOUR - 40, now - hours * HOUR, actor))
+    key = "repo:npm:markdown-lite@" + TIDEPOOL
+    db.execute("INSERT INTO fixes (item_key, project, status, branch, worktree, result, started, finished, actor) "
+               "VALUES (?,?,?,?,?,?,?,?,?)",
+               (key, TIDEPOOL, "fixed", "bosun/fix-markdown-lite", "/Users/demo/code/tidepool-web",
+                json.dumps({"keys": [key], "summary": "Updated markdown-lite to 3.0.2 and the two call sites that "
+                            "used the removed option; the tests pass", "tests": "passed"}),
+                now - 20 * HOUR - 600, now - 20 * HOUR, "user"))
+
+
 def seed(store: Store, now: float | None = None) -> int:
     """Write one snapshot of the made-up computer, with a coverage line and a name. Returns the snapshot id."""
     now = time.time() if now is None else now
     classified = lanes.classify(items(), PROJECTS)
     rows = sorted((item_to_dict(i) for i in classified), key=lambda d: (-d["risk"], d["name"].lower()))
     # When each update was first on offer. Only one is new: Autopilot holds that one for three days.
-    with store._tx() as db:
+    with store._tx(write=True) as db:
         for d in rows:
             if d.get("available") and d["key"] != WAITING:
                 db.execute("INSERT OR REPLACE INTO offers (item_key, version, first_seen) VALUES (?,?,?)",
                            (d["key"], d["available"], now - 10 * DAY))
+        _seed_recent(db, now)
     store.set_setting("machine_name", MACHINE_NAME)
     store.set_setting("coverage_mac_apps", json.dumps({
         "apps": 52, "unchecked": ["Demo Calculator Pro", "Pocket Ledger", "Small Tools Suite", "Tidy Desk"]}))
+    _seed_ai_usage(store, now)
     return store.save_snapshot(rows, [], meta={"projects": [project_to_dict(p) for p in PROJECTS.values()],
                                                "lanes": dict(Counter(d["lane"] for d in rows))})

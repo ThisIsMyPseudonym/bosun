@@ -7,6 +7,9 @@ import pytest
 from bosun import cli, doctor, machine
 from bosun.config import load_settings
 from bosun.doctor import MISSING, OK, OPTIONAL
+from bosun.providers import contract
+from bosun.providers.catalog import CATALOG
+from bosun.providers.contract import ContractStatus
 
 
 class FakeMachine(doctor.Probe):
@@ -15,7 +18,8 @@ class FakeMachine(doctor.Probe):
     def __init__(self, tools=None, python=(3, 13, 1), uv="/bin/uv", pip="pip 26.0", folder="writable", busy=False,
                  bosun_up=False, service=(True, True), signing=()):
         self._t = tools if tools is not None else {"uv": "uv 0.9", "git": "git version 2.50", "brew": "Homebrew 5",
-                                                   "npm": "11.0", "claude": "2.1 (Claude Code)"}
+                                                   "npm": "11.0", "claude": "2.1 (Claude Code)", "codex": "0.1",
+                                                   "gemini": "0.1", "grok": "1.0", "agy": "1.5", "muse": "1.4"}
         self._a = dict(python=python, uv=uv, pip=pip, folder=folder, busy=busy, up=bosun_up, service=service, signing=list(signing))
 
     def python(self): return self._a["python"]
@@ -27,6 +31,7 @@ class FakeMachine(doctor.Probe):
     def bosun_answers(self, url): return self._a["up"]
     def service(self): return self._a["service"]
     def signing(self, root): return self._a["signing"]
+    def ai_clis(self): return {p: f"/bin/{sp.binary}" for p, sp in CATALOG.items() if sp.binary in self._t}
 
 
 @pytest.fixture
@@ -168,3 +173,91 @@ def test_a_path_under_the_home_folder_is_shown_without_the_user_name():
     assert doctor._tilde(Path.home() / "Library" / "Bosun") == "~/Library/Bosun".replace("/", __import__("os").sep)
     assert doctor._tilde(Path.home()) == "~" and doctor._tilde("/opt/tool") == "/opt/tool"
     assert doctor._tilde(str(Path.home()) + "x/y") == str(Path.home()) + "x/y"  # a neighbour's folder is not home
+
+
+def test_doctor_lists_each_ai_cli_its_version_and_contract(s, monkeypatch):
+    monkeypatch.setattr(contract, "check", lambda store, p, b: ContractStatus(p, "1.0", p != "grok",
+                        ("--no-memory",) if p == "grok" else (), "Grok 1.0 dropped `--no-memory`" if p == "grok" else ""))
+    found = lines(s)
+    rendered = [str(ln) for ln in found]
+    assert "[ok] Claude Code: 1.0" in rendered
+    assert (
+        "[--] Grok 1.0 dropped `--no-memory`; Bosun sends it no prompt until it passes\n"
+        "     -> update it, or check that `grok --help` runs (see docs/runbooks/grok-setup.md)"
+    ) in rendered
+    assert mark_of(found, "Grok") == OPTIONAL and mark_of(found, "Codex") == OK
+    assert all(any(ln.fact.startswith(sp.label) for ln in found) for sp in CATALOG.values())
+
+
+def test_a_missing_ai_cli_is_optional_and_says_how_to_get_started(s):
+    found = lines(s, tools={"uv": "u", "git": "g", "claude": "2.1"})
+    for label in ("Codex", "Gemini CLI", "Grok", "Antigravity", "Muse"):
+        [line] = [ln for ln in found if ln.fact.startswith(label + ":")]
+        assert line.mark == OPTIONAL and "not found" in line.fact and "-setup.md" in line.fix
+    assert doctor.report(found)[1] == 0  # no AI CLI is required
+
+
+def test_doctor_reads_the_contract_cache_read_only_and_never_writes_it(s, tmp_path, monkeypatch):
+    from bosun.store import Store
+
+    monkeypatch.setenv("BOSUN_DATA_DIR", str(tmp_path / "data"))
+    own = load_settings()
+    Store(own.db_path).close()
+    seen = []
+    monkeypatch.setattr(contract, "check", lambda store, p, b: seen.append(store.read_only if store else None)
+                        or ContractStatus(p, "1.0", True, (), ""))
+    lines(own)
+    assert len(seen) == len(CATALOG) and all(ro is True for ro in seen)
+
+
+def test_doctor_notes_retired_budget_env_vars_as_ignored(s, monkeypatch):
+    for var in ("BOSUN_REFRESH_BUDGET_USD", "BOSUN_DAILY_BUDGET_USD", "BOSUN_ASSISTANT_BUDGET_USD"):
+        monkeypatch.delenv(var, raising=False)
+    assert not any("BUDGET_USD" in ln.fact for ln in lines(s))
+
+    monkeypatch.setenv("BOSUN_DAILY_BUDGET_USD", "5")
+    monkeypatch.setenv("BOSUN_ASSISTANT_BUDGET_USD", "2")
+    found = lines(s)
+    notes = [ln for ln in found if "BUDGET_USD" in ln.fact]
+    assert len(notes) == 2
+    assert all(ln.mark == OPTIONAL and "ignored: AI use is now measured by your plans' windows" in ln.fact and ln.fix for ln in notes)
+    assert doctor.report(found)[1] == 0  # optional notice, never fails doctor
+
+
+def test_doctor_providers_is_opt_in_and_never_calls_models_by_default(s, monkeypatch):
+    called = []
+    monkeypatch.setattr("bosun.providers.run.run", lambda *a, **kw: called.append((a, kw)))
+    lines(s)
+    assert called == []
+
+
+def test_doctor_providers_makes_one_tiny_call_per_login_and_records_readings(tmp_path, monkeypatch, capsys):
+    from bosun.providers import accounts, ledger
+    from bosun.store import Store
+    from fake_cli import FakeCli
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("BOSUN_DATA_DIR", str(data))
+    monkeypatch.setenv("BOSUN_PORT", "8795")
+    monkeypatch.setattr(doctor.diagnose, "tool_versions", lambda: {"uv": "uv 0.9", "git": "git 2.50"})
+    monkeypatch.setattr(doctor.Probe, "pip", lambda self, argv: None)
+    monkeypatch.setattr(doctor.Probe, "port_in_use", lambda self, host, port: False)
+    monkeypatch.setattr(doctor.Probe, "service", lambda self: (False, False))
+    monkeypatch.setattr(doctor.Probe, "signing", lambda self, root: ["a test"])
+    monkeypatch.setattr(accounts, "installed", lambda: {"claude": "/test/bin/claude", "codex": "/test/bin/codex"})
+
+    fake = FakeCli(monkeypatch)
+    fake.reply("claude", fake.claude_ok({"ok": True}, windows=[("five_hour", 0.25)]))
+    fake.reply("codex", fake.codex_ok({"ok": True}, windows=[("five_hour", 0.15)]))
+
+    rc = cli.main(["doctor", "--providers"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert [c.provider for c in fake.calls] == ["claude", "codex"]
+    assert all(c.stdin and '{"ok": true}' in c.stdin for c in fake.calls)
+    assert "live Claude Code (Default): ok" in out and "25%" in out
+    assert "live Codex (Default): ok" in out and "15%" in out
+    with Store(data / "bosun.db", read_only=True) as store:
+        assert ledger.readings(store, "claude")[0].used == pytest.approx(0.25)
+        assert ledger.readings(store, "codex")[0].used == pytest.approx(0.15)
+

@@ -47,8 +47,15 @@ def test_demo_refuses_an_install(client):
 
 
 def test_demo_refuses_actions_that_open_or_look_at_the_machine(client):
-    for path, body in (("/api/open-updates", {}), ("/api/refresh", {})):
+    for path, body in (("/api/open-updates", {}), ("/api/refresh", {}),
+                       ("/api/ai/logins", {"provider": "claude", "id": "work", "label": "Work", "home": "/tmp"}),
+                       ("/api/ai/logins/claude/default", {"excluded": True}),
+                       ("/api/ai/routing", {"mode": "balance"}),
+                       ("/api/ai/override", {"bucket": "claude", "on": True})):
         r = client.post(path, json=body)
+        assert r.status_code == 403 and "This is demo data" in r.text
+    for path in ("/api/ai/logins", "/api/ai/routing"):
+        r = client.get(path)
         assert r.status_code == 403 and "This is demo data" in r.text
 
 
@@ -56,6 +63,30 @@ def test_demo_still_lets_you_read_and_put_an_item_away(client):
     assert client.get("/api/state").status_code == 200
     r = client.post("/api/view", json={"mode": "simple"})
     assert r.status_code == 200
+
+
+def test_demo_ai_usage_shows_windows_and_pace(client, monkeypatch):
+    from bosun.providers import accounts
+
+    monkeypatch.setattr(accounts, "installed", lambda: (_ for _ in ()).throw(AssertionError("touched real CLIs")))
+    r = client.get("/api/usage")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["demo"] is True
+    by_bucket = {lg["bucket"]: lg for lg in body["logins"]}
+    assert set(by_bucket) == {"claude", "codex"}
+    claude_wins = {w["window"]: w for w in by_bucket["claude"]["windows"]}
+    assert claude_wins["five_hour"]["share"] == pytest.approx(0.41)
+    assert claude_wins["seven_day"]["share"] == pytest.approx(0.63)
+    assert claude_wins["five_hour"]["pace"] is not None and claude_wins["five_hour"]["reset"]
+    assert claude_wins["seven_day"]["pace"] is not None and claude_wins["seven_day"]["reset"]
+    assert claude_wins["five_hour"]["bosun_share"] > 0
+    codex_wins = {w["window"]: w for w in by_bucket["codex"]["windows"]}
+    assert codex_wins["five_hour"]["share"] == pytest.approx(0.12)
+    assert codex_wins["five_hour"]["pace"] is not None and codex_wins["five_hour"]["reset"]
+    assert body["top_jobs"] and body["top_jobs"][0]["window_draw"] > 0
+    assert body["routing"]["mode"] == "default" and body["routing"]["pins"] == {"fix": "claude"}
+    assert body["detail"]["totals"]["calls"] > 0 and body["budgets_retired"] is None
 
 
 def test_the_demo_never_starts_on_a_port_something_else_holds(tmp_path, monkeypatch, capsys):
