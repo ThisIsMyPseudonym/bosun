@@ -52,31 +52,47 @@ def _entry(root: Path, folder: Path, home: Path | None, read: Callable[[Path], A
     return copy, was, path, now
 
 
-def listing(root: Path, home: Path | None = None, read: Callable[[Path], App | None] = read_app,
-            now: float | None = None) -> list[dict]:
-    out = []
-    clock = time.time() if now is None else now
-    for folder in sorted(root.iterdir()) if root.is_dir() else ():
-        entry = _entry(root, folder, home, read)
-        if entry is None:
+def _newest(roots: Path | list[Path], bundle_id: str, home: Path | None, read: Callable[[Path], App | None],
+            clock: float):
+    """-> (the entry, its keep date) for the newest kept copy of this app in any of the folders, still within its
+    keep date; or None. Copies can be in two places (appguard.kept_roots): the most recent is the way back."""
+    best = None
+    folders = [roots] if isinstance(roots, Path) else roots
+    for root in folders:
+        entry = _entry(root, root / bundle_id, home, read)
+        # only a copy Bosun marked as its own, in a folder you chose; one dated ahead (none Bosun made is) is not
+        # the newest of anything
+        if entry is None or not appguard._ours(entry[0].parent, legacy=root == folders[-1]):
             continue
-        copy, was, path, there = entry
-        until = copy.parent.stat().st_mtime + appguard.KEEP_DAYS * 86400
-        if until > clock:  # past that it is removed at the next upgrade; it is not offered meanwhile
-            out.append({"bundle_id": folder.name, "name": path.stem, "kept": was.version, "now": there.version, "until": until})
+        made = entry[0].parent.stat().st_mtime
+        until = made + appguard.KEEP_DAYS * 86400
+        if made <= clock + 86400 and until > clock and (best is None or until > best[1]):
+            best = (entry, until)
+    return best
+
+
+def listing(roots: Path | list[Path], home: Path | None = None, read: Callable[[Path], App | None] = read_app,
+            now: float | None = None) -> list[dict]:
+    clock = time.time() if now is None else now
+    ids = sorted({f.name for root in ([roots] if isinstance(roots, Path) else roots) if root.is_dir()
+                  for f in root.iterdir() if appguard._ID.fullmatch(f.name) and f.name != "rejected"})
+    out = []
+    for bundle_id in ids:
+        found = _newest(roots, bundle_id, home, read, clock)
+        if found is None:  # past its keep date it is removed at the next upgrade; it is not offered meanwhile
+            continue
+        (copy, was, path, there), until = found
+        out.append({"bundle_id": bundle_id, "name": path.stem, "kept": was.version, "now": there.version, "until": until})
     return out
 
 
-def restore(root: Path, bundle_id: str, run: Callable[..., proc.Result] = proc.run, home: Path | None = None,
-            read: Callable[[Path], App | None] = read_app) -> dict:
+def restore(roots: Path | list[Path], bundle_id: str, run: Callable[..., proc.Result] = proc.run,
+            home: Path | None = None, read: Callable[[Path], App | None] = read_app) -> dict:
     """Put the kept copy back. -> {"name", "version", "left", "path"}. Raises GoBackError, with nothing changed."""
-    folder = root / bundle_id
-    entry = _entry(root, folder, home, read) if appguard._ID.fullmatch(bundle_id or "") else None
-    if entry is None:
+    found = _newest(roots, bundle_id, home, read, time.time()) if appguard._ID.fullmatch(bundle_id or "") else None
+    if found is None:  # none, or past its keep date
         raise GoBackError("Bosun has no earlier copy of that app to go back to.")
-    copy, was, path, now = entry
-    if copy.parent.stat().st_mtime + appguard.KEEP_DAYS * 86400 <= time.time():
-        raise GoBackError("Bosun has no earlier copy of that app to go back to.")  # past its keep date
+    copy, was, path, now = found[0]
     ps = run([PS, "-axo", "comm="], timeout=30)
     if not ps.ok or appguard.running(path, ps.stdout):
         raise GoBackError(f"Quit {path.stem} first (save your work), then go back.")

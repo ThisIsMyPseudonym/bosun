@@ -36,8 +36,8 @@ PS = "/bin/ps"
 ENV = {**BREW_ENV, "HOMEBREW_NO_SUDO": "1"}  # if Homebrew decides it needs sudo after all, it fails without asking
 
 
-def kept_root(data_dir: Path) -> Path:
-    return data_dir / "kept-apps"
+def kept_root(data_dir: Path, chosen: Path | None = None) -> Path:
+    return appguard.kept_roots(data_dir, chosen)[0]
 
 
 @dataclass
@@ -52,6 +52,7 @@ class Guard:
     home: Path | None = None
     who: appguard.Signer | None = field(default=None, init=False)
     copy: Path | None = field(default=None, init=False)
+    also: tuple[Path, ...] = ()  # other folders with kept copies, pruned too (appguard.kept_roots)
 
     def __post_init__(self) -> None:
         if self.item.source != Source.MAC_APP:
@@ -100,8 +101,7 @@ class Guard:
             return (f"{self.name} has no developer signature, so Bosun can't check that its replacement comes from "
                     f"the same developer. {untouched}")
         try:
-            appguard.prune(self.root)
-            self.copy = appguard.keep(path, self.root, app.bundle_id, app.version, self.run)
+            self.copy = appguard.keep_in(path, (self.root, *self.also), app.bundle_id, app.version, self.run)
         except (appguard.GuardError, OSError) as exc:
             return f"Bosun could not keep a copy of {self.name} {app.version} ({exc}). {untouched}"
         log.info("kept %s %s (signed by %s) at %s", self.name, app.version, self.who.team, self.copy)

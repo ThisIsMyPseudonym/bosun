@@ -234,7 +234,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if not machine.IS_MAC:
             return []
         try:
-            return goback.listing(takeover.kept_root(s.data_dir))
+            return goback.listing(appguard.kept_roots(s.data_dir, s.kept_apps_dir))
         except Exception:  # the page matters more than this line
             log.exception("listing kept app copies failed")
             return []
@@ -244,7 +244,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if not machine.IS_MAC:
             return []
         try:
-            return appguard.rejected(takeover.kept_root(s.data_dir))
+            roots = appguard.kept_roots(s.data_dir, s.kept_apps_dir)
+            return sorted((r for root in roots for r in appguard.rejected(root)), key=lambda r: r["when"], reverse=True)
         except Exception:  # the page matters more than this line
             log.exception("listing rejected apps failed")
             return []
@@ -457,7 +458,11 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         except UnsafeItem as exc:
             raise Invalid(str(exc))
         try:
-            guard = takeover.Guard(item, takeover.kept_root(s.data_dir)) if recipe.guarded else None
+            if recipe.guarded:
+                root, *also = appguard.kept_roots(s.data_dir, s.kept_apps_dir)
+                guard = takeover.Guard(item, root, also=tuple(also))
+            else:
+                guard = None
             job_id, shown = upgrader.start_manual(item, recipe.name, argv, prompts=recipe.prompts, env=recipe.env,
                                                   actor=ctx.actor, guard=guard)
         except UnsafeItem as exc:
@@ -759,7 +764,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if store.busy():
             raise Invalid("An update is running: wait for it to finish, then go back")
         try:
-            out = goback.restore(takeover.kept_root(s.data_dir), body.bundle_id)
+            out = goback.restore(appguard.kept_roots(s.data_dir, s.kept_apps_dir), body.bundle_id)
         except goback.GoBackError as exc:
             raise Failed(str(exc))
         goback.remember(store, out["path"], out["left"], out["version"])

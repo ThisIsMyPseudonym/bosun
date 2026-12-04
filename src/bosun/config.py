@@ -39,6 +39,9 @@ class Settings:
     self_update_delay_hours: float = 24.0
     summary_model: str = "haiku"  # routine release-note summaries: structured extraction, a small model does it
     assistant_model: str = ""  # the Ask Bosun assistant; empty means the same as `model`
+    # where copies of Mac apps are kept before an update replaces them (appguard.kept_roots); None is the data
+    # folder. Set by the owner only (environment, service files): no action or tool moves the way back elsewhere
+    kept_apps_dir: Path | None = None
     demo: bool = False  # `bosun demo`: made-up data, and every action that changes or opens anything is refused
 
     @property
@@ -87,4 +90,5 @@ def load_settings() -> Settings:
         self_update_delay_hours=_delay_hours(os.environ.get("BOSUN_SELF_UPDATE_DELAY_HOURS")),
         summary_model=os.environ.get("BOSUN_MODEL_SUMMARIZE", "haiku"),
         assistant_model=os.environ.get("BOSUN_MODEL_ASSISTANT", ""),
+        kept_apps_dir=Path(os.environ["BOSUN_KEPT_APPS_DIR"]).expanduser() if os.environ.get("BOSUN_KEPT_APPS_DIR") else None,
     )

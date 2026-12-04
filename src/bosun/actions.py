@@ -662,7 +662,8 @@ class Upgrader:
         from .serialize import item_from_dict
         listed = next((d for d in (self.store.latest_snapshot() or {}).get("items", []) if d.get("key") == keys[0]), None)
         try:
-            return caskguard.for_item(item_from_dict(listed) if listed else None, self.settings.data_dir)
+            return caskguard.for_item(item_from_dict(listed) if listed else None, self.settings.data_dir,
+                                      chosen=self.settings.kept_apps_dir)
         except Exception:  # the guard is an extra check: a snapshot it can't read must not stop upgrades
             log.exception("could not set up the app check for %s", keys[0])
             return None

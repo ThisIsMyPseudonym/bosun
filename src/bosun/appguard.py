@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ KEEP_MAX_BYTES = 20 * 1024 ** 3  # all the kept copies together; the oldest go f
 REJECTED_KEEP = 5  # bundles set aside as not to be run: this many of the newest stay, older ones are removed
 _REJECTED = re.compile(r"(?P<name>.+)-(?P<when>\d{8}-\d{6})\.rejected")
 ORIGIN = "origin"  # beside a kept bundle: the path it was copied from
+MARK = ".bosun-kept"  # beside a kept bundle: Bosun made this folder, so its pruning may remove it
 
 _TEAM = re.compile(r"^TeamIdentifier=([A-Z0-9]{10})$", re.M)
 _AUTHORITY = re.compile(r"^Authority=(.+)$", re.M)
@@ -161,23 +163,111 @@ def _copy(src: Path, dst: Path, run: Run) -> None:
         raise GuardError(f"could not copy {src.name}: {_last_line(r)}")
 
 
-def keep(path: Path, root: Path, bundle_id: str, version: str, run: Run = proc.run) -> Path:
+def keep(path: Path, root: Path, bundle_id: str, version: str, run: Run = proc.run, own: bool = True) -> Path:
     """Copy the bundle to `<root>/<bundle id>/<version>/<Name>.app` and return the copy. One version per app:
-    an older kept copy of the same app is dropped once the new one is safely there."""
+    an older kept copy of the same app is dropped once the new one is safely there.
+
+    `own` is Bosun's own folder, made if it is missing. A folder you chose (`own=False`) is never made, and may
+    hold other things: every step is a real folder (a link could lead the copy, or a removal, elsewhere), and
+    only folders Bosun marked as its own copies are ever replaced or removed."""
     home = root / _name(bundle_id, "bundle id")
-    dest = home / _folder(version) / path.name
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _copy(path, dest, run)
+    folder = home / _folder(version)
+    dest = folder / path.name
+    if own:
+        root.mkdir(parents=True, exist_ok=True)
+    made: list[Path] = []  # what this made, removed again if the copy fails
+    for step in (root, home, folder):
+        try:
+            st = os.lstat(step)
+        except FileNotFoundError:
+            if step == root:
+                raise GuardError(f"{root} is not there")
+            step.mkdir()
+            made.append(step)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise GuardError(f"{step} is not a folder Bosun can keep a copy in")
+    # in Bosun's own folder every folder is its own (a copy an older version cut short has no mark); in one you
+    # chose, only what it marked
+    if folder not in made and not own and not _ours(folder, legacy=False):
+        raise GuardError(f"{folder} is already there and isn't a copy Bosun kept, so it was left alone")
+    try:
+        _write_plain(folder / MARK, "")  # first: a copy cut short is still Bosun's to clear away
+        if dest.exists() or dest.is_symlink():
+            shutil.rmtree(dest) if dest.is_dir() and not dest.is_symlink() else dest.unlink()
+        _copy(path, dest, run)
+    except (GuardError, OSError):
+        for step in reversed(made):
+            shutil.rmtree(step, ignore_errors=True)
+        raise
     try:  # where it came from, for the way back (goback.py)
-        (dest.parent / ORIGIN).write_text(str(path), encoding="utf-8")
+        _write_plain(folder / ORIGIN, str(path))
     except OSError:
         log.warning("kept %s, but could not note where it came from", path.name)
-    for other in home.iterdir():
-        if other.is_dir() and other != dest.parent:
-            shutil.rmtree(other, ignore_errors=True)
+    try:  # the copy is safely there: clearing out the older one is housekeeping, and never undoes it
+        for other in home.iterdir():
+            if other != folder and _ours(other, legacy=own):
+                shutil.rmtree(other, ignore_errors=True)
+    except OSError as exc:
+        log.warning("kept %s, but could not clear out its older copy: %s", path.name, exc)
     return dest
+
+
+def _write_plain(path: Path, text: str) -> None:
+    """Write a small file Bosun owns, never through a link someone left in its place."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _plain_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def keep_in(path: Path, roots: list[Path] | tuple[Path, ...], bundle_id: str, version: str,
+            run: Run = proc.run) -> Path:
+    """Clear out what is past its time in each kept-copies folder (kept_roots), then keep a copy in the first that
+    works: a folder you chose only while it can be used at this moment, else Bosun's own (the last). A drive that
+    went away, or one that can't hold an app bundle (FAT and exFAT can't hold its links), falls back to Bosun's
+    own. Raises GuardError when no copy could be kept anywhere."""
+    *chosen, own = roots
+    for root in roots:
+        try:
+            prune(root, legacy=root == own)
+        except OSError as exc:  # clearing out is housekeeping: it never stands in the way of the copy
+            log.warning("could not clear out old app copies in %s: %s", root, exc)
+    problems = []
+    for root in roots:
+        if root != own and not usable_folder(root):
+            continue
+        try:
+            return keep(path, root, bundle_id, version, run, own=root == own)
+        except (GuardError, OSError) as exc:
+            problems.append(str(exc))
+            if root != own:
+                log.warning("could not keep a copy of %s in %s (%s): keeping it in Bosun's own folder", path.name, root, exc)
+    raise GuardError("; ".join(problems) or "no folder to keep it in")
+
+
+def set_aside_in(path: Path, roots: list[Path] | tuple[Path, ...]) -> Path:
+    """set_aside in the folder you chose while it can be used, else (or if it can't take the bundle: FAT and exFAT
+    can't hold an app's links) in Bosun's own. The bundle stays where it was until a move succeeds."""
+    first = aside_root(roots)
+    if first == roots[-1]:
+        return set_aside(path, first)
+    try:
+        return set_aside(path, first)
+    except OSError as exc:
+        log.warning("could not set %s aside in %s (%s): using Bosun's own folder", path.name, first, exc)
+        return set_aside(path, roots[-1])
+
+
+def aside_root(roots: list[Path] | tuple[Path, ...]) -> Path:
+    """Where a bundle that must not be run is set aside: the folder you chose while it can be used, else Bosun's own."""
+    return next((r for r in roots[:-1] if usable_folder(r)), roots[-1])
 
 
 def kept(root: Path, bundle_id: str) -> tuple[Path, str] | None:
@@ -273,13 +363,42 @@ def restore(copy: Path, path: Path, run: Run = proc.run, team: str = "", deep: b
         log.warning("put %s back, but could not remove what it replaced at %s", path.name, aside)
 
 
+def kept_roots(data_dir: Path, chosen: Path | None = None) -> list[Path]:
+    """Where kept copies are; a new one goes to the first. That is the folder you chose (BOSUN_KEPT_APPS_DIR,
+    on another drive, say) while it can be used, and Bosun's own `kept-apps` otherwise, so an update never goes
+    ahead without its way back because a drive is away. Bosun's own is always looked in too: a copy made there
+    while the drive was away is still offered, and still removed when its time is up."""
+    own = data_dir / "kept-apps"
+    if chosen is not None and chosen != own and usable_folder(chosen):
+        return [chosen, own]
+    return [own]
+
+
+def usable_folder(path: Path) -> bool:
+    """A folder you chose for kept copies, as it is now: an absolute path to a real folder (not a link) that you
+    own and can write in. It is never made here: for a drive that isn't plugged in, that would put a stray folder
+    on the Mac's own disk, under /Volumes, where the drive should be."""
+    if not path.is_absolute() or not hasattr(os, "getuid"):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and os.access(path, os.W_OK | os.X_OK)
+
+
 def set_aside(path: Path, root: Path) -> Path:
     """Move a bundle that must not be run out of Applications, to `<root>/rejected/`, as something macOS will
     not treat as an app: no `.app` name (so it is not offered for the app's documents or opened by a
     double-click) and nothing in it marked executable. -> where it went."""
     dest = root / "rejected" / f"{path.stem}-{time.strftime('%Y%m%d-%H%M%S')}.rejected"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(path), str(dest))
+    try:
+        shutil.move(str(path), str(dest))
+    except OSError:
+        if path.exists():  # across drives a move is a copy, then a removal: the copy failed, so clear its half
+            shutil.rmtree(dest, ignore_errors=True)
+        raise
     for dirpath, _dirs, files in os.walk(dest):
         for name in files:
             f = Path(dirpath) / name
@@ -343,38 +462,69 @@ def _trim_rejected(root: Path) -> None:
         shutil.rmtree(old["path"], ignore_errors=True)
 
 
-def prune(root: Path, now: float | None = None, days: float = KEEP_DAYS, max_bytes: int = KEEP_MAX_BYTES) -> int:
+def _ours(version: Path, legacy: bool = True) -> bool:
+    """A kept copy Bosun made: its mark, or, in Bosun's own folder only (`legacy`), a copy from before the mark,
+    known by where it came from noted beside an app bundle. A folder you chose may hold other things: anything
+    without the mark is never Bosun's to remove, list or put back."""
+    try:
+        if not stat.S_ISDIR(os.lstat(version).st_mode):
+            return False
+        if _plain_file(version / MARK):
+            return True
+        return legacy and _plain_file(version / ORIGIN) and any(p.is_dir() for p in version.glob("*.app"))
+    except OSError:  # something it can't read is not something it may remove
+        return False
+
+
+def prune(root: Path, now: float | None = None, days: float = KEEP_DAYS, max_bytes: int = KEEP_MAX_BYTES,
+          legacy: bool = True) -> int:
     """Drop kept copies older than `days`, then the oldest of what is left while the rest take more than
-    `max_bytes`; returns how many."""
-    if not root.is_dir():
+    `max_bytes`; returns how many. Only copies Bosun made (`_ours`; `legacy` in its own folder) are touched, and a
+    folder is removed only when this emptied it: the folder may be one you chose and share with other things.
+    Something it can't read is passed over. A copy dated in the future (no copy Bosun made is) counts as old."""
+    if not root.is_dir() or root.is_symlink():
         return 0
-    cutoff, dropped = (time.time() if now is None else now) - days * 86400, 0
-    for home in root.iterdir():
-        if home.name == "rejected":
-            continue  # bundles set aside as not to be run: the person decides what happens to those
-        if home.is_symlink():
-            continue
-        for version in home.iterdir() if home.is_dir() else ():
-            if version.is_dir() and not version.is_symlink() and version.stat().st_mtime < cutoff:
-                shutil.rmtree(version, ignore_errors=True)
-                dropped += 1
-        if home.is_dir() and not any(home.iterdir()):
-            home.rmdir()
-    # real folders only: a symlink planted here must not lead the removal somewhere else
-    copies = sorted(((v.stat().st_mtime, v) for h in root.iterdir()
-                     if h.is_dir() and not h.is_symlink() and h.name != "rejected"
-                     for v in h.iterdir() if v.is_dir() and not v.is_symlink()), key=lambda t: t[0])
-    sizes = {v: disk_size(v) for _, v in copies}
+    clock = time.time() if now is None else now
+    cutoff, dropped = clock - days * 86400, 0
+
+    def drop(v: Path) -> None:
+        nonlocal dropped
+        shutil.rmtree(v, ignore_errors=True)
+        dropped += 1
+        try:
+            if not any(v.parent.iterdir()):
+                v.parent.rmdir()
+        except OSError:
+            pass
+
+    def copies() -> list[tuple[float, Path]]:
+        found = []
+        try:
+            homes = list(root.iterdir())
+        except OSError:
+            return []
+        for home in homes:
+            # real folders only: a symlink planted here must not lead the removal somewhere else
+            if home.name == "rejected" or home.is_symlink() or not home.is_dir():
+                continue  # bundles set aside as not to be run: the person decides what happens to those
+            try:
+                found += [(v.stat().st_mtime, v) for v in home.iterdir() if _ours(v, legacy)]
+            except OSError:
+                continue
+        return sorted(found, key=lambda t: t[0])
+
+    for made, v in copies():
+        if made < cutoff or made > clock + 86400:
+            drop(v)
+    left = copies()
+    sizes = {v: disk_size(v) for _, v in left}
     total = sum(sizes.values())
-    fresh = (time.time() if now is None else now) - 86400
-    for made, v in copies:
+    fresh = clock - 86400
+    for made, v in left:
         if total <= max_bytes:
             break
         if made > fresh:
             continue  # the way back from an update made in the last day is never the one to go, whatever its size
-        shutil.rmtree(v, ignore_errors=True)
+        drop(v)
         total -= sizes[v]
-        dropped += 1
-        if not any(v.parent.iterdir()):
-            v.parent.rmdir()
     return dropped

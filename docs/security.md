@@ -172,8 +172,9 @@ Each item's details answer *"can someone hack my computer through this?"* from t
   requirement, not the Team ID a bundle prints) and, if the old one verified in full and was accepted, the new
   one must too (nested code included; Gatekeeper is tried twice). If not, the kept copy goes back, the job fails saying why, Autopilot leaves that
   app to you, and the update is listed again as a reinstall for you to decide. If there is no copy to put back,
-  the new app is moved out of Applications into `kept-apps/rejected` in Bosun's data folder, renamed and
-  with nothing in it executable, so it cannot be opened by mistake; Bosun never deletes it, and the app is then
+  the new app is moved out of Applications into `rejected` in the kept-copies folder (`kept-apps` in Bosun's
+  data folder, or the one `BOSUN_KEPT_APPS_DIR` names, an owner-only setting), renamed and
+  with nothing in it executable, so it cannot be opened by mistake; Bosun keeps the newest five there and removes older ones, and the app is then
   gone from Bosun's list until you install it again. Homebrew's
   checksum says the download is the file its catalogue names; this says it came from the developer whose app
   you were already running. Not covered: an app with no developer signature, or one whose

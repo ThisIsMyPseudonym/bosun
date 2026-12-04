@@ -1,5 +1,6 @@
 """An ordinary Homebrew cask upgrade: the new app must come from the developer of the old one, or the old one goes back."""
 
+import os
 import plistlib
 import shutil
 import sys
@@ -524,3 +525,294 @@ def test_the_real_codesign_loses_an_app_with_no_named_executable_when_it_is_rena
     shutil.copytree(app, same, symlinks=True)
     shutil.copytree(app, other, symlinks=True)
     assert appguard.verifies_deep(same) and not appguard.verifies_deep(other)
+
+
+# --- a folder you chose for the kept copies (BOSUN_KEPT_APPS_DIR) ------------------------------------------------
+
+def test_new_copies_go_to_the_chosen_folder_only_while_it_can_be_used(tmp_path, monkeypatch):
+    own = tmp_path / "data" / "kept-apps"
+    drive = tmp_path / "Volumes" / "Ext" / "kept"
+    assert appguard.kept_roots(tmp_path / "data") == [own]
+    assert appguard.kept_roots(tmp_path / "data", drive) == [own]  # the drive is away
+    assert not drive.exists() and not drive.parent.exists()  # and nothing was made where it should be
+    drive.mkdir(parents=True)
+    assert appguard.kept_roots(tmp_path / "data", drive) == [drive, own]
+    assert appguard.kept_roots(tmp_path / "data", Path("Ext/kept")) == [own]  # not an absolute path
+    assert appguard.kept_roots(tmp_path / "data", own) == [own]
+    link = tmp_path / "link"
+    link.symlink_to(drive)
+    assert appguard.kept_roots(tmp_path / "data", link) == [own]  # a link could be repointed: a real folder only
+    monkeypatch.setattr(appguard.os, "getuid", lambda: 4242)
+    assert appguard.kept_roots(tmp_path / "data", drive) == [own]  # someone else's folder
+
+
+def test_the_way_back_takes_the_newest_copy_wherever_it_was_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (tmp_path / "Applications",))
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    drive.mkdir()
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    away = caskguard.UpgradeGuard("Thing", path, own, run=run, pause=lambda s: None)  # the drive was away: 1.0 kept here
+    assert away.before() == ""
+    write_app(path, "2.0")
+    assert away.after(True) == ""
+    copy, _ = appguard.kept(own, "org.example.app")
+    old = copy.parent.stat().st_mtime - 3600
+    os.utime(copy.parent, (old, old))
+    back = caskguard.UpgradeGuard("Thing", path, drive, run=run, pause=lambda s: None, also=(own,))  # 2.0 kept there
+    assert back.before() == ""
+    write_app(path, "3.0")
+    assert back.after(True) == ""
+    assert appguard.kept(drive, "org.example.app")[1] == "2.0" and appguard.kept(own, "org.example.app")[1] == "1.0"
+    [k] = goback.listing([drive, own])
+    assert (k["kept"], k["now"]) == ("2.0", "3.0")
+    assert goback.restore([drive, own], "org.example.app", ps())["version"] == "2.0" and version(path) == "2.0"
+    assert [k["kept"] for k in goback.listing([drive, own])] == ["1.0"]  # the older one is still a way back
+
+
+def test_an_expired_copy_in_bosuns_own_folder_is_removed_when_the_drive_takes_new_ones(tmp_path):
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    drive.mkdir()
+    stale = own / "org.other.app" / "1.0"
+    stale.mkdir(parents=True)
+    (stale / appguard.MARK).write_text("")
+    gone = stale.stat().st_mtime - (appguard.KEEP_DAYS + 1) * 86400
+    os.utime(stale, (gone, gone))
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    assert caskguard.UpgradeGuard("Thing", path, drive, run=run, pause=lambda s: None, also=(own,)).before() == ""
+    assert not stale.exists() and appguard.kept(drive, "org.example.app")
+
+
+def test_the_cask_guard_keeps_copies_on_the_chosen_drive(tmp_path, monkeypatch):
+    apps = tmp_path / "Applications"
+    write_app(apps / "Thing.app", "1.0")
+    monkeypatch.setattr(caskguard.machine, "IS_MAC", True)
+    drive = tmp_path / "drive"
+    item = Item(Source.BREW_CASK, "thing", "Thing", "1.0", "2.0", location=str(apps / "Thing.app"))
+    g = caskguard.for_item(item, tmp_path, home=tmp_path, chosen=drive)
+    assert g.root == tmp_path / "kept-apps" and g.also == ()  # not there yet
+    drive.mkdir()
+    g = caskguard.for_item(item, tmp_path, home=tmp_path, chosen=drive)
+    assert g.root == drive and g.also == (tmp_path / "kept-apps",)
+
+
+def test_only_the_owner_chooses_the_folder_and_only_the_mac_services_carry_it(monkeypatch):
+    from dataclasses import replace
+
+    from bosun.cli import mac_service_env, service_env
+
+    monkeypatch.setenv("BOSUN_KEPT_APPS_DIR", "~/kept")
+    s = load_settings()
+    assert s.kept_apps_dir == Path.home() / "kept"
+    assert mac_service_env(s)["BOSUN_KEPT_APPS_DIR"] == str(Path.home() / "kept")
+    assert "BOSUN_KEPT_APPS_DIR" not in service_env(s)  # systemd units and Windows tasks never see it
+    assert "BOSUN_KEPT_APPS_DIR" not in mac_service_env(replace(s, kept_apps_dir=Path("/Volumes/X\nEvil=1")))
+    assert "BOSUN_KEPT_APPS_DIR" not in mac_service_env(replace(s, kept_apps_dir=Path("relative")))
+    monkeypatch.delenv("BOSUN_KEPT_APPS_DIR")
+    assert load_settings().kept_apps_dir is None
+
+
+def test_pruning_a_chosen_folder_leaves_everything_bosun_did_not_keep(tmp_path):
+    drive = tmp_path / "drive"
+    yours = drive / "Photos" / "2019"  # shaped like <app>/<version>, old, and not Bosun's
+    yours.mkdir(parents=True)
+    (yours / "beach.jpg").write_text("x")
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    copy = appguard.keep(path, drive, "org.example.app", "1.0", run)
+    assert (copy.parent / appguard.MARK).is_file()
+    gone = yours.stat().st_mtime - (appguard.KEEP_DAYS + 1) * 86400
+    for folder in (yours, copy.parent):
+        os.utime(folder, (gone, gone))
+    assert appguard.prune(drive) == 1
+    assert (yours / "beach.jpg").exists() and not copy.parent.exists()
+    assert appguard.prune(drive, max_bytes=0) == 0 and (yours / "beach.jpg").exists()  # nor to make room
+
+
+def test_keeping_a_copy_in_a_chosen_folder_touches_nothing_bosun_did_not_keep(tmp_path):
+    drive, elsewhere = tmp_path / "drive", tmp_path / "elsewhere"
+    notes = drive / "org.example.app" / "my-notes"  # yours, in the app's own folder
+    notes.mkdir(parents=True)
+    (notes / "n.txt").write_text("x")
+    (elsewhere / "Projects").mkdir(parents=True)
+    (drive / "com.other.app").symlink_to(elsewhere, target_is_directory=True)
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    copy = appguard.keep(path, drive, "org.example.app", "1.0", run, own=False)
+    assert copy.is_dir() and (notes / "n.txt").exists()
+    write_app(path, "2.0")
+    appguard.keep(path, drive, "org.example.app", "2.0", run, own=False)
+    assert not copy.exists() and (notes / "n.txt").exists()  # Bosun's older copy went; your folder stayed
+    with pytest.raises(appguard.GuardError, match="not a folder"):
+        appguard.keep(path, drive, "com.other.app", "2.0", run, own=False)  # a link is never followed
+    assert sorted(p.name for p in elsewhere.iterdir()) == ["Projects"]
+    with pytest.raises(appguard.GuardError, match="isn't a copy Bosun kept"):
+        appguard.keep(path, drive, "org.example.app", "my-notes", run, own=False)
+    gone = tmp_path / "unplugged"
+    with pytest.raises(appguard.GuardError, match="is not there"):
+        appguard.keep(path, gone, "org.example.app", "2.0", run, own=False)
+    assert not gone.exists()  # never made
+
+
+def test_pruning_never_removes_a_folder_of_yours_even_an_empty_one(tmp_path):
+    drive = tmp_path / "drive"
+    (drive / "EmptyAlbum").mkdir(parents=True)
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    copy = appguard.keep(path, drive, "org.example.app", "1.0", run, own=False)
+    gone = copy.parent.stat().st_mtime - (appguard.KEEP_DAYS + 1) * 86400
+    os.utime(copy.parent, (gone, gone))
+    assert appguard.prune(drive, legacy=False) == 1
+    assert (drive / "EmptyAlbum").is_dir() and not (drive / "org.example.app").exists()
+
+
+def test_a_copy_dated_ahead_is_not_the_way_back_and_is_cleared(tmp_path, monkeypatch):
+    path, own = upgraded(tmp_path, monkeypatch)
+    drive = tmp_path / "drive"
+    planted = drive / "org.example.app" / "0.9"
+    write_app(planted / "Thing.app", "0.9")
+    (planted / appguard.MARK).write_text("")
+    (planted / appguard.ORIGIN).write_text(str(path))
+    ahead = planted.stat().st_mtime + 400 * 86400
+    os.utime(planted, (ahead, ahead))
+    assert [k["kept"] for k in goback.listing([drive, own])] == ["1.0"]
+    assert appguard.prune(drive, legacy=False) == 1 and not planted.exists()
+
+
+def test_in_a_chosen_folder_only_copies_with_bosuns_mark_are_offered(tmp_path, monkeypatch):
+    path, own = upgraded(tmp_path, monkeypatch)
+    drive = tmp_path / "drive"
+    shutil.copytree(own, drive)
+    for mark in drive.glob(f"*/*/{appguard.MARK}"):
+        mark.unlink()  # shaped like a copy, with where it came from, but not marked as Bosun's
+    shutil.rmtree(own)
+    own.mkdir()
+    assert goback.listing([drive, own]) == []
+    assert [k["kept"] for k in goback.listing(drive)] == ["1.0"]  # in Bosun's own folder, an older copy still counts
+
+
+def test_a_drive_that_went_away_or_cannot_hold_the_copy_falls_back_to_bosuns_own_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(appguard, "roots", lambda home=None: (tmp_path / "Applications",))
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    drive.mkdir()
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    g = caskguard.UpgradeGuard("Thing", path, drive, run=run, pause=lambda s: None, also=(own,))
+    drive.rmdir()  # unplugged after the guard was set up
+    assert g.before() == "" and g.copy is not None and g.copy.is_relative_to(own) and not drive.exists()
+
+    def no_room(argv, timeout=0, **kw):  # the drive can't take it (an exFAT one can't hold an app's links)
+        if argv[0] == appguard.CP and str(drive) in argv[-1]:
+            return Result(tuple(argv), 1, "", "Operation not supported")
+        return run(argv)
+
+    drive.mkdir()
+    g = caskguard.UpgradeGuard("Thing", path, drive, run=no_room, pause=lambda s: None, also=(own,))
+    assert g.before() == "" and g.copy.is_relative_to(own) and list(drive.iterdir()) == []
+
+
+def test_an_unreadable_folder_does_not_cost_the_way_back_and_a_missing_one_is_said(tmp_path, monkeypatch):
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    locked = drive / "Private"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        path = tmp_path / "Applications" / "Thing.app"
+        write_app(path, "1.0")
+        g = caskguard.UpgradeGuard("Thing", path, drive, run=run, pause=lambda s: None, also=(own,))
+        assert g.before() == "" and g.copy is not None and g.copy.is_relative_to(drive)
+    finally:
+        locked.chmod(0o755)
+
+    def no_copy(argv, timeout=0, **kw):
+        if argv[0] == appguard.CP:
+            return Result(tuple(argv), 1, "", "disk full")
+        return run(argv)
+
+    g = caskguard.UpgradeGuard("Thing", path, own, run=no_copy, pause=lambda s: None)
+    assert g.before() == "" and g.copy is None and "without a way back" in g.note
+
+
+def test_a_rejected_app_is_set_aside_where_it_can_be(tmp_path):
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    assert appguard.aside_root((drive, own)) == own  # the drive is away
+    drive.mkdir()
+    assert appguard.aside_root((drive, own)) == drive
+    assert appguard.aside_root((own,)) == own
+
+
+def test_a_folder_an_older_bosun_left_empty_does_not_block_the_next_copy(tmp_path):
+    own = tmp_path / "kept"
+    (own / "org.example.app" / "1.0").mkdir(parents=True)  # a copy cut short before the mark existed
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    assert appguard.keep(path, own, "org.example.app", "1.0", run).is_dir()
+
+
+def test_a_mark_or_origin_that_is_a_link_is_not_trusted_or_written_through(tmp_path):
+    drive, victim = tmp_path / "drive", tmp_path / "victim.txt"
+    victim.write_text("precious")
+    planted = drive / "org.example.app" / "1.0"
+    planted.mkdir(parents=True)
+    (planted / appguard.MARK).symlink_to(victim)
+    assert not appguard._ours(planted)
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    with pytest.raises(appguard.GuardError, match="isn't a copy Bosun kept"):
+        appguard.keep(path, drive, "org.example.app", "1.0", run, own=False)
+    (planted / appguard.MARK).unlink()
+    (planted / appguard.MARK).write_text("")
+    (planted / appguard.ORIGIN).symlink_to(victim)
+    appguard.keep(path, drive, "org.example.app", "1.0", run, own=False)  # kept; where it came from isn't noted
+    assert victim.read_text() == "precious"
+
+
+def test_a_copy_cut_short_in_a_folder_bosun_kept_stays_bosuns_to_clear(tmp_path):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "1.0")
+    folder = appguard.keep(path, drive, "org.example.app", "1.0", run, own=False).parent
+
+    def fails(argv, timeout=0, **kw):
+        if argv[0] == appguard.CP:
+            return Result(tuple(argv), 1, "", "disk full")
+        return run(argv)
+
+    with pytest.raises(appguard.GuardError):
+        appguard.keep(path, drive, "org.example.app", "1.0", fails, own=False)
+    assert appguard._ours(folder, legacy=False)
+
+
+def test_something_unreadable_beside_a_good_copy_does_not_make_a_second_one(tmp_path):
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    mine = drive / "org.example.app" / "mine"
+    mine.mkdir(parents=True)
+    mine.chmod(0)
+    try:
+        path = tmp_path / "Applications" / "Thing.app"
+        write_app(path, "1.0")
+        copy = appguard.keep_in(path, (drive, own), "org.example.app", "1.0", run)
+        assert copy.is_relative_to(drive) and not own.exists()
+    finally:
+        mine.chmod(0o755)
+
+
+def test_a_rejected_app_the_drive_cannot_take_is_set_aside_in_bosuns_own_folder(tmp_path, monkeypatch):
+    own, drive = tmp_path / "kept", tmp_path / "drive"
+    drive.mkdir()
+    path = tmp_path / "Applications" / "Thing.app"
+    write_app(path, "2.0")
+    real = shutil.move
+
+    def move(src, dst):
+        if str(drive) in dst:
+            Path(dst).mkdir(parents=True)
+            (Path(dst) / "half").write_text("x")
+            raise OSError("Operation not supported")
+        return real(src, dst)
+
+    monkeypatch.setattr(appguard.shutil, "move", move)
+    moved = appguard.set_aside_in(path, (drive, own))
+    assert moved.is_relative_to(own) and not path.exists() and list((drive / "rejected").iterdir()) == []

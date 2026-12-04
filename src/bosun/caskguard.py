@@ -38,8 +38,8 @@ from .models import Item, Source
 log = logging.getLogger(__name__)
 
 
-def kept_root(data_dir: Path) -> Path:
-    return data_dir / "kept-apps"  # the same place a take-over keeps its copies
+def kept_root(data_dir: Path, chosen: Path | None = None) -> Path:
+    return appguard.kept_roots(data_dir, chosen)[0]  # the same place a take-over keeps its copies
 
 
 @dataclass
@@ -57,6 +57,7 @@ class UpgradeGuard:
     rejected: str = field(default="", init=False)  # after(): the version that was not accepted
     note: str = field(default="", init=False)  # for the job's record when the upgrade ran without the check
     pause: Callable[[float], None] = time.sleep
+    also: tuple[Path, ...] = ()  # other folders with kept copies, pruned too (appguard.kept_roots)
 
     def before(self) -> str:
         """Why the upgrade must not start, or "". It stops only when Bosun cannot tell who signed the app that
@@ -75,10 +76,12 @@ class UpgradeGuard:
         self.passed = self.who is not None and appguard.assess(self.path, self.run) == ""
         if self.was is not None:
             try:
-                appguard.prune(self.root)
-                self.copy = appguard.keep(self.path, self.root, self.was.bundle_id, self.was.version, self.run)
+                self.copy = appguard.keep_in(self.path, (self.root, *self.also), self.was.bundle_id,
+                                             self.was.version, self.run)
             except (appguard.GuardError, OSError) as exc:
                 log.warning("could not keep a copy of %s %s before its upgrade: %s", self.name, self.was.version, exc)
+                self.note = " ".join(filter(None, (self.note, f"Upgraded without a way back: Bosun could not keep a "
+                                                   f"copy of {self.name} {self.was.version} ({exc}).")))
         return ""
 
     def after(self, ok: bool) -> str:
@@ -131,7 +134,7 @@ class UpgradeGuard:
         # the new app must not stay where it would be opened, or become what the next update is compared with
         try:
             if self.path.exists():
-                moved = appguard.set_aside(self.path, self.root)
+                moved = appguard.set_aside_in(self.path, (self.root, *self.also))
                 return (f"{why} {problem}, so it moved the new {self.name} out of Applications, to {moved}. "
                         f"Reinstall {self.name} from its maker." + (f" Your earlier copy is at {self.copy}." if self.copy else ""))
         except OSError as exc:
@@ -139,7 +142,8 @@ class UpgradeGuard:
         return f"{why} {problem}: do not open {self.name} until you have reinstalled it from its maker."
 
 
-def for_item(item: Item | None, data_dir: Path, home: Path | None = None) -> UpgradeGuard | None:
+def for_item(item: Item | None, data_dir: Path, home: Path | None = None,
+             chosen: Path | None = None) -> UpgradeGuard | None:
     """The guard for this upgrade, or None when it isn't a Homebrew cask upgrade of an app this user owns."""
     if not machine.IS_MAC or item is None or item.source != Source.BREW_CASK:
         return None
@@ -151,4 +155,7 @@ def for_item(item: Item | None, data_dir: Path, home: Path | None = None) -> Upg
         mine = path is not None and os.stat(path).st_uid == os.getuid()
     except OSError:
         mine = False
-    return UpgradeGuard(item.name, path, kept_root(data_dir)) if mine else None
+    if not mine:
+        return None
+    root, *also = appguard.kept_roots(data_dir, chosen)
+    return UpgradeGuard(item.name, path, root, also=tuple(also))

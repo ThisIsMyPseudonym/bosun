@@ -118,6 +118,7 @@ def test_a_copy_made_in_the_last_day_is_never_dropped_for_size_and_a_symlink_is_
         bundle = root / app / "1.0" / "Thing.app"
         bundle.mkdir(parents=True)
         (bundle / "blob").write_bytes(b"x" * 200_000)
+        (bundle.parent / appguard.MARK).write_text("")  # a copy Bosun kept
         when = time.time() - age_days * 86400
         os.utime(bundle.parent, (when, when))
     outside.mkdir(parents=True)

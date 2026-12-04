@@ -282,6 +282,27 @@ with the Bosun commit that moves the pin. If a download fails, the working copy 
 Homebrew or `PATH` copy (it tracks a Homebrew one like any other formula). Set `BOSUN_OSV_AUTO_UPDATE=0` to
 manage `bin/` yourself, or `BOSUN_OSV_SCANNER` to point at another copy.
 
+### Where copies of Mac apps are kept
+
+Before Homebrew replaces a Mac app, Bosun keeps a copy of the version that was there, for 14 days, so it can
+put it back (`kept-apps` in Bosun's data folder). Set `BOSUN_KEPT_APPS_DIR` to keep them somewhere else, such as
+a folder on an external drive, then run `bosun install-tasks` so the background services carry it. Only the
+environment and the service files set it: no dashboard action, API call or agent tool moves the copies
+elsewhere.
+
+- The folder must already exist, be a real folder (not a link) and belong to you; Bosun never makes it. While it
+  isn't usable (the drive is unplugged), or a copy can't be made there (FAT and exFAT drives can't hold an app's
+  links), the copy goes to the data folder instead. An ordinary update whose copy couldn't be kept anywhere goes
+  ahead and its record says so ("without a way back"); a take-over is refused.
+- Going back looks in both places and uses the newest copy. In the folder you chose it only offers, and only
+  removes, copies Bosun marked as its own (a `.bosun-kept` file beside each), never through a link, and it
+  removes a folder only when it emptied it. A folder of its own is still tidier.
+- A copy is put back only if it is signed by the developer of the app installed now, wherever it was kept. On a
+  drive that ignores ownership ("Ignore ownership on this volume" in Finder's Get Info, or `diskutil info`
+  showing `Owners: Disabled`), everything on it looks like yours, so anyone else with an account on this Mac, or
+  with the drive, could place an older copy of the same developer's app there for you to go back to. Turn
+  ownership on for that drive (untick the box in Get Info) to close that, or keep the copies on the Mac.
+
 ## What Bosun does for itself (in full)
 
 Bosun looks after its own housekeeping. Each day it prunes what it has written: traces for a month, snapshot history and runs for a year, finished jobs, fixes and usage for a year, the record of what it changed for two, and answers it cached from outside services after 180 days; its logs rotate, and the launcher's logs are cut back once they pass 5 MB. Before it changes the database for a new version it keeps a copy (the last three), and before it pins an MCP server in one of your config files it copies the file beside it (the last five per file, and it only ever removes copies with Bosun's own name). When a service it reads is down or slow (OSV.dev, NVD, CISA, Homebrew, the package registries, endoflife.date, CVE records or an app's own update feed), the refresh still finishes, uses the last copy it kept, and says so once in the errors line at the top of the page. What will eventually need a person is a service changing the shape of its answers (the errors line then says it "answered in a form Bosun could not read"), the pinned osv-scanner growing old (a newer Bosun carries a newer pin), and an operating-system release changing what a command prints. You will see these in the errors line on the page, in `bosun doctor`, and in the issue the weekly Sources check in CI opens when a service no longer answers the way Bosun reads it.

@@ -3,6 +3,27 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## 1.0.4 - 2026-12-04
+
+### Added
+- `BOSUN_KEPT_APPS_DIR`: keep the copies of Mac apps taken before an update in a folder of your choosing, such
+  as one on an external drive. While that folder isn't there, copies go to Bosun's data folder as before; going
+  back uses the newest copy from either place, and both are pruned. In a folder you chose, Bosun only lists,
+  replaces or removes copies it marked as its own (`.bosun-kept`), and never follows a link. `bosun install-tasks`
+  carries it into the Mac services.
+- An ordinary app update whose copy couldn't be kept says so in its record ("without a way back").
+
+### Changed
+- Bosun no longer follows a link at `kept-apps` in its data folder (copies there were never meant to leave it):
+  to keep them elsewhere, set `BOSUN_KEPT_APPS_DIR` instead. If that folder already holds copies made before
+  1.0.4, add an empty `.bosun-kept` file inside each `<bundle-id>/<version>` folder so Go back and pruning
+  recognise them.
+- `trusted_signers`: trusts the MacBook Air signing key (`bosun-macbook-air`).
+
+### Fixed
+- Stop closes an approval card that was waiting even when it cancels the assistant's turn first; before, the
+  card stayed "pending" until Bosun restarted.
+
 ## 1.0.3 - 2026-11-19
 
 A security release. `bosun refresh` now goes through the running dashboard and believes only an answer

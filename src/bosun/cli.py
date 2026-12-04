@@ -415,6 +415,16 @@ def service_env(s) -> dict[str, str]:
     return env
 
 
+def mac_service_env(s) -> dict[str, str]:
+    """What only the Mac services carry: where copies of apps are kept before an update (BOSUN_KEPT_APPS_DIR), as
+    an absolute path. A plist holds any text safely; a stray line break or NUL is refused all the same."""
+    env = service_env(s)
+    chosen = s.kept_apps_dir
+    if chosen is not None and chosen.is_absolute() and not re.search(r"[\x00-\x1f]", str(chosen)):
+        env["BOSUN_KEPT_APPS_DIR"] = str(chosen)
+    return env
+
+
 LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
@@ -450,7 +460,7 @@ def _install_launchd(args, s) -> int:
     s.data_dir.mkdir(parents=True, exist_ok=True)
     domain = f"gui/{os.getuid()}"
     ok = True
-    for label, plist in launchd_plists(uv, str(PROJECT_ROOT), s.data_dir, hour, minute, home, service_env(s)).items():
+    for label, plist in launchd_plists(uv, str(PROJECT_ROOT), s.data_dir, hour, minute, home, mac_service_env(s)).items():
         path = agents / f"{label}.plist"
         with open(path, "wb") as fh:
             plistlib.dump(plist, fh)
@@ -459,6 +469,11 @@ def _install_launchd(args, s) -> int:
         ok &= r.ok
         print(f"{label}: {'ok' if r.ok else 'FAILED ' + r.stderr.strip()[:200]} ({path})")
     print(f"Dashboard: http://{s.host}:{s.port} · daily refresh {args.time}")
+    if s.kept_apps_dir is not None:
+        from . import appguard
+        where = ("in use" if appguard.usable_folder(s.kept_apps_dir) else
+                 "not usable now (it must be an existing folder you own; until it is, they stay in Bosun's data folder)")
+        print(f"Copies of apps kept before an update: {s.kept_apps_dir} ({where})")
     print("To remove: launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.bosun.*.plist && rm those files")
     return 0 if ok else 1
 
