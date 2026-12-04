@@ -5,7 +5,7 @@
 const { el, svg, api, plural } = MC;
 
 const PURPOSE = { summarize: "Release-note summaries", explain: "Will this break?", fix: "Branch + test fixes", assistant: "Ask Bosun" };
-const U = { data: null, days: 30, at: 0, loading: false, error: "" };
+const U = { data: null, days: 30, at: 0, loading: false, error: "", draft: {} };
 
 const usd = (n) => n == null ? "—" : n === 0 ? "$0" : n < 0.01 ? `$${n.toFixed(4)}` : n < 10 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString()}`;
 const tok = (n) => !n ? "0" : n < 1000 ? String(n) : n < 1e6 ? `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}K` : `${(n / 1e6).toFixed(1)}M`;
@@ -110,23 +110,27 @@ function breakdown(title, rows, total, name) {
 
 function budgetForm(d) {
   const b = d.budgets;
-  const field = (key, label, hint) => el("label", { class: "ufield" }, el("span", { text: label }),
-    el("span", { class: "uinput" }, "$", el("input", { type: "number", min: "0", step: "0.5", value: String(b[key]), name: key, "aria-label": label })),
-    el("span", { class: "hint", text: hint }));
+  const field = (key, label, hint) => {
+    const val = key in U.draft ? U.draft[key] : String(b[key]);
+    const inp = el("input", { type: "number", min: "0", step: "0.5", value: val, name: key, "data-fk": `budget:${key}`,
+      "aria-label": label, oninput: () => { U.draft[key] = inp.value; } });
+    return el("label", { class: "ufield" }, el("span", { text: label }), el("span", { class: "uinput" }, "$", inp),
+      el("span", { class: "hint", text: hint }));
+  };
   const form = el("form", { class: "ubudget", onsubmit: async (e) => {
     e.preventDefault();
     const body = {};
     for (const k of ["refresh_usd", "daily_usd", "assistant_usd"]) body[k] = Number(form.elements[k].value);
-    try { await api("/api/usage/budget", { method: "POST", body: JSON.stringify(body) }); fetchUsage(true); }
-    catch (err) { alert(`Could not save: ${err.message}`); }
+    try { await api("/api/usage/budget", { method: "POST", body: JSON.stringify(body) }); U.draft = {}; fetchUsage(true); MC.banner("Budgets saved.", "info"); }
+    catch (err) { MC.banner(`Could not save: ${err.message}`); }
   } },
     field("refresh_usd", "Per refresh", "Release-note summaries in one refresh. Past it, the rest use built-in rules."),
-    field("daily_usd", "Per 24 hours", "Summaries and “Will this break?” together. 0 means no cap."),
+    field("daily_usd", "Per 24 hours", "Summaries, “Will this break?” and Branch + test fixes together. 0 means no cap."),
     field("assistant_usd", "Ask Bosun, per 24 hours", `The assistant's own cap. Used in the last 24 hours: ${usd(d.assistant_today_usd || 0)}. Past it, the panel says so and doesn't call Claude.`),
     el("button", { class: "quiet", type: "submit", text: "Save" }),
     d.env_overrides.length ? el("p", { class: "hint", text: `Set by environment, which wins: ${d.env_overrides.join(", ")}` }) : null);
   return el("section", { class: "panel" }, el("h3", { text: "Budgets" }),
-    el("p", { class: "hint", text: "Branch + test fixes have their own cap per run and only count toward the totals." }), form);
+    el("p", { class: "hint", text: "Branch + test fixes also have a per-run cap and count toward the 24-hour cap." }), form);
 }
 
 // What agents (Claude Code, through `bosun mcp`) may do beyond reading, changing Bosun's own state and installing.
@@ -135,7 +139,7 @@ function agentPolicy(S) {
   const row = (key, label, hint) => {
     const box = el("input", { type: "checkbox", checked: S.agents[key] ? "" : null, "aria-label": label, onchange: async () => {
       try { S.agents = await api("/api/agents/policy", { method: "POST", body: JSON.stringify({ [key]: box.checked }) }); }
-      catch (err) { alert(`Could not save: ${err.message}`); }
+      catch (err) { MC.banner(`Could not save: ${err.message}`); }
       MC.render();
     } });
     return el("label", { class: "uswitch" }, box, el("span", {}, el("span", { text: label }), el("span", { class: "hint", text: hint })));
@@ -152,8 +156,8 @@ MC.views.usage = function usage(S) {
     el("button", { class: U.days === n ? "on" : null, "aria-pressed": String(U.days === n), text: `${n} days`,
       onclick: () => { U.days = n; fetchUsage(true); MC.render(); } })));
   const head = el("div", { class: "pagehead" }, el("h1", {}, el("span", { text: "AI usage" }),
-      el("button", { class: "quiet", text: "Why is this expensive?", title: "Ask Bosun",
-        onclick: () => MC.ask("Why is this expensive? Where do the Claude tokens go, and what would cut it?", { page: "usage" }) })),
+      S.claude ? el("button", { class: "quiet", text: "Why is this expensive?", title: "Ask Bosun",
+        onclick: () => MC.ask("Why is this expensive? Where do the Claude tokens go, and what would cut it?", { page: "usage" }) }) : null),
     el("p", { class: "hint", text: "Every Claude call Bosun makes, what it was for and what it cost at list price. On a Claude subscription nothing is billed per call; this is how much of your plan's usage Bosun takes." }));
   const d = U.data;
   if (!d || d.days !== U.days) return el("div", { class: "runs usage" }, head, el("div", { class: "runfilters" }, range), el("p", { class: "empty", text: U.error || "Loading…" }));

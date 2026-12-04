@@ -55,10 +55,20 @@ MC.render = function render() {
   }
 };
 
-async function load() {
+let lastStateSig = "", lastErrKey = "";
+async function load(forceRender = false) {
+  let changed = forceRender;
   try {
-    // "visible" tells the server you're looking, so it doesn't send a notification about what's on screen
-    const st = await api(`/api/state${document.visibilityState === "visible" ? "?visible=1" : ""}`);
+    // "visible" tells the server you're actively looking, so it doesn't send a notification about what's on screen
+    const visible = document.visibilityState === "visible" && document.hasFocus();
+    const st = await api(`/api/state${visible ? "?visible=1" : ""}`);
+    const sig = JSON.stringify([
+      st.snapshot?.ts, st.snapshot?.errors, st.refresh, st.prefs, st.autopilot,
+      st.relaunch, st.watches, st.notify, st.agents, st.view, st.claude_enabled,
+      st.terminal, st.kept, st.rejected, st.assistant,
+    ]);
+    changed = changed || sig !== lastStateSig;
+    lastStateSig = sig;
     S.notify = st.notify || S.notify; renderBell();
     S.claude = st.claude_enabled; S.view = st.view || "auto";
     S.agents = st.agents || S.agents;
@@ -79,11 +89,25 @@ async function load() {
     const what = r.rechecking && r.rechecking.length ? ` · re-checking ${r.rechecking.join(", ")}…` : r.running ? " · refreshing…" : "";
     $("#scope").textContent = snap ? `Checked ${MC.ago(snap.ts)}${what}` : (r.running ? "First check running…" : "No data yet");
     $("#claude").textContent = st.claude_enabled ? `Claude Code summaries (${st.model})` : "Basic summaries (claude CLI not found)";
+    const askBtn = $("#ask");
+    if (askBtn) {
+      askBtn.disabled = !st.claude_enabled;
+      askBtn.title = st.claude_enabled ? "Ask Bosun about this computer" : "Ask Bosun requires the Claude Code CLI (claude) on PATH";
+    }
     $("#refresh").disabled = r.running;
     $("#refresh").title = r.running ? "Checking…" : "Check for updates now";
     const errs = [...(snap?.errors || []), ...(r.error ? [r.error] : [])];
-    if (errs.length) banner(`Some sources had problems: ${errs.join(" · ")}`);
+    const errKey = errs.join(" · ");
+    const b = $("#banner");
+    const hasTransientInfo = b && !b.hidden && b.classList.contains("info");
+    if (errs.length && errKey !== lastErrKey && !hasTransientInfo) {
+      lastErrKey = errKey;
+      banner(`Some sources had problems: ${errKey}`);
+    } else if (!errs.length) {
+      lastErrKey = "";
+    }
   } catch (e) { banner(`Could not load dashboard data: ${e.message}`); return; }
+  if (!changed) return;
   try { MC.render(); }
   catch (e) { console.error(e); banner(`This page could not be drawn (a bug in Bosun, not in your data): ${e.message}`); }
 }
@@ -265,8 +289,8 @@ It closes and reopens with your tabs. Text typed into a form that isn't saved ma
   },
   async setStateMany(keys, state, days) {
     try { for (const key of keys) await api("/api/prefs", { method: "POST", body: JSON.stringify({ key, state, ...(days ? { days } : {}) }) }); }
-    catch (e) { banner(`Could not save: ${e.message}`); }
-    await load();
+    catch (e) { await load(true); banner(`Could not save: ${e.message}`); return; }
+    await load(true);
     if (state !== "open") banner(`${plural(keys.length, "item")} put away.`, "info", { label: "Undo", act: () => MC.actions.bringBack(keys) });
   },
   upgradeKeys(keys, names) {
@@ -392,7 +416,7 @@ It closes and reopens with your tabs. Text typed into a form that isn't saved ma
 };
 
 MC.openItem = () => S.openKey;  // the item whose details are open, for the Ask Bosun panel's context
-MC.refreshNow = () => Promise.all([load(), loadJobs()]);
+MC.refreshNow = () => Promise.all([load(true), loadJobs()]);
 
 function setMenu(open) {  // small screens: the sidebar is a Menu that folds away
   document.querySelector(".side").classList.toggle("open", open);

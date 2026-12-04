@@ -344,21 +344,27 @@ MC.views.peek = function peek(S, p, d) {
     vulns.length > 4 ? el("p", { class: "hint", text: `+ ${vulns.length - 4} more in the details` }) : null,
     vulns.length ? el("p", { class: "hint", text: `${fixed.length} fixed by the update${left.length ? `, ${left.length} not fixed yet` : ""}.` }) : null,
     MC.notedCves(d));
+  const oneProject = d.project && p.members.every((m) => m.project === d.project);
+  const projectKeys = d.project ? p.members.filter((m) => m.project === d.project).map((m) => m.key) : [];
   const places = el("div", { class: "pcol" }, el("h4", { text: p.members.length > 1 ? `Where · ${p.members.length} places` : "Where" }),
     el("ul", { class: "pplaces" }, ...p.members.slice(0, 8).map((m) => el("li", {},
       m.project ? el("a", { href: MC.route.href("scope", m.project), text: m.project_name }) : el("span", { text: MC.MACHINE.label }),
       el("span", { class: "hint", text: ` ${m.installed}${m.available ? ` → ${m.available}` : ""}${m.direct === false ? " · transitive" : ""}${m.dev === true ? " · dev only" : ""} ` }),
+      !oneProject && m.project ? el("button", { class: "link accent", text: "copy prompt",
+        onclick: () => MC.actions.copyPrompt([m.key], m.project_name) }) : null,
+      !oneProject && m.project ? " · " : null,
       p.members.length > 1 ? el("button", { class: "link accent", text: "details", onclick: () => MC.actions.open(m.key) }) : null))),
     p.members.length > 8 ? el("p", { class: "hint", text: `+ ${p.members.length - 8} more` }) : null,
     d.dep_path && d.dep_path.includes(">") ? el("p", { class: "hint" }, "Pulled in via ", el("code", { text: d.dep_path })) : null);
   const action = d.project ? null : MC.itemAction(S, d);
-  const oneProject = d.project && p.members.every((m) => m.project === d.project);
-  const fx = d.project ? MC.latestFix(S, keys) : null;
+  const fx = d.project ? MC.latestFix(S, projectKeys) : null;
   const acts = el("div", { class: "dact" },
     action ? el("button", { class: "primary", text: action.label, title: action.title, onclick: action.act }) : null,
-    d.project ? el("button", { class: "primary", text: keys.length > 1 ? `Copy prompt for all ${keys.length}` : "Copy prompt for your agent",
+    d.project ? el("button", { class: "primary",
+      text: oneProject ? (keys.length > 1 ? `Copy prompt for all ${keys.length}` : "Copy prompt for your agent")
+        : `Copy prompt for ${d.project_name}`,
       title: "Bosun's findings as a prompt for Claude Code, Cursor, Codex or any coding agent",
-      onclick: () => MC.actions.copyPrompt(keys, oneProject ? d.project_name : p.name) }) : null,
+      onclick: () => MC.actions.copyPrompt(oneProject ? keys : projectKeys, d.project_name) }) : null,
     oneProject && (d.available || d.malicious) && d.lane !== "dormant" && !(fx && ["queued", "running"].includes(fx.status))
       ? el("button", { class: "quiet", text: "Let Claude Code try it",
         title: "Bosun runs Claude Code in a separate git worktree and runs the tests. Nothing is pushed until you create a PR.",

@@ -67,3 +67,55 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked ruff check src tests
       - run: uv run --locked mypy src/bosun
+
+  release-signatures:
+    name: signed main history and release tags
+    if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: verify commit signatures against trusted_signers
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          uv run --locked python - <<'PY'
+          import os, subprocess, sys, tomllib
+          from pathlib import Path
+          from bosun import selfupdate
+
+          root = Path(".")
+          tags = subprocess.run(
+              ["git", "tag", "--merged", "HEAD", "--sort=-v:refname", "v*"],
+              capture_output=True, text=True, check=True,
+          ).stdout.splitlines()
+          head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+          prev = next((t for t in tags if subprocess.run(
+              ["git", "rev-parse", f"{t}^{{commit}}"], capture_output=True, text=True, check=True
+          ).stdout.strip() != head), None)
+          if prev:
+              err = selfupdate.verify_chain(root, prev, "HEAD")
+              if err:
+                  sys.exit(f"signature chain {prev}..HEAD failed: {err}")
+              print(f"verified signature chain {prev}..HEAD")
+          else:
+              if not selfupdate.verify(root, "HEAD"):
+                  sys.exit("HEAD commit is not signed by a key in trusted_signers")
+              print("verified HEAD signature")
+
+          if os.environ.get("REF_TYPE") == "tag" and os.environ.get("REF_NAME", "").startswith("v"):
+              want = os.environ["REF_NAME"][1:]
+              got = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+              if got != want:
+                  sys.exit(f"tag v{want} does not match pyproject.toml version {got}")
+              if f"## {want} - " not in (root / "CHANGELOG.md").read_text(encoding="utf-8"):
+                  sys.exit(f"CHANGELOG.md has no '## {want} - ' section")
+              print(f"verified release metadata for v{want}")
+          PY

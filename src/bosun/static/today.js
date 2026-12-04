@@ -109,7 +109,7 @@ function needsPanel(S, scopes, needs) {
   const first = shown.findIndex((n) => n.verb);
   return el("section", { class: "panel needs" },
     el("div", { class: "sec" }, el("h3", { text: "Needs you" }),
-      needs.length ? el("button", { class: "link accent", text: "What should I do first?", title: "Ask Bosun",
+      S.claude && needs.length ? el("button", { class: "link accent", text: "What should I do first?", title: "Ask Bosun",
         onclick: () => MC.ask("What should I do first?", { page: "today" }) }) : null),
     needs.length ? el("div", {}, ...shown.map((n, i) => needRow(n, i === first)))
       : el("p", { class: "empty", text: "Nothing urgent. Bosun will say when something is." }),

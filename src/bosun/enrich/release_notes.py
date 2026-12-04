@@ -9,13 +9,18 @@ import logging
 import re
 import shutil
 import socket
-from urllib.parse import urlsplit
+import threading
+from typing import TYPE_CHECKING
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from .. import machine, outages, proc
 from ..models import Item, Source
 from ..versions import Version, is_known
+
+if TYPE_CHECKING:
+    from ..store import Store
 
 log = logging.getLogger(__name__)
 
@@ -25,10 +30,30 @@ TRIMMED = "[… trimmed by Bosun]"
 _MATTERS = re.compile(r"breaking|incompatib|deprecat|remov|migrat|no longer|must now|requires?\b|drop(s|ped)? support|"
                       r"security|vulnerab|cve-\d|ghsa-|advisor|exploit|overflow|out[- ]of[- ]bounds|denial of service", re.I)
 _GH = re.compile(r"github\.com[/:]([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?]|$)")
+_GH_SEG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9_])?$")
+_PKG_OK = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@+-]{0,200}$")
+_NOTES_URL = re.compile(r"release|changelog|changes|history|notes|whats[-_]?new|security|advisori", re.I)
 
 
 MAX_PAGE_BYTES = 2_000_000
 GIVE_UP_AFTER = 3  # notes in a row that a service would not give: no more web requests for them this refresh
+CACHE_HOURS = 24.0
+
+
+def _gh_owner_repo(url: str) -> tuple[str, str] | None:
+    m = _GH.search(url or "")
+    if not m:
+        return None
+    owner, repo = m[1], m[2]
+    if owner in (".", "..") or repo in (".", "..") or not _GH_SEG.match(owner) or not _GH_SEG.match(repo):
+        return None
+    return owner, repo
+
+
+def _safe_pkg_id(pkg_id: str) -> str | None:
+    if not pkg_id or ".." in pkg_id or not _PKG_OK.match(pkg_id):
+        return None
+    return pkg_id
 
 
 def public_https(url: str, resolve=socket.getaddrinfo) -> bool:
@@ -113,15 +138,63 @@ def parse_winget_show(text: str) -> tuple[str, str]:
 
 
 class ReleaseNotes:
-    def __init__(self, http: httpx.Client | None = None):
+    def __init__(self, http: httpx.Client | None = None, store: Store | None = None):
+        self._owns_http = http is None
         self.http = http or httpx.Client(timeout=30, follow_redirects=True,
                                          headers={"User-Agent": "bosun/1.0"})
+        self.store = store
         self.has_gh = shutil.which("gh") is not None
-        self.failures = 0
+        self._lock = threading.Lock()
+        self._failures: dict[str, int] = {}
+
+    def __enter__(self) -> ReleaseNotes:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._owns_http:
+            self.http.close()
+
+    @property
+    def failures(self) -> int:
+        with self._lock:
+            return max(self._failures.values(), default=0)
+
+    def _service_key(self, item: Item) -> str:
+        if item.source == Source.PIP_GLOBAL:
+            return "pypi"
+        if item.source in (Source.NPM_GLOBAL, Source.WINGET):
+            return item.source.value
+        if item.source in (Source.BREW, Source.BREW_CASK, Source.MAC_APP):
+            if _gh_owner_repo(item.release_notes_url or ""):
+                return "github"
+            host = urlsplit(item.release_notes_url or "").hostname
+            return f"page:{host}" if host else "page"
+        return item.source.value
+
+    def _given_up(self, service: str) -> bool:
+        with self._lock:
+            return self._failures.get(service, 0) >= GIVE_UP_AFTER
+
+    def _record_failure(self, service: str) -> None:
+        with self._lock:
+            self._failures[service] = self._failures.get(service, 0) + 1
+
+    def _reset_failure(self, service: str) -> None:
+        with self._lock:
+            self._failures[service] = 0
 
     def fetch(self, item: Item) -> tuple[str, str]:
         """Return (url, text). Never raises: missing notes are a normal outcome."""
-        if self.failures >= GIVE_UP_AFTER and item.source not in (Source.APT, Source.WSL_APT):  # those use no web
+        cache_key = f"{item.key}|{item.installed}->{item.available}" if item.available else ""
+        if self.store is not None and cache_key:
+            cached = self.store.cache_get("notes_raw", cache_key, max_age_hours=CACHE_HOURS)
+            if isinstance(cached, dict) and isinstance(cached.get("text"), str):
+                return str(cached.get("url") or item.release_notes_url), cached["text"][:MAX_CHARS]
+        service = self._service_key(item)
+        if self._given_up(service) and item.source not in (Source.APT, Source.WSL_APT):  # those use no web
             return item.release_notes_url, ""
         try:
             url, text = self._dispatch(item)
@@ -129,33 +202,45 @@ class ReleaseNotes:
             log.info("release notes unavailable for %s: %s", item.key, exc)
             # a page that is not there (404) is a normal outcome; a service that is not answering is not
             if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
-                self.failures += 1
+                self._record_failure(service)
                 outages.note("notes", "A release-notes source (GitHub, PyPI or a changelog page)",
                              "some update summaries may say less until it does",
                              unreadable=not isinstance(exc, httpx.HTTPError))
             return item.release_notes_url, ""
         if text:
-            self.failures = 0
-        return url, text[:MAX_CHARS]
+            self._reset_failure(service)
+        clipped = text[:MAX_CHARS]
+        if self.store is not None and cache_key:
+            self.store.cache_put("notes_raw", cache_key, {"url": url or item.release_notes_url, "text": clipped})
+        return url, clipped
 
     def _dispatch(self, item: Item) -> tuple[str, str]:
         match item.source:
             case Source.WINGET:
-                r = proc.run(["winget", "show", "--id", item.package_id, "--exact", "--disable-interactivity",
+                pkg = _safe_pkg_id(item.package_id)
+                if not pkg:
+                    return item.release_notes_url, ""
+                r = proc.run(["winget", "show", "--id", pkg, "--exact", "--disable-interactivity",
                               "--accept-source-agreements"], timeout=120)
                 url, inline = parse_winget_show(r.stdout)
                 gh = self._github_releases_from_url(url, item) if url else ""
                 return url, gh or inline or (self._page(url) if url else "")
             case Source.NPM_GLOBAL:
-                r = proc.run([machine.NPM, "view", item.package_id, "repository.url"], timeout=60)
+                pkg = _safe_pkg_id(item.package_id)
+                if not pkg:
+                    return item.release_notes_url, ""
+                r = proc.run([machine.NPM, "view", pkg, "repository.url"], timeout=60)
                 return self._github_or_blank(r.stdout.strip(), item)
             case Source.PIP_GLOBAL:
-                resp = self.http.get(f"https://pypi.org/pypi/{item.package_id}/json")
+                pkg = _safe_pkg_id(item.package_id)
+                if not pkg:
+                    return item.release_notes_url, ""
+                resp = self.http.get(f"https://pypi.org/pypi/{quote(pkg, safe='')}/json")
                 resp.raise_for_status()
                 info = resp.json()["info"]
                 urls = list((info.get("project_urls") or {}).values()) + [info.get("home_page") or ""]
                 for u in urls:
-                    if _GH.search(u or ""):
+                    if _gh_owner_repo(u or ""):
                         return self._github_or_blank(u, item)
                 changelog = next((u for k, u in (info.get("project_urls") or {}).items()
                                   if re.search(r"change|release|news|history", k, re.I)), "")
@@ -168,22 +253,26 @@ class ReleaseNotes:
                 r = proc.run(["apt-get", "changelog", item.binaries[0] if item.binaries else item.package_id],
                              timeout=120)
                 return "", _debian_changelog_since(r.stdout, item.installed)
-            case Source.BREW | Source.BREW_CASK | Source.MAC_APP:  # collectors stored the GitHub repo or homepage
+            case Source.BREW | Source.BREW_CASK | Source.MAC_APP:  # collectors stored the GitHub repo, changelog, or homepage
                 url = item.release_notes_url
-                return (self._github_or_blank(url, item) if _GH.search(url or "") else (url, ""))
+                if _gh_owner_repo(url or ""):
+                    return self._github_or_blank(url, item)
+                if url and _NOTES_URL.search(url):
+                    return url, self._page(url)
+                return url, ""
             case _:
                 return item.release_notes_url, ""
 
     def _github_or_blank(self, url: str, item: Item) -> tuple[str, str]:
         text = self._github_releases_from_url(url, item)
-        m = _GH.search(url)
-        return (f"https://github.com/{m[1]}/{m[2]}/releases" if m else url), text
+        pair = _gh_owner_repo(url)
+        return (f"https://github.com/{pair[0]}/{pair[1]}/releases" if pair else url), text
 
     def _github_releases_from_url(self, url: str, item: Item) -> str:
-        m = _GH.search(url or "")
-        if not m:
+        pair = _gh_owner_repo(url or "")
+        if not pair:
             return ""
-        owner, repo = m[1], m[2]
+        owner, repo = pair
         releases = self._github_releases(owner, repo)
         lo = Version(item.installed) if is_known(item.installed) else None
         hi = Version(item.available) if item.available and is_known(item.available) else None

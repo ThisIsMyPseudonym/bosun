@@ -197,7 +197,7 @@ def dockerfile_items(s: Settings, repos: list[Path]) -> list[Item]:
     return items
 
 
-def parse_image_scan(text: str, ref: str, created: str) -> Item | None:
+def parse_image_scan(text: str, ref: str, created: str, *, local_only: bool = False) -> Item | None:
     data = json.loads(text) if text.strip() else {}
     fixed: list[Vuln] = []
     unfixed: list[Vuln] = []
@@ -210,8 +210,32 @@ def parse_image_scan(text: str, ref: str, created: str) -> Item | None:
     if not fixed and not unfixed:
         return None
     dedupe = lambda vs: tuple({v.id: v for v in vs}.values())  # noqa: E731
-    return Item(Source.IMAGE, ref, ref, created or "local", "rebuild / pull" if fixed else None,
-                ecosystem="docker", vulns_fixed=dedupe(fixed), vulns_remaining=dedupe(unfixed))
+    available = ("rebuild" if local_only else "rebuild / pull") if fixed else None
+    manual = "Rebuild this local image from its Dockerfile (it was not pulled from a registry)" if (local_only and fixed) else ""
+    return Item(Source.IMAGE, ref, ref, created or "local", available,
+                ecosystem="docker", manual=manual, vulns_fixed=dedupe(fixed), vulns_remaining=dedupe(unfixed))
+
+
+def _local_only_refs(refs: list[str]) -> set[str]:
+    """Images with no RepoDigests were built locally and cannot be updated with `docker pull`."""
+    if not refs:
+        return set()
+    r = proc.run(["docker", "image", "inspect", "--format", "{{json .RepoTags}}\t{{json .RepoDigests}}", *refs], timeout=30)
+    if not r.ok:
+        return set()
+    local: set[str] = set()
+    for line in r.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        tags_raw, digests_raw = line.split("\t", 1)
+        try:
+            tags = json.loads(tags_raw) or []
+            digests = json.loads(digests_raw) or []
+        except ValueError:
+            continue
+        if not digests:
+            local.update(t for t in tags if isinstance(t, str))
+    return local
 
 
 def collect_images(s: Settings) -> list[Item]:
@@ -230,6 +254,7 @@ def collect_images(s: Settings) -> list[Item]:
         if "<none>" in ref or not _REF_OK.match(ref):
             continue
         images.append((ref, row.get("CreatedSince", "")))
+    local_only = _local_only_refs([ref for ref, _ in images])
 
     def scan(entry: tuple[str, str]) -> Item | None:
         ref, created = entry
@@ -238,7 +263,7 @@ def collect_images(s: Settings) -> list[Item]:
             log.warning("image scan failed for %s (rc=%s): %s", ref, r.returncode, r.stderr[:200])
             return None
         try:
-            return parse_image_scan(r.stdout, ref, created)
+            return parse_image_scan(r.stdout, ref, created, local_only=ref in local_only)
         except (ValueError, KeyError) as exc:
             log.warning("unparseable image scan for %s: %s", ref, exc)
             return None

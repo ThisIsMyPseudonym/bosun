@@ -222,7 +222,8 @@ MC.termOpen = function termOpen(job, key, name) {
   render(T.name);
   setState();
   listen(job);
-  panel().querySelector(".termin").focus();
+  const inp = panel().querySelector(".termin");
+  (inp && !inp.disabled ? inp : panel().querySelector(".termhead button"))?.focus();
 };
 
 // Closing ends a command that is still running (after asking): nobody would be there to answer it.
@@ -275,6 +276,6 @@ MC.recipeButtons = function recipeButtons(query) {
 };
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !panel().hidden && panel().contains(document.activeElement)) { e.stopImmediatePropagation(); MC.termClose(); }
+  if (e.key === "Escape" && !panel().hidden) { e.stopImmediatePropagation(); MC.termClose(); }
 }, true);
 })();

@@ -10,7 +10,7 @@ from pathlib import Path
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
-from . import attention, autopilot, icons, llm, machine, outages, scanner, selfupdate, trace
+from . import attention, autopilot, icons, llm, machine, manifests, outages, scanner, selfupdate, trace, usage
 from .actions import AUTOPILOT, UnsafeItem, Upgrader
 from .collectors.containers import collect_dockerfiles, collect_images, dockerfile_items
 from .collectors.linux import collect_apt, collect_linux_runtimes, collect_linuxbrew, collect_snap
@@ -127,29 +127,29 @@ def collect_all(s: Settings, only: set[str] | None = None) -> tuple[list[Item], 
 
 
 def _summarize_all(items: list[Item], store: Store, s: Settings, errors: list[str]) -> list[Item]:
-    summarizer, notes = Summarizer(store, s.model, s.claude_sandbox, routine_model=s.summary_model), ReleaseNotes()
+    summarizer = Summarizer(store, s.model, s.claude_sandbox, routine_model=s.summary_model)
+    with ReleaseNotes(store=store) as notes:
+        def one(it: Item) -> Item:
+            if it.source in (Source.DISTRO, Source.WINDOWS_UPDATE):  # the OS itself: no release notes to read
+                return it if it.summary else it.with_(summary=heuristic_summary(it, ""))
+            if it.project_scoped or it.source == Source.IMAGE or not it.available:  # keep what a collector already said
+                return it if it.summary else it.with_(summary=heuristic_summary(it, ""))
+            cache_key = f"{it.key}|{it.installed}->{it.available}"
+            cached = summarizer.cached(it)
+            if cached:  # Claude already assessed this exact upgrade: skip the notes fetch
+                llm.record("summarize", outcome="cached", item_key=it.key, source=it.source.value)
+                url = store.cache_get("notes_url", cache_key) or it.release_notes_url
+                return it.with_(summary=cached, release_notes_url=url)
+            with trace.span("summarize", it.key, installed=it.installed, available=it.available) as sp:
+                url, text = notes.fetch(it)
+                store.cache_put("notes_url", cache_key, url)
+                store.cache_put("notes_cves", cache_key, list(cverecord.named(text)))  # kept: a cached summary skips the fetch
+                summary = summarizer.summarize(it, text)
+                sp.set(notes_url=url, notes_chars=len(text or ""), generated_by=summary.generated_by)
+                return it.with_(summary=summary, release_notes_url=url or it.release_notes_url)
 
-    def one(it: Item) -> Item:
-        if it.source in (Source.DISTRO, Source.WINDOWS_UPDATE):  # the OS itself: no release notes to read
-            return it if it.summary else it.with_(summary=heuristic_summary(it, ""))
-        if it.project_scoped or it.source == Source.IMAGE or not it.available:  # keep what a collector already said
-            return it if it.summary else it.with_(summary=heuristic_summary(it, ""))
-        cache_key = f"{it.key}|{it.installed}->{it.available}"
-        cached = summarizer.cached(it)
-        if cached:  # Claude already assessed this exact upgrade: skip the notes fetch
-            llm.record("summarize", outcome="cached", item_key=it.key, source=it.source.value)
-            url = store.cache_get("notes_url", cache_key) or it.release_notes_url
-            return it.with_(summary=cached, release_notes_url=url)
-        with trace.span("summarize", it.key, installed=it.installed, available=it.available) as sp:
-            url, text = notes.fetch(it)
-            store.cache_put("notes_url", cache_key, url)
-            store.cache_put("notes_cves", cache_key, list(cverecord.named(text)))  # kept: a cached summary skips the fetch
-            summary = summarizer.summarize(it, text)
-            sp.set(notes_url=url, notes_chars=len(text or ""), generated_by=summary.generated_by)
-            return it.with_(summary=summary, release_notes_url=url or it.release_notes_url)
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        out = list(pool.map(trace.bound(one), items))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            out = list(pool.map(trace.bound(one), items))
     if summarizer.problem:
         errors.append(f"summaries: {summarizer.problem}")
     return out
@@ -343,6 +343,8 @@ def _refresh(s: Settings, store: Store, only: set[str] | None, auto_upgrade: boo
              upgrader: Upgrader | None = None) -> dict:
     started = time.time()
     outages.clear()
+    manifests.clear_caches()
+    usage.clear_caches()
     prev = store.latest_snapshot() if only else None
     tools, errors = _update_scanner(s, store, only)
     items, collect_errors = collect_all(s, only)
@@ -435,6 +437,8 @@ def recheck(s: Settings, store: Store, sources: set[str]) -> dict:
 def _recheck(s: Settings, store: Store, sources: set[str]) -> dict:
     started = time.time()
     outages.clear()
+    manifests.clear_caches()
+    usage.clear_caches()
     prev = store.latest_snapshot()
     if prev is None:
         return refresh(s, store, auto_upgrade=False)
@@ -475,6 +479,9 @@ def recheck_project(s: Settings, store: Store, key: str) -> dict:
 
 def _recheck_project(s: Settings, store: Store, key: str) -> dict:
     started = time.time()
+    outages.clear()
+    manifests.clear_caches()
+    usage.clear_caches()
     prev = store.latest_snapshot()
     projects = _projects_of(prev) if prev else {}
     if key not in projects:

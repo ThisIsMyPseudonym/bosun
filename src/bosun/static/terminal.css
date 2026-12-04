@@ -1,10 +1,10 @@
-/* Bosun's terminal: a manual update, run here. A sheet above the page and the details drawer, below Ask Bosun.
+/* Bosun's terminal: a manual update, run here. A sheet above the page, the details drawer and Ask Bosun.
    Same tokens as everything else; the sixteen terminal colours are tuned per scheme so they read on both. */
 :root { --t0: #74858c; --t1: #ef8a7c; --t2: #7fd69a; --t3: #e3bf62; --t4: #7fb4ee; --t5: #c9a0e8; --t6: #62d6c4; --t7: #e6eeee; }
 @media (prefers-color-scheme: light) {
   :root { --t0: #5d7074; --t1: #a3302c; --t2: #1f7a3e; --t3: #8a6a12; --t4: #1f5fa8; --t5: #7a3fa8; --t6: #0d7d6e; --t7: #142120; }
 }
-.termpanel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 25;
+.termpanel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 35;
   width: min(920px, calc(100% - 24px)); height: min(640px, calc(100% - 24px)); display: flex; flex-direction: column;
   background: var(--surface); border: 1px solid var(--line-strong); border-radius: 20px; box-shadow: var(--shadow); overflow: hidden; }
 .termpanel[hidden], .termpanel [hidden] { display: none; }

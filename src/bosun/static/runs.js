@@ -142,7 +142,7 @@ async function download(t) {
     const a = el("a", { href: url, download: `bosun-${t.run.trace_id.slice(0, 8)}.json` });
     document.body.append(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-  } catch (e) { alert(`Could not build the bundle: ${e.message}`); }
+  } catch (e) { MC.banner(`Could not build the bundle: ${e.message}`); }
 }
 
 MC.views.trace = function traceView(S, id) {
@@ -161,7 +161,7 @@ MC.views.trace = function traceView(S, id) {
       el("p", { class: "hint", text: `${new Date(r.started * 1000).toLocaleString()} · ${r.status === "running" ? "running…" : took(r.duration_ms)} · by ${r.actor} · trace ${r.trace_id.slice(0, 8)}` })),
     r.error ? el("div", { class: `callout${r.status === "partial" ? "" : " crit"}`, text: r.error }) : r.summary ? el("p", { text: r.summary }) : null,
     el("div", { class: "actions" },
-      ["failed", "partial", "interrupted"].includes(r.status) ? el("button", { class: "primary", text: "Why did this fail?",
+      S.claude && ["failed", "partial", "interrupted"].includes(r.status) ? el("button", { class: "primary", text: "Why did this fail?",
         title: "Ask Bosun: it reads this run and explains", onclick: () => MC.ask("Why did this fail?", { page: "runs", run: r.trace_id }) }) : null,
       copy,
       el("button", { class: "quiet", text: "Download diagnostic bundle", title: "Redacted JSON: failed steps, timeline, log lines, machine and tool versions", onclick: () => download(t) })),

@@ -49,33 +49,35 @@ def set_on(store, on: bool) -> None:
 # ---------- what needs a human ----------
 def needs(items: list[dict], prefs: dict[str, dict], pilot_on: bool, busy: set[str],
           hands_off: dict[str, str] | None = None) -> dict[str, tuple[str, bool]]:
-    """mark -> (name, exploited). A mark changes when an item turns exploited, so that gets said again."""
+    """mark -> (name, urgent). A mark changes when an item turns exploited or malicious, so that gets said again."""
     out: dict[str, tuple[str, bool]] = {}
     for i in items:
-        lane, kev = i.get("lane"), bool(i.get("kev"))
+        lane, kev, mal = i.get("lane"), bool(i.get("kev")), bool(i.get("malicious"))
+        urgent = kev or mal
         # put away (acknowledged, snoozed, ignored): silent, until it gets riskier and attention.standing says it is back
         if lane == "dormant" or i["key"] in busy or not attention.in_front(i, prefs):
             continue
-        if lane not in NEEDS_LANES and not (kev and lane == "watch"):  # watch: no fix yet, but exploited is worth knowing
+        if lane not in NEEDS_LANES and not (urgent and lane == "watch"):  # watch: no fix yet, but exploited/malicious is worth knowing
             continue
         if i["source"] in ("repo", "container"):  # project dependencies: one entry per project
             key, name = f"project:{i.get('project') or i.get('location', '')}", i.get("project_name") or "a project"
         elif pilot_on and (autopilot.eligible(i, prefs, hands_off) or autopilot.kev_held(i, prefs, hands_off)
-                           or (not kev and autopilot.qualifies(i, prefs, hands_off)
+                           or (not urgent and autopilot.qualifies(i, prefs, hands_off)
                                and autopilot.first_offered(i, time.time()) is not None)):
             # Autopilot has it: now, or once the release has been out long enough. Never quiet about something
-            # exploited, or about a wait with no date to count from (that one would never end). A fix for an
-            # exploited flaw in its short hold is said by `holds` instead, once per version
+            # exploited or malicious, or about a wait with no date to count from (that one would never end). A fix
+            # for an exploited flaw in its short hold is said by `holds` instead, once per version
             continue
         elif i.get("opens") and not (i.get("unsupported") or i.get("ends_soon")):  # one trip to Windows Update covers them all
             key, name = "system-updates", machine.UPDATES_LABEL
         else:
             key, name = i["key"], i["name"]
-        mark = f"{key}#kev" if kev else key
+        mark = f"{key}#mal" if mal else f"{key}#kev" if kev else key
         if mark not in out:
-            out[mark] = (name, kev)
-    # one entry per thing: a project with an exploited dependency doesn't also appear as plain "needs you"
-    return {m: v for m, v in out.items() if m.endswith("#kev") or f"{m}#kev" not in out}
+            out[mark] = (name, urgent)
+    # one entry per thing: a project with a malicious/exploited dep doesn't also appear as plain "needs you"
+    return {m: v for m, v in out.items()
+            if m.endswith(("#mal", "#kev")) or (f"{m}#mal" not in out and f"{m}#kev" not in out)}
 
 
 def holds(items: list[dict], prefs: dict[str, dict], pilot_on: bool, busy: set[str],
@@ -96,10 +98,13 @@ def _names(names: list[str], limit: int = 3) -> str:
 
 
 def compose(exploited: list[str], failed: list[str], ready: list[str], fresh: list[str], updated: int,
-            held: list[str] = ()) -> Note | None:
+            held: list[str] = (), malicious: list[str] = ()) -> Note | None:
     """One notification for everything new, headed by the most urgent part."""
     lines: list[tuple[str, str]] = []
     full: set[int] = set()  # lines said in full wherever they come: a hold asks for a choice
+    if malicious:
+        lines.append((f"Malicious package: {_names(malicious, 2)}",
+                      "Reported as malware. Open Bosun today to remove it and rotate credentials."))
     if exploited:
         lines.append((f"Actively exploited: {_names(exploited, 2)}",
                       "Attackers are using this now. Open Bosun today to see what to do."))
@@ -177,10 +182,11 @@ class Notifier:
         if not quiet and now - self.last_sent < GAP_S and (new or failed or set(ready) - seen or set(held) - seen):
             return None  # too soon after the last one: keep it all for the next
         note = None if quiet else compose(
-            exploited=[n for n, kev in new.values() if kev],
+            malicious=[n for m, (n, _) in new.items() if m.endswith("#mal")],
+            exploited=[n for m, (n, _) in new.items() if m.endswith("#kev")],
             failed=self._job_names(failed, items),
             ready=[n for m, n in ready.items() if m not in seen],
-            fresh=[n for n, kev in new.values() if not kev],
+            fresh=[n for n, urgent in new.values() if not urgent],
             updated=updated,
             held=[n for m, n in held.items() if m not in seen])
         if note:

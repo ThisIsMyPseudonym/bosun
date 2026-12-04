@@ -80,8 +80,12 @@ def open_window(url: str) -> str:
     """The dashboard in its own window; says how it was opened."""
     browser = find_browser()
     if browser:
+        from .config import load_settings
+
+        profile = machine.private_dir(load_settings().data_dir / "browser-profile")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if machine.IS_WINDOWS else 0
-        subprocess.Popen([browser, f"--app={url}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        subprocess.Popen([browser, f"--user-data-dir={profile}", f"--app={url}"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, creationflags=flags, start_new_session=not machine.IS_WINDOWS)
         return browser
     if machine.IS_MAC:  # webbrowser can pick Safari's AppleScript path, which asks for automation permission

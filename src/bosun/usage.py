@@ -232,7 +232,8 @@ def import_index(root: str) -> dict[str, tuple[str, ...]]:
                 break
             path = os.path.join(dirpath, f)
             try:
-                text = open(path, encoding="utf-8", errors="replace").read(200_000)
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read(200_000)
             except OSError:
                 continue
             rel = os.path.relpath(path, root).replace("\\", "/")
@@ -282,3 +283,11 @@ def annotate_usage(items: list[Item], projects: dict[str, Project], s: Settings)
         else:
             out.append(it)
     return out
+
+
+def clear_caches() -> None:
+    """Drop in-process repo graph and import caches before a refresh or project recheck."""
+    project_tools.cache_clear()
+    _npm_graph.cache_clear()
+    _uv_graph.cache_clear()
+    import_index.cache_clear()

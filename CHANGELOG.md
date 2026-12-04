@@ -3,6 +3,28 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## 1.0.5 - 2026-12-04
+
+### Security
+- Browser-mode dashboard launches isolate Chromium `--app=` windows in a dedicated profile under Bosun's data
+  folder, and the dashboard refuses cross-port (`Sec-Fetch-Site: same-site` / `cross-site`) browser requests.
+- Release-notes fetching rejects traversal segments in GitHub repository URLs and invalid package IDs.
+- CI verifies commit signatures against `trusted_signers` on `main` and `v*` release tags.
+
+### Fixed
+- Manifest and usage caches (`manifests.py`, `usage.py`) now clear on every refresh and project re-check so
+  edited lockfiles and imports are never frozen until `bosun serve` restarts.
+- `Store.abandon_stale_fixes()` preserves `result.gitdir` and `keys` across server restarts so discarding an
+  interrupted fix worktree continues to use the safe git-dir path.
+- Locally built Docker images (no `RepoDigests`) are marked manual (`rebuild`) instead of running `docker pull`.
+- Release notes are cached for 24 hours, isolate per-host failure counters across threads, and fetch explicit
+  changelog URLs for Homebrew / Mac apps.
+- Notifications flag malicious (`MAL-`) packages with top priority even in `watch`, and background unfocused
+  windows no longer suppress desktop alerts.
+- Fixed `#/packages` cross-project "Copy prompt" returning HTTP 400, Terminal opening behind Ask Bosun,
+  Terminal Escape handling while queued, 15-second polls wiping `#/usage` budget drafts / focus / Undo banners,
+  `Ask Bosun` entry points staying active without `claude` CLI, and `daily_usd` budget copy.
+
 ## 1.0.4 - 2026-12-04
 
 ### Added

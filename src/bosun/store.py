@@ -416,9 +416,12 @@ class Store:
 
     def abandon_stale_fixes(self) -> int:
         with self._tx(write=True) as db:
-            cur = db.execute("UPDATE fixes SET status='failed', finished=?, "
-                             "result=json_object('error','interrupted: server restarted') "
-                             "WHERE status IN ('queued','running')", (time.time(),))
+            cur = db.execute(
+                "UPDATE fixes SET status='failed', finished=?, "
+                "result=json_set(COALESCE(NULLIF(result,''), '{}'), '$.error', 'interrupted: server restarted') "
+                "WHERE status IN ('queued','running')",
+                (time.time(),),
+            )
             return cur.rowcount
 
     # --- runs and traces (written by trace.py; read here) ------------------------------------------------------

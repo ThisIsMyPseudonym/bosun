@@ -151,6 +151,11 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         authorization = request.headers.get("authorization")
         if authorization is not None and not path.startswith(OPEN_PATHS):
             return _refuse_agent(request, authorization, body)
+        # Cookies are host-scoped, not port-scoped: another local server on 127.0.0.1:<other> is "same-site",
+        # never "same-origin". Refuse cross-port browser requests before they can read data or scrape the token.
+        fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none") and not path.startswith(OPEN_PATHS):
+            return JSONResponse({"error": "cross-origin request refused"}, status_code=403)
         if not path.startswith(OPEN_PATHS) and not sessions.valid_cookie(request.cookies.get(cookie)):
             # reads too: the inventory of what's vulnerable here is exactly what an attacker wants
             if path == "/" and request.method == "GET":

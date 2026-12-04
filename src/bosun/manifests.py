@@ -184,3 +184,10 @@ def _annotate(items: list[Item]) -> list[Item]:
         else:
             out.append(it.with_(direct=False, dev=lock_dev, fix_kind="parent bump or override" if it.available else ""))
     return out
+
+
+def clear_caches() -> None:
+    """Drop in-process manifest caches before a refresh or project recheck so edited lockfiles are re-read."""
+    npm_declared.cache_clear()
+    npm_lock_dev.cache_clear()
+    py_declared.cache_clear()
