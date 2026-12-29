@@ -34,7 +34,7 @@ CODESIGN = "/usr/bin/codesign"
 SPCTL = "/usr/sbin/spctl"
 CP = "/bin/cp"
 KEEP_DAYS = 14
-KEEP_MAX_BYTES = 20 * 1024 ** 3  # all the kept copies together; the oldest go first (see prune)
+KEEP_MAX_BYTES = 4 * 1024 ** 3  # all the kept copies together; the oldest go first (see prune)
 REJECTED_KEEP = 5  # bundles set aside as not to be run: this many of the newest stay, older ones are removed
 _REJECTED = re.compile(r"(?P<name>.+)-(?P<when>\d{8}-\d{6})\.rejected")
 ORIGIN = "origin"  # beside a kept bundle: the path it was copied from
@@ -227,6 +227,21 @@ def _plain_file(path: Path) -> bool:
         return False
 
 
+def prune_roots(roots: list[Path] | tuple[Path, ...], now: float | None = None) -> int:
+    """Clear out what is past its time in each kept-copies folder (`kept_roots`). Only Bosun's own marked copies
+    are touched in a user-chosen folder (`legacy=False`); the last folder is Bosun's own (`legacy=True`)."""
+    if not roots:
+        return 0
+    *_, own = roots
+    dropped = 0
+    for root in roots:
+        try:
+            dropped += prune(root, now=now, legacy=root == own)
+        except OSError as exc:  # clearing out is housekeeping: it never stands in the way of the caller
+            log.warning("could not clear out old app copies in %s: %s", root, exc)
+    return dropped
+
+
 def keep_in(path: Path, roots: list[Path] | tuple[Path, ...], bundle_id: str, version: str,
             run: Run = proc.run) -> Path:
     """Clear out what is past its time in each kept-copies folder (kept_roots), then keep a copy in the first that
@@ -234,11 +249,7 @@ def keep_in(path: Path, roots: list[Path] | tuple[Path, ...], bundle_id: str, ve
     went away, or one that can't hold an app bundle (FAT and exFAT can't hold its links), falls back to Bosun's
     own. Raises GuardError when no copy could be kept anywhere."""
     *chosen, own = roots
-    for root in roots:
-        try:
-            prune(root, legacy=root == own)
-        except OSError as exc:  # clearing out is housekeeping: it never stands in the way of the copy
-            log.warning("could not clear out old app copies in %s: %s", root, exc)
+    prune_roots(roots)
     problems = []
     for root in roots:
         if root != own and not usable_folder(root):

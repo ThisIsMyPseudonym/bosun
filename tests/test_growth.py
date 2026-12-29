@@ -127,3 +127,36 @@ def test_a_copy_made_in_the_last_day_is_never_dropped_for_size_and_a_symlink_is_
     assert appguard.prune(root, max_bytes=1) == 1  # far over the cap: only the older copy goes
     assert not (root / "org.example.old").exists() and (root / "org.example.new" / "1.0" / "Thing.app").is_dir()
     assert (outside / "keep.txt").exists()
+
+
+def test_full_refresh_prunes_expired_kept_apps_and_leaves_recent_ones(tmp_path, monkeypatch):
+    from bosun import appguard, refresh as refresh_mod
+    chosen = tmp_path / "external-kept"
+    chosen.mkdir()
+    monkeypatch.setenv("BOSUN_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("BOSUN_KEPT_APPS_DIR", str(chosen))
+    s = load_settings()
+    s.data_dir.mkdir(parents=True)
+    store = Store(s.data_dir / "bosun.db")
+    for root in (chosen, s.data_dir / "kept-apps"):
+        for app, age_days in (("org.example.expired", appguard.KEEP_DAYS + 2), ("org.example.recent", 1)):
+            bundle = root / app / "1.0" / "Thing.app"
+            bundle.mkdir(parents=True)
+            (bundle / "blob").write_bytes(b"x" * 1024)
+            (bundle.parent / appguard.MARK).write_text("")
+            when = time.time() - age_days * DAY
+            os.utime(bundle.parent, (when, when))
+    # Unmarked folder in user-chosen dir must never be touched
+    unmarked = chosen / "org.example.personal" / "1.0"
+    unmarked.mkdir(parents=True)
+    (unmarked / "notes.txt").write_text("keep")
+    old = time.time() - (appguard.KEEP_DAYS + 5) * DAY
+    os.utime(unmarked, (old, old))
+
+    monkeypatch.setattr(refresh_mod, "_refresh", lambda *a, **kw: {"items": 0, "errors": []})
+    refresh_mod.refresh(s, store, auto_upgrade=False)
+
+    for root in (chosen, s.data_dir / "kept-apps"):
+        assert not (root / "org.example.expired").exists()
+        assert (root / "org.example.recent" / "1.0" / "Thing.app").is_dir()
+    assert (unmarked / "notes.txt").exists()

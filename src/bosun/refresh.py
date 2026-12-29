@@ -10,7 +10,7 @@ from pathlib import Path
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 
-from . import attention, autopilot, icons, llm, machine, manifests, outages, scanner, selfupdate, trace, usage
+from . import appguard, attention, autopilot, icons, llm, machine, manifests, outages, scanner, selfupdate, trace, usage
 from .actions import AUTOPILOT, UnsafeItem, Upgrader
 from .collectors.containers import collect_dockerfiles, collect_images, dockerfile_items
 from .collectors.linux import collect_apt, collect_linux_runtimes, collect_linuxbrew, collect_snap
@@ -336,6 +336,10 @@ def refresh(s: Settings, store: Store, only: set[str] | None = None, auto_upgrad
             trace.trim_launch_logs(s.data_dir)
         except Exception:
             log.exception("pruning old traces failed")
+        try:
+            appguard.prune_roots(appguard.kept_roots(s.data_dir, s.kept_apps_dir))
+        except Exception:
+            log.exception("pruning old kept apps failed")
     return out
 
 
