@@ -144,6 +144,9 @@ def scan_repos(s: Settings, repos: list[Path], strict: bool = False) -> list[Ite
     batches = [repos[i : i + BATCH] for i in range(0, len(repos), BATCH)]
     with ThreadPoolExecutor(max_workers=4) as pool:
         chunks = list(pool.map(lambda b: _scan_batch(s.osv_scanner, b), batches))
-    if strict and any(c is None for c in chunks):
-        raise RuntimeError("osv-scanner failed; see the server log")
+    failed = sum(1 for c in chunks if c is None)
+    if failed:
+        # Fail conservatively on any batch error so refresh.py preserves all prior repository findings
+        # rather than silently dropping findings from the failed checkout batch.
+        raise RuntimeError(f"osv-scanner failed on {failed} of {len(chunks)} repository batches; see the server log")
     return [item for chunk in chunks if chunk for item in chunk]

@@ -55,7 +55,7 @@ def _save(store: Store, watches: dict[str, dict]) -> None:
 
 
 def start(store: Store, item: dict, path: Path, sign: Sign | None = None, now: float | None = None) -> dict:
-    who = (sign or appguard.signer)(path)
+    who = (sign or appguard.verified_signer)(path)
     watch = {"name": item.get("name", ""), "path": str(path), "installed": item.get("installed", ""),
              "want": item.get("available", ""), "team": who.team if who else "",
              "started": time.time() if now is None else now}
@@ -68,7 +68,7 @@ def start(store: Store, item: dict, path: Path, sign: Sign | None = None, now: f
 def check(store: Store, read: Read | None = None, sign: Sign | None = None, now: float | None = None,
           home: Path | None = None) -> list[str]:
     """Look at every watched app. Returns the keys whose app changed version just now (the caller re-checks them)."""
-    read, sign = read or read_app, sign or appguard.signer
+    read, sign = read or read_app, sign or appguard.verified_signer
     now = time.time() if now is None else now
     watches, changed, dirty = _load(store), [], False
     for key, w in list(watches.items()):

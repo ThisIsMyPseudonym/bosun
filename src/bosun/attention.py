@@ -30,6 +30,7 @@ from dataclasses import dataclass
 ACK, SNOOZED, IGNORED = "ack", "snoozed", "ignored"
 STATES = (ACK, SNOOZED, IGNORED)
 HIGH = 7.0  # where the high band starts (the dashboard's "High")
+CRITICAL = 9.0  # escalating from High (7.x) to Critical (9+) resurfaces an acknowledged item
 PROJECT = "project:"
 
 
@@ -91,6 +92,11 @@ def standing(item: dict, pref: dict | None, now: float | None = None) -> Standin
         return back("now reported as malware")
     if risk >= HIGH > float(pref.get("seen_risk") or 0.0):
         return back("now high risk")
+    if risk >= CRITICAL > float(pref.get("seen_risk") or 0.0):
+        return back("now critical risk")
+    if said == ACK and item.get("source") in ("persistence", "ai-config") and told["until_version"]:
+        if (item.get("available") or "") != told["until_version"]:
+            return back("changed since you acknowledged it")
     if said == SNOOZED:
         if told["until_version"]:
             if (item.get("available") or "") != told["until_version"]:
@@ -105,13 +111,19 @@ def _whole_project(item: dict, prefs: dict[str, dict]) -> bool:
 
 
 def project_ignored(item: dict, prefs: dict[str, dict]) -> bool:
-    """Hidden because its whole project is ignored. Like an ignored item, that cannot hide an attack: an
-    exploited or malicious dependency in an ignored project is shown."""
-    return _whole_project(item, prefs) and not (item.get("kev") or item.get("malicious"))
+    """Hidden because its whole project is ignored. Like an ignored item, that cannot hide an attack or a
+    high-risk leaked secret: exploited, malicious, or high-risk secret findings always resurface."""
+    if not _whole_project(item, prefs):
+        return False
+    if item.get("kev") or item.get("malicious"):
+        return False
+    if item.get("source") == "secret" and float(item.get("risk") or 0.0) >= HIGH:
+        return False
+    return True
 
 
 def standing_in(item: dict, prefs: dict[str, dict], now: float | None = None) -> Standing:
-    """`standing`, plus the project: an attack in a project you ignored is back, and says so."""
+    """`standing`, plus the project: an attack or high-risk secret in an ignored project is back, and says so."""
     st = standing(item, prefs.get(item["key"]), now)
     if st.state or st.back or not _whole_project(item, prefs):
         return st
@@ -119,6 +131,8 @@ def standing_in(item: dict, prefs: dict[str, dict], now: float | None = None) ->
         return Standing(back="exploited", said="ignored_project")
     if item.get("malicious"):
         return Standing(back="reported as malware", said="ignored_project")
+    if item.get("source") == "secret" and float(item.get("risk") or 0.0) >= HIGH:
+        return Standing(back="leaked secret", said="ignored_project")
     return st
 
 

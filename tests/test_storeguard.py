@@ -35,6 +35,7 @@ def setup(tmp_path, monkeypatch, catalog: list[dict] | None = None):
     ran = []
     monkeypatch.setattr(actions.proc, "run", lambda argv, timeout=0, **kw: ran.append(argv) or Result(tuple(argv), 0, "ok", ""))
     monkeypatch.setattr(actions, "running_processes", lambda: set())
+    monkeypatch.setattr(actions, "manual_brew_drift", lambda *a, **k: None)  # isolated in test_phase35_hardening.py
     monkeypatch.setattr(actions.Upgrader, "_cask_guard", lambda self, keys, argv: None)  # tests/test_caskguard.py
     store = Store(tmp_path / "db")
     return apps, mine, store, actions.Upgrader(store, settings), ran

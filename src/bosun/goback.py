@@ -114,6 +114,11 @@ def restore(roots: Path | list[Path], bundle_id: str, run: Callable[..., proc.Re
     if not appguard.signed_by(copy, there.team, run, deep=deep):
         raise GoBackError(f"The kept copy of {path.stem} {was.version} is not signed by the developer of the one "
                           "installed now, or no longer verifies, so Bosun won't put it back.")
+    if appguard.assess(path, run) == "":
+        bad = appguard.assess(copy, run)
+        if bad:
+            raise GoBackError(f"The kept copy of {path.stem} {was.version} is no longer accepted by macOS ({bad}), "
+                              "so Bosun won't put it back.")
     try:
         appguard.restore(copy, path, run, team=there.team, deep=deep)
     except (appguard.GuardError, OSError) as exc:

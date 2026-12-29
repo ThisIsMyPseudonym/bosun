@@ -116,9 +116,14 @@ class ToolRunner:
         approval: Approval | None = None
         if spec is not None and spec.risk != Risk.READ and not spec.user_only:
             approval = await self.ask_approval(turn, spec, body)
+            if turn.stopped:
+                self.approvals.void(approval.id)
+                return mcp_server.frame(name, False, {"not_run": DECLINED["stopped"], "reason": None})
             if approval.state != "approved":
                 return mcp_server.frame(name, False, {
                     "not_run": DECLINED[approval.state], "reason": approval.reason or None})
+        elif turn.stopped:
+            return mcp_server.frame(name, False, {"not_run": DECLINED["stopped"], "reason": None})
         return await turn.offload(self.run_sdk_tool, turn, name, spec, body, approval.id if approval else None)
 
     def run_sdk_tool(self, turn: Turn, name: str, spec: ActionSpec | None, body: BaseModel,

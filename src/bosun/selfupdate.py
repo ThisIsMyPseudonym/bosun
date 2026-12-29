@@ -128,16 +128,29 @@ def verify(root: Path, commit: str, signers_from: str = "HEAD", what: str = "com
     if not body.ok or "-----BEGIN SSH SIGNATURE-----" not in body.stdout:
         return f"{commit[:7]} is not signed by a trusted key (no SSH signature)"
     fd, name = tempfile.mkstemp(prefix="bosun-signers-")
+    rev_name: str | None = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(signers.stdout)
+        revoked = git(root, "show", f"{signers_from}:revoked_signers", timeout=15)
+        rev_args: list[str] = []
+        if revoked.ok and revoked.stdout.strip():
+            rfd, rev_name = tempfile.mkstemp(prefix="bosun-revoked-")
+            with os.fdopen(rfd, "w", encoding="utf-8") as rf:
+                rf.write(revoked.stdout)
+            rev_args = ["-c", f"gpg.ssh.revocationFile={rev_name}"]
         # set on the command line so a setting in the checkout's own config can't point somewhere else
-        r = git(root, "-c", f"gpg.ssh.allowedSignersFile={name}", "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen",
+        r = git(root, "-c", f"gpg.ssh.allowedSignersFile={name}", *rev_args, "-c", "gpg.format=ssh", "-c", "gpg.ssh.program=ssh-keygen",
                 "-c", "gpg.openpgp.program=/nonexistent/bosun-accepts-ssh-signatures-only",
                 "-c", "gpg.x509.program=/nonexistent/bosun-accepts-ssh-signatures-only", "-c", "gpg.program=/nonexistent/bosun-accepts-ssh-signatures-only",
                 f"verify-{what}", commit, timeout=60)
     finally:
         os.unlink(name)
+        if rev_name is not None:
+            try:
+                os.unlink(rev_name)
+            except OSError:
+                pass
     if r.ok:
         return ""
     said = (r.stderr or r.stdout).strip().splitlines()
@@ -334,7 +347,7 @@ def _from_main(store: Store, root: Path, check: Callable[[Path, bool], str], for
         return Outcome("current", f"{old[:7]} is the latest on {upstream.stdout.strip()}", old, new)
     if not git(root, "merge-base", "--is-ancestor", old, new).ok:
         return Outcome("skipped", f"{branch} has commits that aren't on {upstream.stdout.strip()}", old, new)
-    untrusted = verify(root, new)
+    untrusted = verify_chain(root, old, new)
     if untrusted:  # stay where we are, and say so every day until it's resolved: this is either a mistake or an attack
         log.error("Bosun update refused: %s", untrusted)
         return Outcome("failed", f"update refused: {untrusted}", old, new)

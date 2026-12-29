@@ -22,6 +22,11 @@ class Source(StrEnum):
     BREW_CASK = "brew-cask"  # app installed through Homebrew
     MAC_APP = "mac-app"  # app installed some other way, checked against Homebrew's catalog
     MACOS = "macos"  # Apple software updates
+    POSTURE = "posture"  # OS security posture (FileVault, SIP, Gatekeeper, XProtect, Firewall, Sharing)
+    PERSISTENCE = "persistence"  # macOS startup & persistence items (LaunchAgents, LaunchDaemons, System Extensions)
+    BROWSER_EXT = "browser-ext"  # opt-in Chromium/Firefox extension security audit
+    CREDS = "creds"  # local workstation dotfile credential hygiene & opt-in shell history scan
+    AI_CONFIG = "ai-config"  # static AI agent settings, baselined hooks & hidden-Unicode prompt injection audit
     RUNTIME = "runtime"  # language runtime version (nvm node, versioned brew formulae) near/after end of life
     # Linux
     APT = "apt"  # Debian/Ubuntu packages, one item per source package
@@ -148,6 +153,12 @@ class Item:
     # CVE ids the update's release notes name (enrich/cverecord.py). The ones whose CVE record is about this
     # product are also in vulns_fixed; the rest are shown as named, and do not count toward risk.
     notes_cves: tuple[str, ...] = ()
+    # Full raw catalogue version (e.g. Homebrew cask "3.27.12,df13") preserved separately from display `available`
+    # so drift checks catch silent build-suffix rebuilds under the same marketing version.
+    catalog_version: str = ""
+    # MAL-* advisory IDs affecting ONLY the available target version (not installed): keeps `item.malicious`
+    # accurate for the installed version while still blocking upgrades to the poisoned target release.
+    target_malicious: tuple[str, ...] = ()
 
     @property
     def malicious(self) -> bool:

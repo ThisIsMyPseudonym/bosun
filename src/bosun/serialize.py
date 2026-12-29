@@ -24,11 +24,11 @@ def item_to_dict(item: Item) -> dict:
     return d
 
 
-# Software that can have CVEs of its own, as opposed to findings that are not about a version (a secret, an
-# unpinned MCP server), and the OS, firmware and runtimes, which are judged by their updater or their end of life.
+# Software that can have CVEs of its own (including macOS, Safari, and Xcode via NVD), as opposed to findings
+# that are not about a version (a secret, an unpinned MCP server) or Windows/firmware/runtimes judged by their updater/EOL.
 CVE_SOURCES = frozenset({Source.WINGET, Source.CHOCO, Source.NPM_GLOBAL, Source.PIP_GLOBAL, Source.WSL_APT,
-                         Source.BREW, Source.BREW_CASK, Source.MAC_APP, Source.APT, Source.SNAP, Source.REPO,
-                         Source.IMAGE})
+                         Source.BREW, Source.BREW_CASK, Source.MAC_APP, Source.MACOS, Source.APT, Source.SNAP,
+                         Source.REPO, Source.IMAGE})
 
 
 def cve_check(item: Item) -> str:
@@ -64,6 +64,8 @@ def item_from_dict(d: dict) -> Item:
         updater_name=d.get("updater_name", ""), kind=d.get("kind", ""), opens=d.get("opens", ""),
         flag_risk=float(d.get("flag_risk", 0.0)), vendor=d.get("vendor", ""), suite=d.get("suite", ""),
         checked_by=tuple(d.get("checked_by") or ()), notes_cves=tuple(d.get("notes_cves") or ()),
+        catalog_version=d.get("catalog_version", ""),
+        target_malicious=tuple(d.get("target_malicious") or ()),
     )
 
 
@@ -78,7 +80,8 @@ def compact(d: dict) -> dict:
         "project": d.get("project", ""), "project_name": d.get("project_name", ""),
         "n_checkouts": len(d.get("checkouts") or ()), "risk": d.get("risk", 0.0),
         "readiness": d.get("readiness", ""), "lane": d.get("lane", ""), "kev": d.get("kev", False),
-        "malicious": d.get("malicious", False), "kind": d.get("kind", ""), "opens": d.get("opens", ""),
+        "malicious": d.get("malicious", False), "target_malicious": list(d.get("target_malicious") or ()),
+        "offered": d.get("offered"), "kind": d.get("kind", ""), "opens": d.get("opens", ""),
         "n_fixed": len(fixed), "n_remaining": len(remaining), "max_cvss": d.get("max_cvss"),
         "headline": s.get("headline", ""), "effort": s.get("migration_effort", ""),
         "value": s.get("upgrade_value", ""), "n_breaking": len(s.get("breaking_changes") or ()),

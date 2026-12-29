@@ -81,8 +81,8 @@ _stopping = threading.Event()  # watch(): someone asked the dashboard to stop
 def uv_bin() -> str | None:
     home = Path.home()
     exe = ".exe" if sys.platform == "win32" else ""
-    candidates = (home / ".local" / "bin" / f"uv{exe}", Path("/opt/homebrew/bin/uv"), Path("/usr/local/bin/uv"))
-    return os.environ.get("UV") or shutil.which("uv") or next((str(p) for p in candidates if p.exists()), None)
+    candidates = (Path("/opt/homebrew/bin/uv"), Path("/usr/local/bin/uv"), home / ".local" / "bin" / f"uv{exe}")
+    return os.environ.get("UV") or next((str(p) for p in candidates if p.exists()), None) or shutil.which("uv")
 
 
 def supervised() -> bool:

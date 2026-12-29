@@ -67,15 +67,22 @@ def installs_app(argv: list[str]) -> bool:
 
 
 def store_copies(dirs: Iterable[Path]) -> list[tuple[str, str]]:
-    """(path, lowercased bundle id) of each app with an App Store receipt, in each folder and one folder below
-    it. The id is "" when the app's Info.plist can't be read or names none: that copy is still one."""
+    """(path, lowercased bundle id) of each app with an App Store receipt (or wrapped iOS/iPadOS App Store bundle),
+    in each folder and one folder below it. The id is "" when the app's Info.plist can't be read or names none:
+    that copy is still one."""
     out = []
     for d in dirs:
         if not d.is_dir():
             continue
         for p in sorted([*d.glob("*.app", case_sensitive=False), *d.glob("*/*.app", case_sensitive=False)]):
-            if not p.name.startswith(".") and (p / "Contents" / "_MASReceipt" / "receipt").is_file():
+            if p.name.startswith("."):
+                continue
+            if (p / "Contents" / "_MASReceipt" / "receipt").is_file():
                 info = read_plist(p / "Contents" / "Info.plist") or {}
+                out.append((str(p), plist_text(info, "CFBundleIdentifier").strip().lower()))
+            elif (p / "Wrapper").is_dir():
+                inner = next((w for w in sorted((p / "Wrapper").glob("*.app")) if w.is_dir()), None)
+                info = (read_plist(inner / "Info.plist") or {}) if inner else {}
                 out.append((str(p), plist_text(info, "CFBundleIdentifier").strip().lower()))
     return out
 
@@ -135,23 +142,31 @@ def _cask_token(argv: list[str]) -> str:
 
 
 def _dep_tokens(cask: dict) -> list[str] | None:
-    """The casks this cask depends on, or None when the catalogue copy doesn't say (one saved before Bosun kept it)."""
+    """The casks this cask depends on, or None when the catalogue copy doesn't say (one saved before Bosun kept it).
+    Only the official `homebrew/cask/` prefix is stripped; third-party taps (`user/tap/name`) keep their `/` so
+    `_what()` treats them as unknown rather than matching an official cask of the same name."""
     deps = cask.get("depends_on")
     if not isinstance(deps, dict):
         return None
     tokens = deps.get("cask") or []
-    return [str(t).rsplit("/", 1)[-1] for t in ([tokens] if isinstance(tokens, str) else tokens)]
+    out = []
+    for t in ([tokens] if isinstance(tokens, str) else tokens):
+        s = str(t)
+        out.append(s.removeprefix("homebrew/cask/") if s.startswith("homebrew/cask/") else s)
+    return out
 
 
 def _app_targets(cask: dict) -> set[str]:
-    """Where an `app` stanza with a target puts the app: Bosun compares those by name."""
+    """Where an `app` stanza puts the app (both source name and any rename target): Bosun compares both."""
     out = set()
     for a in cask.get("artifacts") or []:
         if isinstance(a, dict) and isinstance(a.get("app"), list):
             for x in a["app"]:
-                t = x.get("target") if isinstance(x, dict) else None
-                if isinstance(t, str) and t.endswith(".app"):
-                    out.add(t if t.startswith(("/", "~")) else f"/Applications/{Path(t).name}")
+                if isinstance(x, str) and x.endswith(".app"):
+                    out.add(f"/Applications/{Path(x).name}")
+                elif isinstance(x, dict) and isinstance(x.get("target"), str) and x["target"].endswith(".app"):
+                    t = x["target"]
+                    out.add(t if t.startswith(("/", "~")) else f"/Applications/{t.lstrip('/')}")
     return out
 
 

@@ -143,7 +143,9 @@ class Store:
             known = {r[0]: (r[1], r[2]) for r in db.execute("SELECT item_key, version, first_seen FROM offers")}
             current = set()
             for d in items:
-                key, version = (d.get("key"), d.get("available")) if isinstance(d, dict) else (None, None)
+                key = d.get("key") if isinstance(d, dict) else None
+                # Track full Homebrew catalog_version when present so build-suffix rebuilds restart the wait clock
+                version = (d.get("catalog_version") or d.get("available")) if isinstance(d, dict) else None
                 if not isinstance(key, str) or not isinstance(version, str) or not version:
                     continue
                 current.add(key)

@@ -32,6 +32,7 @@ class App:
     mac_bundle: str
     mac_process: str
     mac_framework: str  # running helpers live under <framework>/Versions/<version>/
+    mac_bundle_id: str = ""  # used for graceful AppleEvent `tell application id ... to quit` on macOS
     args: tuple[str, ...] = ("--restore-last-session",)
 
 
@@ -43,7 +44,35 @@ APPS = {
                   r"%LOCALAPPDATA%\Google\Chrome\Application"),
         win_exe="chrome.exe", win_staged_exe="new_chrome.exe",
         mac_bundle="/Applications/Google Chrome.app", mac_process="Google Chrome",
-        mac_framework="Google Chrome Framework.framework"),
+        mac_framework="Google Chrome Framework.framework", mac_bundle_id="com.google.Chrome"),
+    "brave": App(
+        id="brave", name="Brave Browser",
+        item_keys=("winget:Brave.Brave", "mac-app:com.brave.Browser", "brew-cask:brave-browser"),
+        win_dirs=(r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application",
+                  r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application"),
+        win_exe="brave.exe", win_staged_exe="new_brave.exe",
+        mac_bundle="/Applications/Brave Browser.app", mac_process="Brave Browser",
+        mac_framework="Brave Browser Framework.framework", mac_bundle_id="com.brave.Browser"),
+    "edge": App(
+        id="edge", name="Microsoft Edge",
+        item_keys=("winget:Microsoft.Edge", "mac-app:com.microsoft.edgemac", "brew-cask:microsoft-edge"),
+        win_dirs=(r"%ProgramFiles(x86)%\Microsoft\Edge\Application", r"%ProgramFiles%\Microsoft\Edge\Application"),
+        win_exe="msedge.exe", win_staged_exe="new_msedge.exe",
+        mac_bundle="/Applications/Microsoft Edge.app", mac_process="Microsoft Edge",
+        mac_framework="Microsoft Edge Framework.framework", mac_bundle_id="com.microsoft.edgemac"),
+    "arc": App(
+        id="arc", name="Arc",
+        item_keys=("mac-app:company.thebrowser.Browser", "brew-cask:arc"),
+        win_dirs=(), win_exe="", win_staged_exe="",
+        mac_bundle="/Applications/Arc.app", mac_process="Arc",
+        mac_framework="Arc Framework.framework", mac_bundle_id="company.thebrowser.Browser"),
+    "vivaldi": App(
+        id="vivaldi", name="Vivaldi",
+        item_keys=("winget:Vivaldi.Vivaldi", "mac-app:com.vivaldi.Vivaldi", "brew-cask:vivaldi"),
+        win_dirs=(r"%LOCALAPPDATA%\Vivaldi\Application", r"%ProgramFiles%\Vivaldi\Application"),
+        win_exe="vivaldi.exe", win_staged_exe="new_vivaldi.exe",
+        mac_bundle="/Applications/Vivaldi.app", mac_process="Vivaldi",
+        mac_framework="Vivaldi Framework.framework", mac_bundle_id="com.vivaldi.Vivaldi"),
 }
 
 _VERSION_DIR = re.compile(r"^\d+(\.\d+){1,3}$")
@@ -78,9 +107,21 @@ def _win_dir(app: App) -> Path | None:
     return None
 
 
+def _mac_bundle_path(app: App) -> Path:
+    """Resolve the macOS app bundle in `/Applications` or fallback to `~/Applications`."""
+    p = Path(app.mac_bundle)
+    if p.exists():
+        return p
+    if p.parent == Path("/Applications"):
+        user_copy = Path.home() / "Applications" / p.name
+        if user_copy.exists():
+            return user_copy
+    return p
+
+
 def _mac_bundle_version(app: App) -> str | None:
     from .collectors.mac import plist_text, read_plist  # late: the Mac collector is not needed to relaunch
-    return plist_text(read_plist(Path(app.mac_bundle) / "Contents" / "Info.plist") or {},
+    return plist_text(read_plist(_mac_bundle_path(app) / "Contents" / "Info.plist") or {},
                       "CFBundleShortVersionString") or None
 
 
@@ -105,7 +146,7 @@ def pending() -> list[dict]:
     global _last_pending
     ps_text = None
     if machine.IS_MAC:
-        if not any(Path(app.mac_bundle).exists() for app in APPS.values()):
+        if not any(_mac_bundle_path(app).exists() for app in APPS.values()):
             return []
         listing = proc.run(["ps", "-axo", "command="], timeout=15)
         if listing.returncode != 0:
@@ -123,26 +164,41 @@ def pending() -> list[dict]:
 # ---------- relaunch ----------
 def _running(app: App) -> bool:
     if machine.IS_WINDOWS:
+        if not app.win_exe:
+            return False
         return app.win_exe.removesuffix(".exe").lower() in machine.parse_tasklist(
             proc.run(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {app.win_exe}"], timeout=30).stdout)
-    return proc.run(["pgrep", "-x", app.mac_process], timeout=15).ok
+    # Match full bundle executable path via `ps -axo comm=` (avoids 15-char `pgrep -x` truncation on macOS)
+    bundle = _mac_bundle_path(app)
+    ps_out = proc.run(["ps", "-axo", "comm="], timeout=15).stdout
+    prefix = f"{bundle}/"
+    return any(line.strip().startswith(prefix) for line in ps_out.splitlines())
 
 
 def _staged_exe_present(app: App) -> bool:
     d = _win_dir(app) if machine.IS_WINDOWS else None
-    return bool(d and (d / app.win_staged_exe).exists())
+    return bool(d and app.win_staged_exe and (d / app.win_staged_exe).exists())
 
 
 def _ask_to_quit(app: App) -> None:
     if machine.IS_WINDOWS:
-        proc.run(["taskkill", "/IM", app.win_exe], timeout=30)  # no /F: closes windows, Chrome saves its session
+        proc.run(["taskkill", "/IM", app.win_exe], timeout=30)  # no /F: closes windows, browser saves its session
+    elif app.mac_bundle_id:
+        # Graceful AppleEvent quit via argv (never truncated at 15 chars, preserves tabs/session cleanly)
+        proc.run([
+            "/usr/bin/osascript",
+            "-e", "on run argv",
+            "-e", "tell application id (item 1 of argv) to quit",
+            "-e", "end run",
+            "--", app.mac_bundle_id,
+        ], timeout=15)
     else:
         proc.run(["pkill", "-TERM", "-x", app.mac_process], timeout=15)
 
 
 def _launch(app: App) -> None:
     if machine.IS_MAC:
-        proc.run(["open", "-a", app.mac_bundle, "--args", *app.args], timeout=30)
+        proc.run(["open", "-a", str(_mac_bundle_path(app)), "--args", *app.args], timeout=30)
         return
     d = _win_dir(app)
     if d is None:

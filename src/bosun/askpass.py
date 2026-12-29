@@ -13,7 +13,9 @@ a graphical session, not SSH.
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import tempfile
 from pathlib import Path
 
 from . import machine, proc
@@ -21,11 +23,28 @@ from . import machine, proc
 SCRIPT = """#!/bin/sh
 # Bosun's SUDO_ASKPASS helper: asks for your Mac password in a standard dialog, hands it to sudo
 # on stdout, and keeps nothing. Cancel (or no answer within 2 minutes) makes the update fail safely.
+# Homebrew strips non-HOMEBREW_* variables from its child environment, so read HOMEBREW_BOSUN_ASKPASS_WHAT first.
+WHAT="${HOMEBREW_BOSUN_ASKPASS_WHAT:-${BOSUN_ASKPASS_WHAT:-an update}}"
 exec /usr/bin/osascript \\
-  -e 'set r to display dialog "Bosun is installing an update that needs your Mac password." with title "Bosun" default answer "" with hidden answer with icon caution buttons {"Cancel", "OK"} default button "OK" giving up after 120' \\
+  -e 'on run argv' \\
+  -e 'set msg to "Bosun is installing " & (item 1 of argv) & ", which needs your Mac password."' \\
+  -e 'set r to display dialog msg with title "Bosun" default answer "" with hidden answer with icon caution buttons {"Cancel", "OK"} default button "OK" giving up after 120' \\
   -e 'if gave up of r then error number -128' \\
-  -e 'return text returned of r'
+  -e 'return text returned of r' \\
+  -e 'end run' \\
+  -- "$WHAT"
 """
+
+
+def label(name: str, installed: str = "", available: str = "") -> str:
+    """Plain, sanitized label shown in the macOS password dialog so you know what is asking for admin."""
+    clean = lambda s: re.sub(r"[^A-Za-z0-9._+@ ()-]", "", (s or "")).strip()[:80]
+    n, inst, avail = clean(name), clean(installed), clean(available)
+    if not n:
+        return "an update"
+    if inst and avail:
+        return f"{n} ({inst} -> {avail})"
+    return f"{n} ({avail})" if avail else n
 
 
 def _manager() -> str:
@@ -49,11 +68,20 @@ def helper(data_dir: Path) -> str | None:
 
 
 def write_script(data_dir: Path) -> Path:
-    """(Re)write the helper, readable and runnable only by you."""
+    """(Re)write the helper atomically via mkstemp, readable and runnable only by you."""
     data_dir.mkdir(parents=True, exist_ok=True)
     path = data_dir / "askpass.sh"
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(SCRIPT, encoding="utf-8", newline="\n")
-    os.chmod(tmp, 0o700)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=".askpass-", suffix=".tmp", dir=str(data_dir))
+    tmp = Path(tmp_name)
+    try:
+        if not machine.IS_WINDOWS:
+            os.fchmod(fd, 0o700)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(SCRIPT)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return path

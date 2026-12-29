@@ -266,7 +266,10 @@ def prune(db: sqlite3.Connection, now: float | None = None, days: float = RETENT
     database. The newest snapshot always stays, however old it is."""
     now = time.time() if now is None else now
     newest = "(SELECT MAX(snapshot_id) FROM snapshot_log)"
-    with db:
+    started_tx = not db.in_transaction
+    if started_tx:
+        db.execute("BEGIN IMMEDIATE")
+    try:
         db.execute("CREATE TEMP TABLE IF NOT EXISTS prune_ids (snapshot_id INTEGER PRIMARY KEY)")
         db.execute("DELETE FROM prune_ids")
         db.execute(f"INSERT INTO prune_ids SELECT snapshot_id FROM snapshot_log WHERE ts < ? AND snapshot_id < {newest}",
@@ -281,4 +284,10 @@ def prune(db: sqlite3.Connection, now: float | None = None, days: float = RETENT
         db.execute("DELETE FROM prune_ids")
         vulns = db.execute("DELETE FROM vulns WHERE last_seen < ? AND id NOT IN (SELECT vuln_id FROM item_vulns)",
                            (now - days * 86400,)).rowcount
+        if started_tx:
+            db.execute("COMMIT")
+    except BaseException:
+        if started_tx and db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
     return {"snapshot_items": items, "item_vulns": links, "vulns": vulns}

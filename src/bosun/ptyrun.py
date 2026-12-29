@@ -73,6 +73,14 @@ class Outcome:
         return plain(self.raw)
 
 
+# Host credentials never forwarded into interactive installer PTYs
+_STRIP_PTY_ENV = frozenset({
+    "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY",
+    "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "GH_TOKEN", "GITHUB_TOKEN",
+    "NPM_TOKEN", "PYPI_TOKEN", "BOSUN_SESSION_KEY",
+})
+
+
 class Session:
     """One running command. `run()` blocks until it has ended; `write`, `stop` and `hidden` are for other threads."""
 
@@ -102,14 +110,18 @@ class Session:
         """The command has turned echo off: it is asking for something secret."""
         return self._hidden
 
-    def write(self, data: str) -> bool:
-        """Pass what was typed to the command's terminal. False if there is no running command to give it to.
-        Nothing here keeps, logs or measures `data`."""
+    def write(self, data: str, *, secret: bool = False) -> bool:
+        """Pass what was typed to the command's terminal. False if there is no running command to give it to, or
+        if `secret=True` while the terminal currently has ECHO enabled (prevents a 200ms echo-state race from
+        echoing and persisting a password). Nothing here keeps, logs or measures `data`."""
         raw = data.encode("utf-8", "replace")
         if not raw or len(raw) > MAX_INPUT:
             return False
         with self._lock:
             if not self.alive():
+                return False
+            known = self._check_echo(self._master)  # type: ignore[arg-type]
+            if secret and (not known or not self._hidden):
                 return False
             try:
                 os.write(self._master, raw)  # type: ignore[arg-type]
@@ -128,7 +140,8 @@ class Session:
         master, slave = os.openpty()
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-            env = {**os.environ, **(self.env or {}), "TERM": "xterm-256color", "COLUMNS": str(COLS), "LINES": str(ROWS)}
+            base_env = {k: v for k, v in os.environ.items() if k not in _STRIP_PTY_ENV}
+            env = {**base_env, **(self.env or {}), "TERM": "xterm-256color", "COLUMNS": str(COLS), "LINES": str(ROWS)}
             env.pop("NO_COLOR", None)
             self._proc = subprocess.Popen([sys.executable, "-m", "bosun.ptyrun", *self.argv], stdin=slave, stdout=slave,
                                           stderr=slave, env=env, close_fds=True)
@@ -144,6 +157,7 @@ class Session:
             with self._lock:
                 self._master = None
                 os.close(master)  # hangs the terminal up: anything still attached to it gets SIGHUP
+            _drop_sudo_timestamp(self.argv)
 
     def _watch(self, master: int, proc: subprocess.Popen) -> Outcome:
         decode = codecs.getincrementaldecoder("utf-8")("replace")
@@ -196,15 +210,31 @@ class Session:
         self._hidden = False
         return Outcome(code, ended, "".join(kept))
 
-    def _check_echo(self, master: int) -> None:
+    def _check_echo(self, master: int) -> bool:
         try:
             hidden = not termios.tcgetattr(master)[3] & termios.ECHO
         except (termios.error, OSError):
-            return
+            if self._hidden:
+                self._hidden = False
+                if self.on_hidden:
+                    self.on_hidden(False)
+            return False
         if hidden != self._hidden:
             self._hidden = hidden
             if self.on_hidden:
                 self.on_hidden(hidden)
+        return True
+
+
+def _drop_sudo_timestamp(argv: list[str]) -> None:
+    """Invalidate any cached sudo credentials after a privileged terminal run so they never outlive the job."""
+    if not any(os.path.basename(a) in ("sudo", "brew") for a in argv[:4]):
+        return
+    try:
+        subprocess.run(["/usr/bin/sudo", "-k"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5)
+    except OSError:
+        pass
 
 
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:

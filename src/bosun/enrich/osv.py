@@ -7,6 +7,7 @@ available version: vulns that disappear are fixed, vulns that remain are not.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterable
 
 import httpx
@@ -65,22 +66,33 @@ def vuln_from_osv(record: dict) -> Vuln:
     )
 
 
+def _norm_pkg(name: str) -> str:
+    """PEP-503 / case-insensitive package name normalization (e.g. `PyYAML` == `pyyaml`, `foo_bar` == `foo-bar`)."""
+    return re.sub(r"[-_.]+", "-", (name or "")).lower()
+
+
 def fixed_version_for(record: dict, package: str, installed: str) -> str | None:
     """The 'fixed' event of the range that actually contains the installed version."""
     if not is_known(installed):
         return None
     cur = Version(installed)
+    want = _norm_pkg(package)
     for aff in record.get("affected") or []:
-        if (aff.get("package") or {}).get("name", package) != package:
+        aff_name = (aff.get("package") or {}).get("name", package)
+        if aff_name != package and _norm_pkg(aff_name) != want:
             continue
         for rng in aff.get("ranges") or []:
+            if str(rng.get("type") or "").upper() == "GIT":
+                continue  # commit SHAs are not comparable release versions
             introduced, fixed = None, None
             for ev in rng.get("events") or []:
                 if "introduced" in ev:
                     introduced, fixed = ev["introduced"], None
                 elif "fixed" in ev:
                     fixed = ev["fixed"]
-                    lo = Version(introduced) if introduced not in (None, "0") else None
+                    if not is_known(fixed):
+                        continue
+                    lo = Version(introduced) if introduced not in (None, "0") and is_known(introduced) else None
                     if (lo is None or lo <= cur) and cur < Version(fixed):
                         return fixed
     return None
@@ -137,15 +149,37 @@ class OsvClient:
         enriched: dict[str, Item] = {}
         for n, it in enumerate(targets):
             before, after = set(ids[2 * n]), set(ids[2 * n + 1])
+            mal_after = sorted(x for x in after if x.startswith("MAL-"))
+            mal_only_after = tuple(sorted(x for x in (after - before) if x.startswith("MAL-")))
+            if it.available:
+                self.store.cache_put("osv_target", f"{it.ecosystem}:{it.package_id}@{it.available}",
+                                     {"malicious": bool(mal_after), "ids": mal_after})
             fixed = tuple(v for v in (self._safe_vuln(x) for x in sorted(before - after)) if v)
+            # Only advisories present on `installed` stay in vulns_remaining so a poisoned available release
+            # never falsely claims the installed version is malware; target-only MAL-* goes in target_malicious.
             remaining = tuple(v for v in (self._safe_vuln(x) for x in sorted(before & after)) if v)
-            enriched[it.key] = it.seen_by("OSV.dev").with_(vulns_fixed=fixed, vulns_remaining=remaining)
+            reasons = it.reasons
+            if mal_only_after and it.available:
+                note = f"Available version {it.available} is reported as malware ({', '.join(mal_only_after)}) — do not upgrade"
+                if note not in reasons:
+                    reasons = (*reasons, note)
+            enriched[it.key] = it.seen_by("OSV.dev").with_(
+                vulns_fixed=fixed, vulns_remaining=remaining, target_malicious=mal_only_after, reasons=reasons)
         return [enriched.get(i.key, i) for i in items]
+
+    def check_target_malware(self, ecosystem: str, package: str, version: str, osv_name: str = "") -> tuple[bool, list[str]]:
+        """Query OSV live for MAL-* advisories on one exact target package@version and update `osv_target` cache."""
+        pkg = {"name": osv_name or package, "ecosystem": ecosystem}
+        [found] = self._vuln_ids([{"package": pkg, "version": version}])
+        mal = sorted(x for x in found if x.startswith("MAL-"))
+        self.store.cache_put("osv_target", f"{ecosystem}:{package}@{version}",
+                             {"malicious": bool(mal), "ids": mal})
+        return bool(mal), mal
 
     def _safe_vuln(self, vid: str) -> Vuln | None:
         stub = Vuln(id=vid, url=f"https://osv.dev/vulnerability/{vid}")  # known by id, without its details
         if self.failures >= GIVE_UP_AFTER:  # it is not answering: not one more request this refresh
-            return stub
+            return self._kept(vid) or stub
         try:
             rec = self.record(vid)
             out = vuln_from_osv(rec) if rec else None

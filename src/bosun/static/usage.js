@@ -283,7 +283,7 @@ function triagePanel(triage, isDemo) {
       limitInput));
 }
 
-// What agents (Claude Code, through `bosun mcp`) may do beyond reading, changing Bosun's own state and installing.
+// What agents (Claude Code, through `bosun mcp`) may do beyond read-only inspection.
 // Only this page can change it: the server refuses the same request from an agent.
 function agentPolicy(S) {
   const row = (key, label, hint) => {
@@ -295,9 +295,27 @@ function agentPolicy(S) {
     return el("label", { class: "uswitch" }, box, el("span", {}, el("span", { text: label }), el("span", { class: "hint", text: hint })));
   };
   return el("section", { class: "panel" }, el("h3", { text: "Agents" }),
-    el("p", { class: "hint", text: "Claude Code can ask Bosun questions and update software through it (bosun mcp install). It asks you before each action. These two it can't do at all unless you turn them on, and it can't change these switches, AI routing, overrides or Autopilot." }),
+    el("p", { class: "hint", text: "External coding agents connected via `bosun mcp` start read-only by default so a session reading untrusted code cannot silently install software or mutate fixes. Turn on only the switches you want; agents can never change these switches, AI routing, overrides, or Autopilot." }),
+    row("install", "Let agents install updates, pin MCP servers, and start or discard fixes", "Off by default. When on, unattended upgrades still respect Bosun's waiting period and developer-signature checks."),
     row("system", "Let agents quit and reopen apps and open system updaters", "Relaunching an app to apply its update, opening a Mac app, opening Software Update or Windows Update."),
     row("external", "Let agents push branches and open pull requests", "The one step that leaves this computer: pushing a Branch + test fix and opening its pull request."));
+}
+
+// Opt-in local workstation scanners (off by default to avoid unexpected disk reads or TCC prompts).
+function scannerPolicy(S) {
+  const cur = S.scanners || { shell_history: false, browser_extensions: false };
+  const row = (key, label, hint) => {
+    const box = el("input", { type: "checkbox", checked: cur[key] ? "" : null, "aria-label": label, onchange: async () => {
+      try { S.scanners = await api("/api/scanners/policy", { method: "POST", body: JSON.stringify({ [key]: box.checked }) }); }
+      catch (err) { MC.banner(`Could not save: ${err.message}`); }
+      MC.render();
+    } });
+    return el("label", { class: "uswitch" }, box, el("span", {}, el("span", { text: label }), el("span", { class: "hint", text: hint })));
+  };
+  return el("section", { class: "panel" }, el("h3", { text: "Optional scanners" }),
+    el("p", { class: "hint", text: "Extra workstation checks that stay off until you turn them on. Changes take effect on the next refresh; agents cannot change these switches." }),
+    row("shell_history", "Scan shell history for leaked credentials", "Checks ~/.zsh_history and ~/.bash_history for API tokens and private keys. Matched secret values are never stored or displayed."),
+    row("browser_extensions", "Audit Chromium and Firefox browser extensions", "Flags sideloaded extensions and broad host/debugger permissions across Chrome, Brave, Edge, Arc, Vivaldi, and Firefox. Safari is skipped to avoid macOS permission prompts."));
 }
 
 function detailSection(S, det) {
@@ -329,7 +347,6 @@ function detailSection(S, det) {
 }
 
 MC.usageHelpers = { fmtPct, fmtPace, fmtDraw, windowRow, loginCard, retiredBanner, routingPanel, topJobsPanel, triagePanel };
-
 MC.views.usage = function usage(S) {
   fetchUsage();
   const range = el("div", { class: "switch", role: "group", "aria-label": "Period" }, ...[7, 30, 90].map((n) =>
@@ -349,7 +366,7 @@ MC.views.usage = function usage(S) {
     d.budgets_retired ? retiredBanner(d.budgets_retired) : null,
     noticesPanel(d.notices),
     cards,
-    el("div", { class: "ugrid" }, topJobsPanel(d.top_jobs), routingPanel(d.routing, logins, !!d.demo), triagePanel(d.triage, !!d.demo), agentPolicy(S)),
+    el("div", { class: "ugrid" }, topJobsPanel(d.top_jobs), routingPanel(d.routing, logins, !!d.demo), triagePanel(d.triage, !!d.demo), agentPolicy(S), scannerPolicy(S)),
     detailSection(S, d.detail || d));
 };
 })();

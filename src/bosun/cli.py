@@ -428,10 +428,39 @@ def mac_service_env(s) -> dict[str, str]:
 LAUNCHD_PATH = "/opt/homebrew/bin:/usr/local/bin:{home}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
+def _launchd_path(home: Path) -> str:
+    """Build PATH for macOS LaunchAgents: start from LAUNCHD_PATH and prepend directories of user-installed tools
+    (nvm/fnm/volta/mise npm/node, claude, docker, OrbStack, osv-scanner) so background refreshes see the same tools."""
+    import shutil
+
+    dirs: list[str] = []
+    for tool in ("uv", "brew", "npm", "node", "claude", "docker", "osv-scanner"):
+        found = shutil.which(tool)
+        if found:
+            parent = str(Path(found).parent)
+            # Skip ephemeral per-shell fnm multishell directories that disappear after the shell exits
+            if "fnm_multishells" in parent:
+                continue
+            if parent not in dirs:
+                dirs.append(parent)
+    for extra in (
+        home / ".orbstack" / "bin",
+        home / ".docker" / "bin",
+        home / ".rd" / "bin",
+        Path("/Applications/Docker.app/Contents/Resources/bin"),
+    ):
+        if extra.is_dir() and str(extra) not in dirs:
+            dirs.append(str(extra))
+    for base in LAUNCHD_PATH.format(home=home.as_posix()).split(":"):
+        if base not in dirs:
+            dirs.append(base)
+    return ":".join(dirs)
+
+
 def launchd_plists(uv: str, root: str, data_dir: Path, hour: int, minute: int, home: Path,
-                   extra_env: dict[str, str] | None = None) -> dict[str, dict]:
+                   extra_env: dict[str, str] | None = None, path: str | None = None) -> dict[str, dict]:
     """Two per-user LaunchAgents: the dashboard (at login, restarted if it crashes) and a daily refresh."""
-    env = {"PATH": LAUNCHD_PATH.format(home=home.as_posix()),  # launchd starts with a bare PATH: brew, claude, npm live here
+    env = {"PATH": path or LAUNCHD_PATH.format(home=home.as_posix()),  # launchd starts with a bare PATH: brew, claude, npm live here
            **(extra_env or {})}
     base = {"EnvironmentVariables": env, "WorkingDirectory": root, "ProcessType": "Background",
             "StandardOutPath": str(data_dir / "launchd.log"), "StandardErrorPath": str(data_dir / "launchd.log")}
@@ -445,22 +474,38 @@ def launchd_plists(uv: str, root: str, data_dir: Path, hour: int, minute: int, h
     }
 
 
+def _parse_hhmm(value: str) -> tuple[int, int]:
+    parts = value.split(":")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ValueError(f"invalid time {value!r} (expected HH:MM)")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"invalid time {value!r} (expected 00:00..23:59)")
+    return hour, minute
+
+
 def _install_launchd(args, s) -> int:
     import plistlib
-    import shutil
+
+    from . import launcher
 
     home = Path.home()
-    uv = shutil.which("uv") or next((str(p) for p in (home / ".local/bin/uv", Path("/opt/homebrew/bin/uv")) if p.exists()), None)
+    uv = launcher.stable_uv()
     if not uv:
         print("uv not found (brew install uv)")
         return 1
-    hour, minute = (int(x) for x in args.time.split(":"))
+    try:
+        hour, minute = _parse_hhmm(args.time)
+    except ValueError as exc:
+        print(str(exc))
+        return 1
     agents = home / "Library" / "LaunchAgents"
     agents.mkdir(parents=True, exist_ok=True)
     s.data_dir.mkdir(parents=True, exist_ok=True)
     domain = f"gui/{os.getuid()}"
     ok = True
-    for label, plist in launchd_plists(uv, str(PROJECT_ROOT), s.data_dir, hour, minute, home, mac_service_env(s)).items():
+    for label, plist in launchd_plists(uv, str(PROJECT_ROOT), s.data_dir, hour, minute, home, mac_service_env(s),
+                                       path=_launchd_path(home)).items():
         path = agents / f"{label}.plist"
         with open(path, "wb") as fh:
             plistlib.dump(plist, fh)

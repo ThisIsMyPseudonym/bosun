@@ -87,9 +87,10 @@ class Assistant:
                 del self._turns[old]
             self._turns[cid] = turn
         context = self._context(body)
-        self.store.add_message(cid, turn.number, "user", text=body.text, context=context, trace_id=turn.trace_id)
-        turn.emit("turn", turn=turn.number, trace_id=turn.trace_id, text=redact.text(body.text))
-        trace.thread(self._run, (turn, compose(context, history, body.text)), name="assistant")
+        safe_text = redact.text(body.text)
+        self.store.add_message(cid, turn.number, "user", text=safe_text, context=context, trace_id=turn.trace_id)
+        turn.emit("turn", turn=turn.number, trace_id=turn.trace_id, text=safe_text)
+        trace.thread(self._run, (turn, compose(context, history, safe_text)), name="assistant")
         return {"conversation_id": cid, "turn": turn.number, "trace_id": turn.trace_id}
 
     def busy(self) -> bool:
@@ -98,7 +99,8 @@ class Assistant:
             return any(not t.done for t in self._turns.values())
 
     def stop(self, conversation_id: str) -> dict[str, Any]:
-        turn = self._turns.get(conversation_id)
+        with self._lock:
+            turn = self._turns.get(conversation_id)
         if turn is None or turn.done:
             raise Conflict("Nothing is being answered in this conversation")
         turn.stopped = True
@@ -109,7 +111,8 @@ class Assistant:
         return {"stopping": True}
 
     def events(self, conversation_id: str, after: int = 0) -> Iterator[tuple[int, str, dict[str, Any]] | None]:
-        turn = self._turns.get(conversation_id)
+        with self._lock:
+            turn = self._turns.get(conversation_id)
         if turn is None:  # nothing running and nothing recent: the conversation itself has the record
             yield after + 1, "done", {"status": "idle", "error": "", "cost_usd": 0.0}
             return

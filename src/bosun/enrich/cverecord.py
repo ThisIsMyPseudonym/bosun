@@ -100,8 +100,8 @@ class Record:
 def _plain(text: str) -> str:
     """A version Bosun can compare, or "". The record's fields are free text: "25.x", "<25.00", "see references",
     a commit hash and "24.08 (x64)" all occur. Only a plain release number is evidence; a platform note after a
-    space is dropped."""
-    first = text.strip().split(" ")[0]
+    space or SemVer `+build` metadata is dropped."""
+    first = text.strip().split(" ")[0].split("+")[0]
     return first if _PLAIN.match(first) else ""
 
 
@@ -126,16 +126,34 @@ def _spelled(text: str) -> tuple[str, str, str] | None:
     return (start, below, upto) if ops and (below or upto) else None
 
 
-def _ranges(versions) -> tuple[tuple[str, str, str], ...]:
+def _spelled_many(text: str) -> list[tuple[str, str, str]]:
+    """Support single or `;`/`or`-separated ranges written in the version field."""
+    parts = [p.strip() for p in re.split(r";|\bor\b", text, flags=re.IGNORECASE) if p.strip()]
     out = []
+    for part in parts:
+        sp = _spelled(part)
+        if sp:
+            out.append(sp)
+    return out
+
+
+def _ranges(versions, default_status: str = "") -> tuple[tuple[str, str, str], ...]:
+    out = []
+    unaffected_starts: list[str] = []
     for v in versions if isinstance(versions, list) else []:
-        if not isinstance(v, dict) or v.get("status") != "affected":
+        if not isinstance(v, dict):
             continue
+        status = str(v.get("status") or default_status or "").lower()
         raw = str(v.get("version") or "")
+        if status == "unaffected":
+            u = _plain(raw)
+            if u:
+                unaffected_starts.append(u)
+            continue
+        if status != "affected":
+            continue
         if _OP.search(raw):
-            spelled = _spelled(raw)
-            if spelled:
-                out.append(spelled)
+            out.extend(_spelled_many(raw))
             continue
         start = _plain(raw)
         below, upto = _plain(str(v.get("lessThan") or "")), _plain(str(v.get("lessThanOrEqual") or ""))
@@ -147,6 +165,10 @@ def _ranges(versions) -> tuple[tuple[str, str, str], ...]:
             out.append((start, below, upto))
         elif start:  # one exact version
             out.append((start, "", start))
+    # CVE 5.x records with defaultStatus="affected" often list only the first unaffected (fixed) version
+    if not out and str(default_status or "").lower() == "affected" and unaffected_starts:
+        earliest_fix = min(unaffected_starts, key=Version)
+        out.append(("", earliest_fix, ""))
     return tuple(out)
 
 
@@ -160,7 +182,8 @@ def parse(data) -> Record | None:
         cna = containers.get("cna") or {}
         adp = [a for a in containers.get("adp") or [] if isinstance(a, dict)]
         affected = tuple(
-            Affected(str(a.get("vendor") or ""), str(a.get("product") or a.get("packageName") or ""), _ranges(a.get("versions")))
+            Affected(str(a.get("vendor") or ""), str(a.get("product") or a.get("packageName") or ""),
+                     _ranges(a.get("versions"), str(a.get("defaultStatus") or "")))
             for box in (cna, *adp) for a in box.get("affected") or [] if isinstance(a, dict))  # the vendor's, then CISA's
         desc = next((d.get("value", "") for d in cna.get("descriptions") or []
                      if isinstance(d, dict) and str(d.get("lang", "")).lower().startswith("en")), "")

@@ -49,6 +49,15 @@ _SNAP_REVISION = re.compile(r"-\d+$")  # snaps add a packaging revision: firefox
 
 
 def cpe_for(item: Item) -> str | None:
+    if item.source == Source.MACOS:
+        low = f"{item.name} {item.package_id}".lower()
+        if "safari" in low:
+            return "apple:safari"
+        if "xcode" in low or "command line tools" in low:
+            return "apple:xcode"
+        if "macos" in low:
+            return "o:apple:macos"
+        return None
     prefix = _KEY_PREFIX.get(item.source)
     return None if prefix is None else cpe_map().get(prefix + item.package_id)
 
@@ -59,8 +68,11 @@ def _lookup_version(item: Item, version: str | None) -> str | None:
 
 
 def cpe_name(vendor_product: str, version: str) -> str:
-    # NVD wants a bare version; drop build suffixes like "7.1.9 (48550)"
+    # NVD wants a bare version; drop build suffixes like "7.1.9 (48550)".
+    # Values prefixed with "o:" emit an OS CPE (`cpe:2.3:o:...`) rather than an app CPE (`cpe:2.3:a:...`).
     v = _CPE_VERSION_SAFE.sub("", version.split(" ")[0].lstrip("vV"))
+    if vendor_product.startswith("o:"):
+        return f"cpe:2.3:o:{vendor_product[2:]}:{v}:*:*:*:*:*:*:*"
     return f"cpe:2.3:a:{vendor_product}:{v}:*:*:*:*:*:*:*"
 
 
@@ -69,15 +81,18 @@ def parse_cves(payload: dict) -> list[Vuln]:
     for entry in payload.get("vulnerabilities") or []:
         cve = entry["cve"]
         metrics = cve.get("metrics") or {}
-        score, vector = None, ""
+        best: tuple[float, int, str] | None = None  # (baseScore, prefer_v3, vectorString)
         for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30"):
             for m in metrics.get(key) or []:
                 data = m.get("cvssData") or {}
                 s = data.get("baseScore")
+                vec = str(data.get("vectorString") or "")
                 if s is not None:
-                    score = max(score or 0.0, float(s))
-                if not vector.startswith("CVSS:3") and data.get("vectorString"):
-                    vector = data["vectorString"]
+                    cand = (float(s), 1 if vec.startswith("CVSS:3") else 0, vec)
+                    if best is None or cand[:2] > best[:2]:
+                        best = cand
+        score = best[0] if best else None
+        vector = best[2] if best else ""
         desc = next((d["value"] for d in cve.get("descriptions") or [] if d.get("lang") == "en"), "")
         out.append(Vuln(id=cve["id"], summary=desc[:300], cvss=score, vector=vector,
                         url=f"https://nvd.nist.gov/vuln/detail/{cve['id']}"))
@@ -86,11 +101,14 @@ def parse_cves(payload: dict) -> list[Vuln]:
 
 class NvdClient:
     def __init__(self, store: Store, api_key: str | None = None, http: httpx.Client | None = None,
-                 min_interval: float | None = None):
+                 min_interval: float | None = None, max_lookups: int | None = None):
         self.store = store
         headers = {"User-Agent": "bosun/1.0", **({"apiKey": api_key} if api_key else {})}
         self.http = http or httpx.Client(timeout=60, headers=headers)
         self.min_interval = min_interval if min_interval is not None else (0.7 if api_key else 6.5)
+        # Bound live uncached fetches per refresh so unauthenticated 6.5s pacing cannot stall cold scans
+        self.max_lookups = max_lookups if max_lookups is not None else (200 if api_key else 40)
+        self.lookups = 0
         self._last = 0.0
         self.failures = 0
         self.unreadable = False  # the last name NVD would not answer: did it answer in a form Bosun can't read?
@@ -110,15 +128,17 @@ class NvdClient:
 
     def knows(self, cpe: str) -> bool:
         """Did NVD recognise this exact name? It answers 404 for a product or version it has no entry for
-        (often a version string in another format), and that is not "no vulnerabilities"."""
-        cached = self.store.cache_get("nvd", cpe, max_age_hours=24)
+        (often a version string in another format), and that is not "no vulnerabilities". Uses any cached
+        answer (including stale outage fallback) so stale data stays consistent with `cves()`."""
+        cached = self.store.cache_get("nvd", cpe)
         return isinstance(cached, dict) and not cached.get("unknown_cpe")
 
     def _fetch(self, cpe: str) -> dict | None:
         """NVD's answer for one product name, or None. Three tries with growing pauses, and after two names in a
-        row it never answered, no more asking this refresh (otherwise every app would wait out its own pauses)."""
-        if self.failures >= GIVE_UP_AFTER:
+        row it never answered (or the per-refresh uncached fetch budget is reached), stop asking this refresh."""
+        if self.failures >= GIVE_UP_AFTER or self.lookups >= self.max_lookups:
             return None
+        self.lookups += 1
         data = self._ask(cpe)
         if data is None:
             self.failures += 1
@@ -158,32 +178,35 @@ class NvdClient:
         return None
 
     def enrich(self, items: Iterable[Item]) -> list[Item]:
-        out = []
-        for it in items:
+        # Prioritize OS and security-critical items first so any per-refresh lookup budget covers them first
+        ordered = list(items)
+        by_key: dict[str, Item] = {}
+        priority = sorted(ordered, key=lambda it: (0 if it.source == Source.MACOS else 1, it.key))
+        for it in priority:
             vp = cpe_for(it)
             installed, available = _lookup_version(it, it.installed), _lookup_version(it, it.available)
             if not vp or not is_known(installed):
-                out.append(it)
+                by_key[it.key] = it
                 continue
             before = self.cves(cpe_name(vp, installed))
             after = self.cves(cpe_name(vp, available)) if available and is_known(available) else []
             if before is None:
-                out.append(it.with_(reasons=(*it.reasons, "NVD lookup failed")))
+                by_key[it.key] = it.with_(reasons=(*it.reasons, "NVD lookup failed"))
                 continue
             if after is None:  # the available version couldn't be looked up: nothing is shown as fixed on a guess
-                out.append(it.with_(vulns_remaining=tuple(before), reasons=(*it.reasons, "NVD lookup failed")))
+                by_key[it.key] = it.with_(vulns_remaining=tuple(before), reasons=(*it.reasons, "NVD lookup failed"))
                 continue
             if available and is_known(available) and before and not self.knows(cpe_name(vp, available)):
                 # NVD has no entry for the new version yet (usual for a fresh release): "nothing listed" for it is
                 # not "everything fixed". What is known stays listed as open.
                 it = it.seen_by("NVD") if self.knows(cpe_name(vp, installed)) else it
-                out.append(it.with_(vulns_remaining=tuple(before)))
+                by_key[it.key] = it.with_(vulns_remaining=tuple(before))
                 continue
             after_ids = {v.id for v in after}
             if self.knows(cpe_name(vp, installed)):
                 it = it.seen_by("NVD")
-            out.append(it.with_(
+            by_key[it.key] = it.with_(
                 vulns_fixed=tuple(v for v in before if v.id not in after_ids),
                 vulns_remaining=tuple(v for v in before if v.id in after_ids),
-            ))
-        return out
+            )
+        return [by_key.get(i.key, i) for i in ordered]

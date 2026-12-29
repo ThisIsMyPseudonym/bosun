@@ -410,3 +410,13 @@ ul.usage { padding-left: 18px; } ul.usage li { margin: 4px 0; }
 }
 
 .signedout { max-width: 560px; margin: 12vh auto; padding: 0 24px; } .signedout h1 { font-size: 22px; }
+
+/* Today workstation security status strip */
+.secstrip { display: flex; flex-wrap: wrap; gap: 8px; margin: -4px 0 14px; }
+.secpill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink-2);
+  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.secpill:hover { border-color: var(--ink-3); color: var(--ink); }
+.secpill.ok { border-color: var(--line); }
+.secpill.warn { background: var(--ochre-tint); border-color: var(--ochre); color: var(--ochre-text); }
+.secpill.bad { background: var(--brick-tint); border-color: var(--brick); color: var(--brick-text); }

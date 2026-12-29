@@ -25,8 +25,10 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import stat
+import tempfile
 import time
 from pathlib import Path, PurePath
 from urllib.parse import quote
@@ -35,8 +37,8 @@ import httpx
 import semantic_version
 from packaging.version import InvalidVersion, Version
 
-from . import autopilot, proc
-from .collectors.mcp import bare, config_files, locate, pinned
+from . import autopilot, machine, proc
+from .collectors.mcp import bare, bare_with_extras, config_files, locate, pinned
 
 log = logging.getLogger(__name__)
 
@@ -152,7 +154,7 @@ def pin_args(command: str, args: list[str], version: str) -> list[str] | None:
     if not found:
         return None
     eco, i, how = found
-    name = bare(args[i])
+    name = bare_with_extras(args[i]) if eco == "PyPI" else bare(args[i])
     # npm specs take @version; uvx takes pkg@version positionally and pkg==version after --from
     args = list(args)
     args[i] = f"{name}=={version}" if eco == "PyPI" and how == "flag" else f"{name}@{version}"
@@ -182,9 +184,30 @@ KEEP_BACKUPS = 5  # per config file: the newest few copies of what it was before
 
 
 def _backup(path: Path, done: set[str]) -> None:
-    """Once per run and file, so the copy is what the file was before Bosun touched it."""
+    """Once per run and file, create a `0600` backup atomically via `O_CREAT | O_EXCL | O_NOFOLLOW` so there is
+    never a permissive permission window or symlink/same-second collision."""
     if str(path) not in done:
-        shutil.copy2(path, path.with_name(f"{path.name}.bosun-backup-{time.strftime('%Y%m%d-%H%M%S')}"))
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        raw = path.read_bytes()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        for attempt in range(8):
+            suffix = "" if attempt == 0 else f"-{secrets.token_hex(3)}"
+            dst = path.with_name(f"{path.name}.bosun-backup-{stamp}{suffix}")
+            try:
+                fd = os.open(dst, flags, 0o600)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise PinError(f"could not create backup file beside {path.name}")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            dst.unlink(missing_ok=True)
+            raise
         done.add(str(path))
         _trim_backups(path)
 
@@ -192,7 +215,7 @@ def _backup(path: Path, done: set[str]) -> None:
 def _trim_backups(path: Path) -> None:
     """Keep the newest KEEP_BACKUPS copies of this file. It goes by the exact name Bosun gives them (this file's
     name, then .bosun-backup-, then a date and time): a person's own file never matches, even one that looks alike."""
-    own = re.compile(rf"{re.escape(path.name)}\.bosun-backup-\d{{8}}-\d{{6}}")
+    own = re.compile(rf"{re.escape(path.name)}\.bosun-backup-\d{{8}}-\d{{6}}(?:-[0-9a-f]+)?")
     try:
         copies = sorted(p for p in path.parent.iterdir() if own.fullmatch(p.name) and p.is_file() and not p.is_symlink())
         for old in copies[:-KEEP_BACKUPS]:  # the date sorts as text
@@ -202,14 +225,21 @@ def _trim_backups(path: Path) -> None:
 
 
 def _write_json(path: Path, data: dict) -> None:
-    """Replace the file, keeping its permissions: these configs hold API keys and are often 0600."""
-    tmp = path.with_name(path.name + ".bosun-tmp")
+    """Replace the file atomically via `mkstemp` + `fchmod`, keeping its permissions (0600 by default)."""
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    os.chmod(tmp, mode)  # an existing tmp file, or the umask, may have changed it
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.bosun-", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        if not machine.IS_WINDOWS:
+            os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def claude_bin() -> str | None:

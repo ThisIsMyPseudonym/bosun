@@ -119,8 +119,15 @@ def parse_npm_outdated(text: str) -> list[Item]:
     if not text.strip():
         return []
     data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("npm outdated returned unexpected JSON")
+    if isinstance(data.get("error"), dict):
+        err = data["error"]
+        raise RuntimeError(f"npm outdated failed: {err.get('summary') or err.get('code') or 'error'}")
     items = []
     for name, info in sorted(data.items()):
+        if not isinstance(info, dict):
+            continue
         current, latest = info.get("current"), info.get("latest")
         if not current or not is_newer(latest, current):
             continue
@@ -133,11 +140,14 @@ def parse_npm_outdated(text: str) -> list[Item]:
 def collect_npm_global(_: Settings) -> list[Item]:
     # npm exits 1 when anything is outdated; that's expected
     r = proc.run([machine.NPM, "outdated", "-g", "--json"], timeout=300)
+    if r.returncode == 127 or (r.returncode != 0 and not r.stdout.strip() and "not found" in r.stderr.lower()):
+        return []  # npm is optional
+    if r.returncode not in (0, 1):
+        raise RuntimeError(f"npm outdated failed (exit {r.returncode}): {(r.stderr or r.stdout)[:300]}")
     try:
         return parse_npm_outdated(r.stdout)
-    except json.JSONDecodeError:
-        log.warning("npm outdated returned non-JSON: %s", r.stdout[:200])
-        return []
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"npm outdated returned non-JSON: {r.stdout[:200]}") from exc
 
 
 # --- pip (global interpreter) ------------------------------------------------------

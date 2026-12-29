@@ -112,9 +112,12 @@ running, the server starts it the way the app icon does.
   command, its output, and its triage verdict for one run), `get_triage`, `get_runbook`, `triage_settings`,
   `list_jobs`, `list_fixes`, `llm_usage`, `query` (read-only SQL, see Ask the database), `agent_prompt`,
   `list_recipes` (what Bosun's terminal can run for an item or a failed run; only you can start one).
-- *Act:* `refresh`, `recheck_project`, `upgrade`, `pin_mcp`, `start_fix`, `explain_item`, `cancel_job`,
-  `discard_fix`, `set_pref`, `set_view`, `set_notify`. Each answers at once with the id of its run;
-  `wait_run` follows it until the work it started has finished.
+- *Act:* `refresh` (read-only scan without auto-upgrade or side effects when `install` is off),
+  `recheck_project`, `explain_item`, `set_view`, `watch_app`, `check_app`. Mutating actions (`upgrade`,
+  `pin_mcp`, `start_fix`, `discard_fix`, `cancel_job`) are off by default for external agents until you turn
+  on the **install** switch under **AI usage → Agents** (likewise `system` and `external`). `set_pref` and
+  `set_notify` are always user-only in the dashboard. Each mutating call answers at once with the id of its
+  run; `wait_run` follows it until the work it started has finished.
 - *Documents:* `bosun://data-model` (every view and column `query` can read) and `bosun://runbook/<topic>`,
   short troubleshooting notes for the usual failures ([`runbooks/`](runbooks/)).
 

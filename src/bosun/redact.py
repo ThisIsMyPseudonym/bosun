@@ -34,11 +34,21 @@ _TOKENS = [
     r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b",  # Telegram bot
     r"secret_[A-Za-z0-9]{43}", r"ntn_[A-Za-z0-9]{40,}",  # Notion
     r"lin_api_[A-Za-z0-9]{40}",  # Linear
+    r"ya29\.[A-Za-z0-9._-]{20,}",  # Google OAuth
+    r"xai-[A-Za-z0-9_-]{20,}",  # xAI
+    r"gsk_[A-Za-z0-9_-]{20,}",  # Groq
+    r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{16,}",  # Slack webhook
+    r"\bsig=[A-Za-z0-9%+/=]{20,}",  # Azure SAS signature
+    r"\bSignature=[0-9a-f]{40,}",  # AWS SigV4 signature
     r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",  # JWT
     r"bsn_(?:at|rk|tt|tr)_[A-Za-z0-9_-]{20,}",  # Bosun per-turn assistant/triage MCP tokens and reply keys
 ]
 _TOKEN_RE = re.compile("|".join(f"(?:{p})" for p in _TOKENS))
-_PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z ]*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----.*?"
+    r"(?:-----END [A-Z ]*(?:PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|\Z)",
+    re.S,
+)
 # user:password@, :password@ (redis), and a bare token as the user (https://<PAT>@dev.azure.com)
 # (the lookbehinds here and in _KV_RE make a match start only at the start of a word: without them a long run of
 # letters is rescanned from every position, and one 500 KB line of output takes minutes)
@@ -145,13 +155,40 @@ def argv(args: Iterable[str], max_arg: int = 300) -> list[str]:
     return out
 
 
+def _redact_secret_value(x: Any) -> Any:
+    """Mask every scalar (including numeric PINs/passwords) and recursively mask nested containers inside a
+    secret-bearing field."""
+    if x is None or isinstance(x, bool):
+        return x
+    if isinstance(x, str):
+        return MASK if x else x
+    if isinstance(x, (int, float)):
+        return MASK
+    if isinstance(x, dict):
+        return {k: _redact_secret_value(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_redact_secret_value(el) for el in x]
+    return MASK
+
+
+_NON_SECRET_METRIC = re.compile(r"^(?:[a-z0-9_.-]*[_-])?tokens$", re.I)
+
+
+def _is_secret_field(key: Any, val: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    # Preserve numeric LLM token counts (input_tokens, output_tokens, cache_read_tokens, tokens, etc.)
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and _NON_SECRET_METRIC.fullmatch(key):
+        return False
+    return bool(re.fullmatch(_SECRET_NAME, key, re.I))
+
+
 def value(v: Any) -> Any:
     """Recursively redact strings inside JSON-like data; keys that name a secret get their value masked."""
     if isinstance(v, str):
         return text(v)
     if isinstance(v, dict):
-        return {k: (MASK if isinstance(k, str) and re.fullmatch(_SECRET_NAME, k, re.I) and isinstance(x, str) and x
-                    else value(x)) for k, x in v.items()}
+        return {k: (_redact_secret_value(x) if _is_secret_field(k, x) else value(x)) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [value(x) for x in v]
     return v

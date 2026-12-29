@@ -30,7 +30,7 @@ MAX_LIMIT = 5000
 MAX_SQL_CHARS = 4000
 TIME_LIMIT_S = 2.0
 MAX_BYTES = 5_000_000  # of result text and blobs; a few rows of span attributes can be large
-MAX_VALUE_BYTES = 10_000_000  # one string or blob SQLite may build (zeroblob(), printf('%.*c'), group_concat)
+MAX_VALUE_BYTES = MAX_BYTES  # no single cell may exceed the total result cap
 
 VIEWS = ("v_current_items", "v_item_history", "v_open_vulns", "v_failures", "v_triage", "v_llm_spend", "v_ai_spend",
          "v_actions", "v_automations", "v_automation_firings")
@@ -160,10 +160,12 @@ def run(db_path: Path, sql: str, limit: int = DEFAULT_LIMIT, time_limit: float =
         rows: list[list[Any]] = []
         size, truncated = 0, False
         for row in cur:
-            if len(rows) >= limit or size > MAX_BYTES:
+            row_bytes = sum(len(v.encode("utf-8")) if isinstance(v, str) else len(v)
+                            for v in row if isinstance(v, (str, bytes)))
+            if len(rows) >= limit or size + row_bytes > MAX_BYTES:
                 truncated = True
                 break
-            size += sum(len(v) for v in row if isinstance(v, (str, bytes)))
+            size += row_bytes
             rows.append([_plain(v) for v in row])
     except sqlite3.Warning as exc:  # "You can only execute one statement at a time"
         raise QueryError(str(exc)) from None

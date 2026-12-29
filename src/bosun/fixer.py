@@ -26,7 +26,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
-from . import machine, proc, trace
+from . import machine, proc, redact, trace
 from .config import Settings
 from .models import Item, Source
 from .providers import accounts, catalog, contract, jail, router, routing, run as ai_run
@@ -51,19 +51,90 @@ ECOSYSTEM_BASH = {
     "docker": [],  # base-image bumps are file edits; no docker builds from the fixer
 }
 # Removing malware: nothing that runs a package's install script or imports installed code. Lockfile work only.
+# Poetry is intentionally excluded because `poetry lock` can build Python sdists during dependency resolution.
 MALWARE_BASH = {
     "npm": ["npm install --ignore-scripts *", "npm install --package-lock-only *", "npm ci --ignore-scripts *",
             "npm ls *", "npm explain *", "pnpm install --ignore-scripts *", "pnpm install --lockfile-only *",
             "pnpm why *", "yarn install --mode=skip-build *", "yarn why *", "bun install --ignore-scripts *"],
-    "PyPI": ["uv lock *", "uv tree *", "poetry lock *", "poetry show *"],
+    "PyPI": ["uv lock *", "uv tree *"],
     "docker": [],
 }
+# Flags that could re-enable install scripts during malware removal even when env vars disable them
+_MALWARE_DISALLOWED_BASH = [
+    "Bash(*--no-ignore-script*)",
+    "Bash(*--ignore-scripts=false*)",
+    "Bash(*--ignore-scripts=0*)",
+    "Bash(*--ignore-scripts false*)",
+    "Bash(*--ignore-scripts 0*)",
+    "Bash(*--foreground-script*)",
+    "Bash(*--no-binary*)",
+    "Bash(*--script-shell*)",
+    "Bash(*--userconfig*)",
+    "Bash(*--globalconfig*)",
+]
 # Where each ecosystem's packages come from: all the sandbox lets commands reach.
 REGISTRY_HOSTS = {"npm": ["registry.npmjs.org", "registry.yarnpkg.com"], "PyPI": ["pypi.org", "files.pythonhosted.org"]}
-# Credentials a package's install script or a test would love to read. Commands in the sandbox can't.
-SECRET_PATHS = ["~/.ssh", "~/.aws", "~/.azure", "~/.gnupg", "~/.kube", "~/.docker", "~/.netrc", "~/.npmrc", "~/.pypirc",
-                "~/.git-credentials", "~/.config/git/credentials", "~/.config/gh", "~/.config/gcloud", "~/.claude",
-                "~/.claude.json", "~/Library/Keychains"]
+# Credentials, browser stores, AI tool configs, and shell histories a package's install script or a test would
+# love to read (standard macOS infostealer targets). Commands in the sandbox cannot read any of these.
+SECRET_PATHS = [
+    "~/.ssh", "~/.aws", "~/.azure", "~/.gnupg", "~/.kube", "~/.docker", "~/.netrc", "~/.npmrc", "~/.pypirc",
+    "~/.git-credentials", "~/.config/git/credentials", "~/.config/gh", "~/.config/gcloud", "~/.claude",
+    "~/.claude.json", "~/Library/Keychains",
+    # macOS browsers, password managers, chat/mail, and AI desktop apps
+    "~/Library/Application Support/Google/Chrome",
+    "~/Library/Application Support/Chromium",
+    "~/Library/Application Support/BraveSoftware",
+    "~/Library/Application Support/Microsoft Edge",
+    "~/Library/Application Support/Arc",
+    "~/Library/Application Support/Vivaldi",
+    "~/Library/Application Support/com.operasoftware.Opera",
+    "~/Library/Application Support/Firefox",
+    "~/Library/Safari",
+    "~/Library/Cookies",
+    "~/Library/Application Support/1Password",
+    "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+    "~/Library/Application Support/Slack",
+    "~/Library/Application Support/Telegram Desktop",
+    "~/Library/Application Support/Claude",
+    "~/Library/Application Support/Cursor",
+    "~/Library/Application Support/Code",
+    "~/Library/Application Support/Exodus",
+    "~/Library/Application Support/Ledger Live",
+    "~/Library/Application Support/Electrum",
+    "~/Library/Messages",
+    "~/Library/Mail",
+    # Shell histories, startup profiles, developer, crypto & AI CLI credentials
+    "~/.zsh_history", "~/.bash_history", "~/.local/share/fish/fish_history",
+    "~/.zshrc", "~/.zprofile", "~/.bashrc", "~/.profile",
+    "~/.config/op", "~/.config/stripe", "~/.config/vercel", "~/.config/supabase", "~/.config/sops",
+    "~/.config/pip", "~/.config/uv", "~/.cursor", "~/.codex", "~/.windsurf", "~/.gemini",
+    "~/.cargo/credentials.toml", "~/.gem/credentials", "~/.terraform.d", "~/.vault-token",
+    "~/.electrum", "~/.solana", "~/.ethereum",
+    "~/.pgpass", "~/.my.cnf",
+]
+# Automation/CI/editor-hook directory segments & filenames a dependency bump must never silently modify
+_SENSITIVE_DIRS = frozenset({".github", ".circleci", ".husky", ".vscode", ".claude", ".cursor"})
+_SENSITIVE_FILES = frozenset({
+    ".gitlab-ci.yml", ".mcp.json", ".npmrc", ".pypirc", ".gitmodules", ".envrc",
+    ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "pnpmfile.cjs", ".bunfig.toml", "bunfig.toml",
+})
+_LIFECYCLE_SCRIPT_RE = re.compile(
+    r'^[+-]\s*"(?:scripts|preinstall|install|postinstall|prepare|prepublish|prepublishOnly|prepack|postpack)"\s*:',
+    re.I,
+)
+# Safe host environment allowlist for sandboxed fix runs (strips AWS_*, GH_TOKEN, NPM_TOKEN, DB URLs, etc.).
+# Proxy vars with embedded userinfo (`http://user:pass@proxy`) are stripped in `fixer_env`.
+# Claude's own auth vars are kept only with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so Claude strips them from
+# every child Bash/package-manager subprocess it spawns.
+_SAFE_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TEMP", "TMP", "TERM", "TZ",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "NVM_DIR", "VOLTA_HOME", "ASDF_DIR", "MISE_DATA_DIR",
+    "SYSTEMROOT", "COMSPEC", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "PATHEXT",
+})
+_SAFE_ENV_PREFIXES = ("LC_", "XDG_", "CLAUDE_", "ANTHROPIC_")
+_PROXY_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"})
 MIN_CLAUDE_VERSION = (2, 1, 0)  # supports --restricted, --permission-prompts none, and --settings sandbox
 _VER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _SLUG = re.compile(r"[^a-z0-9.-]+")
@@ -122,9 +193,10 @@ def claude_version_error(claude: str) -> str:
     return ""
 
 
-def patterns(items: list[Item]) -> list[str]:
-    """What these items' fix may run. One malicious package in the group puts the whole run on the strict list."""
-    table = MALWARE_BASH if any(i.malicious for i in items) else ECOSYSTEM_BASH
+def patterns(items: list[Item], *, malware: bool | None = None) -> list[str]:
+    """What these items' fix may run. One malicious package in the group (or worktree) puts the run on the strict list."""
+    is_mal = any(i.malicious for i in items) if malware is None else malware
+    table = MALWARE_BASH if is_mal else ECOSYSTEM_BASH
     return sorted({p for i in items for p in table.get(i.ecosystem, [])})
 
 
@@ -132,33 +204,122 @@ def sandbox_available() -> bool:
     """Claude Code can confine the commands it runs with the OS's own sandbox: Seatbelt on macOS, bubblewrap on
     Linux (which needs bwrap and socat installed). Not on Windows."""
     if machine.IS_MAC:
-        return True
+        return Path("/usr/bin/sandbox-exec").is_file()
     return machine.IS_LINUX and bool(shutil.which("bwrap")) and bool(shutil.which("socat"))
 
 
-def sandbox_settings(worktree: Path, cache: Path, items: list[Item], data_dir: Path) -> dict:
+def sandbox_settings(worktree: Path, cache: Path, items: list[Item], data_dir: Path,
+                     deny_extra: list[str] | None = None) -> dict:
     """Settings for `claude --settings`: commands write only inside the worktree and a throwaway cache, reach only
     the package registries, and cannot read credentials or Bosun's data directory. This is what contains a
     dependency's install script or a prompt-injected agent; the allow-list of commands alone does not, since
     running tests is running code."""
     extra = [h.strip() for h in os.environ.get("BOSUN_FIX_ALLOW_HOSTS", "").split(",") if h.strip()]
     hosts = sorted({h for i in items for h in REGISTRY_HOSTS.get(i.ecosystem, [])} | set(extra))
+    # Also deny ~/Desktop, ~/Documents, ~/Downloads unless the worktree itself lives inside one of them
+    user_docs = []
+    wt_resolved = worktree.resolve()
+    for p in ("~/Desktop", "~/Documents", "~/Downloads"):
+        expanded = Path(p).expanduser().resolve()
+        if not wt_resolved.is_relative_to(expanded):
+            user_docs.append(p)
+    deny = [*SECRET_PATHS, *user_docs, str(data_dir), *(deny_extra or ())]
     return {"sandbox": {
         "enabled": True,
         "allowUnsandboxedCommands": False,  # no "retry outside the sandbox"
         "network": {"allowedDomains": hosts},
         "filesystem": {"allowWrite": [str(worktree), str(cache)],
-                       "denyRead": [*SECRET_PATHS, str(data_dir)]},
+                       "denyRead": deny},
     }}
 
 
 def cache_env(cache: Path) -> dict[str, str]:
-    """Package-manager caches inside the sandbox's writable area: the shared ones in your home stay read-only, so
-    nothing a hostile package writes can wait there for your next install."""
-    return {"npm_config_cache": str(cache / "npm"), "npm_config_update_notifier": "false",
-            "npm_config_store_dir": str(cache / "pnpm"), "YARN_CACHE_FOLDER": str(cache / "yarn"),
-            "BUN_INSTALL_CACHE_DIR": str(cache / "bun"), "UV_CACHE_DIR": str(cache / "uv"),
-            "PIP_CACHE_DIR": str(cache / "pip"), "POETRY_CACHE_DIR": str(cache / "poetry")}
+    """Package-manager caches inside the sandbox's writable area: shared caches stay read-only."""
+    return {
+        "npm_config_cache": str(cache / "npm"), "npm_config_update_notifier": "false",
+        "npm_config_store_dir": str(cache / "pnpm"), "YARN_CACHE_FOLDER": str(cache / "yarn"),
+        "BUN_INSTALL_CACHE_DIR": str(cache / "bun"), "UV_CACHE_DIR": str(cache / "uv"),
+        "PIP_CACHE_DIR": str(cache / "pip"), "POETRY_CACHE_DIR": str(cache / "poetry"),
+    }
+
+
+def fixer_env(cache: Path, malware: bool = False) -> proc.CleanEnv:
+    """Scrubbed environment for sandboxed fix runs: strips host cloud/GitHub/package tokens and proxy
+    credentials, sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so Claude Code strips its own API/OAuth tokens from
+    every Bash subprocess it starts, points caches into `cache`, and in malware mode disables install scripts
+    and Python source builds."""
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _PROXY_KEYS and "@" in v:
+            continue  # drop proxy URLs carrying embedded credentials
+        if k in _SAFE_ENV_KEYS or k.startswith(_SAFE_ENV_PREFIXES):
+            clean[k] = v
+    out = proc.CleanEnv({
+        **clean,
+        **cache_env(cache),
+        "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1",
+    })
+    if malware:
+        out.update({
+            "npm_config_ignore_scripts": "true",
+            "NPM_CONFIG_IGNORE_SCRIPTS": "true",
+            "PNPM_IGNORE_SCRIPTS": "true",
+            "YARN_ENABLE_SCRIPTS": "false",
+            "UV_NO_BUILD": "1",
+            "PIP_ONLY_BINARY": ":all:",
+        })
+    return out
+
+
+def suspicious_changed_files(paths: list[str]) -> list[str]:
+    """Return any staged file paths touching CI workflows, editor hooks, MCP configs, or auth files at any depth."""
+    hits = []
+    for raw in paths:
+        if not raw:
+            continue
+        norm = raw.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.lstrip("/")
+        parts = [p.lower() for p in norm.split("/") if p]
+        if not parts:
+            continue
+        if any(seg in _SENSITIVE_DIRS for seg in parts[:-1]) or parts[-1] in _SENSITIVE_FILES:
+            hits.append(norm)
+    return hits
+
+
+def package_json_scripts_modified(diff_text: str) -> bool:
+    """True if a unified diff on package.json adds or alters any `"scripts"` or lifecycle hook entry."""
+    for line in (diff_text or "").splitlines():
+        if line.startswith(("+++", "---", "@@")):
+            continue
+        if line.startswith(("+", "-")) and _LIFECYCLE_SCRIPT_RE.match(line):
+            return True
+    return False
+
+
+def package_json_scripts_changed(before_text: str | None, after_text: str | None) -> bool:
+    """Parse before/after package.json blobs and fail closed if `scripts` changed or JSON is unreadable.
+    Catches minified single-line JSON and edits to `build`/`test`/`pretest`/`postinstall` alike."""
+    if after_text is None:
+        return False  # deleted package.json
+    try:
+        after_obj = json.loads(after_text)
+    except ValueError:
+        return True  # fail closed on unparseable staged package.json
+    if not isinstance(after_obj, dict):
+        return True
+    after_scripts = after_obj.get("scripts")
+    if before_text is None:
+        return bool(after_scripts)
+    try:
+        before_obj = json.loads(before_text)
+    except ValueError:
+        return True
+    if not isinstance(before_obj, dict):
+        return True
+    return before_obj.get("scripts") != after_scripts
 
 
 def _task(item: Item) -> str:
@@ -179,9 +340,10 @@ def _task(item: Item) -> str:
             f"(fixes: {vulns}). {how} Use the project's own package manager so the lockfile stays consistent.")
 
 
-def fix_prompt(items: list[Item], subdir: str) -> str:
-    allowed = [p.removesuffix(" *") for p in patterns(items)]
-    malware = any(i.malicious for i in items)
+def fix_prompt(items: list[Item], subdir: str, *, malware: bool | None = None) -> str:
+    is_mal = any(i.malicious for i in items) if malware is None else malware
+    allowed = [p.removesuffix(" *") for p in patterns(items, malware=is_mal)]
+    malware = is_mal
     if len(items) == 1:
         header, tasks = "You are fixing one vulnerable dependency", f"Task: {_task(items[0])}"
     else:
@@ -211,11 +373,13 @@ def fix_prompt(items: list[Item], subdir: str) -> str:
 
 
 def claude_fix_argv(claude: str, items: list[Item], model: str, budget_usd: float,
-                    settings: dict | None = None) -> list[str]:
-    bash = [f"Bash({p})" for p in patterns(items)]
+                    settings: dict | None = None, *, malware: bool | None = None) -> list[str]:
+    is_mal = any(i.malicious for i in items) if malware is None else malware
+    bash = [f"Bash({p})" for p in patterns(items, malware=is_mal)]
     return [claude, "-p", "--output-format", "json", "--json-schema", _schema(),
             "--restricted", "--tools", ",".join([*READ_TOOLS, "Bash"] if bash else READ_TOOLS),
             "--allowedTools", ",".join([*READ_TOOLS, *bash]),
+            *(["--disallowedTools", ",".join(_MALWARE_DISALLOWED_BASH)] if is_mal and bash else []),
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--strict-mcp-config", "--no-session-persistence",
             *(["--settings", json.dumps(settings, separators=(",", ":"))] if settings else []),
@@ -370,23 +534,25 @@ class Fixer:
         return login, ""
 
     def _run_pass(self, login: accounts.Login, fix_id: int, first: Item, rel: str, group: list[Item],
-                  wt: Path, cache: Path, remaining: float) -> tuple[FixReport | None, float, list[str], str | None]:
+                  wt: Path, cache: Path, remaining: float, *, base: str = "", malware: bool = False) -> tuple[FixReport | None, float, list[str], str | None]:
         cwd = wt / rel if rel else wt
-        settings = sandbox_settings(wt, cache, group, self.settings.data_dir)
+        deny_extra = [base] if base else None
+        settings = sandbox_settings(wt, cache, group, self.settings.data_dir, deny_extra=deny_extra)
+        env = fixer_env(cache, malware=malware)
         item_key = group[0].key if len(group) == 1 else ""
         if login.provider == "claude":
             model = catalog.models_for("claude", "strong", self.settings)
-            fix_argv = claude_fix_argv(login.binary, group, model, remaining, settings)
+            fix_argv = claude_fix_argv(login.binary, group, model, remaining, settings, malware=malware)
             res = ai_run.run_claude_fix(
-                self.store, login, fix_argv, model=model, schema=FixReport, prompt=fix_prompt(group, rel), cwd=cwd,
-                env=cache_env(cache), timeout=1800, item_key=item_key, project=first.project or "",
+                self.store, login, fix_argv, model=model, schema=FixReport, prompt=fix_prompt(group, rel, malware=malware), cwd=cwd,
+                env=env, timeout=1800, item_key=item_key, project=first.project or "",
                 sandboxed=True, fix=fix_id, items=[i.key for i in group], subdir=rel)
             err = None if res.report else f"[{rel or '.'}] {(res.result.stderr or res.result.stdout)[-800:]}"
             return res.report, float(res.cost_usd), list(res.denied), err
         model = catalog.models_for(login.provider, "strong", self.settings)
         res = ai_run.run_jailed_fix(
-            self.store, login, model=model, schema=FixReport, prompt=fix_prompt(group, rel), cwd=cwd, cache=cache,
-            sandbox_settings=settings, env=cache_env(cache), timeout=1800, item_key=item_key,
+            self.store, login, model=model, schema=FixReport, prompt=fix_prompt(group, rel, malware=malware), cwd=cwd, cache=cache,
+            sandbox_settings=settings, env=env, timeout=1800, item_key=item_key,
             project=first.project or "", fix=fix_id, items=[i.key for i in group], subdir=rel)
         err = None if res.report else f"[{rel or '.'}] {(res.error or res.result.stderr or res.result.stdout)[-800:]}"
         return res.report, float(res.cost_usd), list(res.denied), err
@@ -487,7 +653,9 @@ class Fixer:
                 if login.provider == "claude" and remaining <= 0:
                     errors.append(f"[{rel or '.'}] per-fix budget (${self.budget:.2f}) is used up")
                     break
-                report, spent, den, pass_err = self._run_pass(login, fix_id, first, rel, group, wt, cache, remaining)
+                report, spent, den, pass_err = self._run_pass(
+                    login, fix_id, first, rel, group, wt, cache, remaining,
+                    base=base, malware=any(i.malicious for i in items))
                 costs.append(spent)
                 remaining = round(remaining - spent, 6)
                 denied += den
@@ -510,14 +678,62 @@ class Fixer:
         commit = ""
         label = catalog.CATALOG[login.provider].label
         if changed:
-            wt_git(wt, gitdir, "add", "-A")
-            staged = wt_git(wt, gitdir, "diff", "--cached", "--raw", "--no-abbrev", "--ignore-submodules=none").stdout.splitlines()
+            add_res = wt_git(wt, gitdir, "add", "-A")
+            if not add_res.ok:
+                self.store.update_fix(fix_id, status="failed", result={
+                    "report": report.model_dump() if report else None, "cost_usd": round(sum(costs), 4),
+                    "denied": denied, "sandboxed": True,
+                    "error": f"could not stage changes before inspection: {add_res.stderr[:300]}"})
+                return
+            staged_res = wt_git(wt, gitdir, "diff", "--cached", "--raw", "--no-abbrev", "--ignore-submodules=none")
+            if not staged_res.ok:
+                self.store.update_fix(fix_id, status="failed", result={
+                    "report": report.model_dump() if report else None, "cost_usd": round(sum(costs), 4),
+                    "denied": denied, "sandboxed": True,
+                    "error": f"could not inspect staged changes: {staged_res.stderr[:300]}"})
+                return
+            staged = staged_res.stdout.splitlines()
             if any(line.split()[1:2] == ["160000"] for line in staged):  # a submodule added or re-pointed
                 self.store.update_fix(fix_id, status="failed", result={
                     "report": report.model_dump() if report else None, "cost_usd": round(sum(costs), 4),
                     "denied": denied, "sandboxed": True, "provider": login.provider, "account": login.id,
                     "error": "the run added or changed a submodule, so nothing was committed"})
                 return
+            # -z avoids git C-style quoting of non-ASCII filenames (e.g. .github/workflows/é.yml)
+            names_res = wt_git(wt, gitdir, "diff", "--cached", "--name-only", "-z")
+            if not names_res.ok:
+                self.store.update_fix(fix_id, status="failed", result={
+                    "report": report.model_dump() if report else None, "cost_usd": round(sum(costs), 4),
+                    "denied": denied, "sandboxed": True,
+                    "error": f"could not list staged files: {names_res.stderr[:300]}"})
+                return
+            staged_names = [p for p in names_res.stdout.split("\x00") if p]
+            bad_files = suspicious_changed_files(staged_names)
+            if bad_files:
+                self.store.update_fix(fix_id, status="failed", result={
+                    "report": report.model_dump() if report else None, "cost_usd": round(sum(costs), 4),
+                    "denied": denied, "sandboxed": True,
+                    "error": "the run modified sensitive CI/hook/config files, so nothing was committed: "
+                             f"{', '.join(bad_files[:5])}"})
+                return
+            pkg_jsons = [p for p in staged_names if p.rsplit("/", 1)[-1].lower() == "package.json"]
+            if pkg_jsons:
+                scripts_changed = False
+                for p in pkg_jsons:
+                    before_r = wt_git(wt, gitdir, "show", f"HEAD:{p}")
+                    after_r = wt_git(wt, gitdir, "show", f":{p}")
+                    if not after_r.ok:
+                        continue  # deleted
+                    before_txt = before_r.stdout if before_r.ok else None
+                    if package_json_scripts_changed(before_txt, after_r.stdout):
+                        scripts_changed = True
+                        break
+                if scripts_changed:
+                    self.store.update_fix(fix_id, status="failed", result={
+                        "report": report.model_dump() if report else None, "cost_usd": round(sum(costs), 4),
+                        "denied": denied, "sandboxed": True, "provider": login.provider, "account": login.id,
+                        "error": "the run modified package.json scripts/lifecycle hooks, so nothing was committed"})
+                    return
             title = (f"fix(deps): remove malicious {first.package_id}" if len(items) == 1 and first.malicious
                      else f"fix(deps): {first.package_id} {first.installed} -> {first.available}" if len(items) == 1
                      else f"fix(deps): upgrade {len(items)} vulnerable dependencies")
@@ -562,20 +778,20 @@ class Fixer:
         if not fix.get("worktree"):
             raise ValueError("Unknown fix")
         wt, gitdir = fix["worktree"], (fix.get("result") or {}).get("gitdir")
-        # a fix from before Bosun recorded the git folder: only its own branch is deleted, wherever .git points
-        common = (wt_git(wt, gitdir, "rev-parse", "--path-format=absolute", "--git-common-dir") if gitdir
-                  else git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir")).stdout.strip()
-        repo = str(Path(common).parent) if common else None
-        if repo and gitdir:
+        if gitdir:
+            common = wt_git(wt, gitdir, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+            repo = str(Path(common).parent) if common else None
             # nothing is written into the worktree (a link the run left there would be followed): it is deleted
             # without following links, then git forgets it, whatever its .git file now says
             if Path(wt).is_dir() and not Path(wt).is_symlink():
                 shutil.rmtree(wt, ignore_errors=True)
-            git(repo, "worktree", "prune")
-            git(repo, "branch", "-D", fix["branch"])
-        elif repo:
-            git(repo, "worktree", "remove", "--force", wt)
-            git(repo, "branch", "-D", fix["branch"])
+            if repo:
+                git(repo, "worktree", "prune")
+                git(repo, "branch", "-D", fix["branch"])
+        else:
+            # Legacy fix without recorded gitdir: never invoke git inside an untrusted worktree; remove folder safely.
+            if Path(wt).is_dir() and not Path(wt).is_symlink():
+                shutil.rmtree(wt, ignore_errors=True)
         self.store.update_fix(fix_id, status="discarded")
 
     def create_pr(self, fix_id: int) -> str:
@@ -593,9 +809,11 @@ class Fixer:
         report = result.get("report") or {}
         provider = result.get("provider") or "claude"
         label = catalog.CATALOG.get(provider, catalog.CATALOG["claude"]).label
-        body = (f"{report.get('summary', '')}\n\nTests: {report.get('tests', 'n/a')}\n\n"
-                + "".join(f"- [ ] {f}\n" for f in report.get("follow_ups", []))
-                + f"\nOpened from Bosun; changes made by {label} in a sandboxed worktree.")
+        body = redact.text(
+            f"{report.get('summary', '')}\n\nTests: {report.get('tests', 'n/a')}\n\n"
+            + "".join(f"- [ ] {f}\n" for f in report.get("follow_ups", []))
+            + f"\nOpened from Bosun; changes made by {label} in a sandboxed worktree."
+        )
         url = wt_git(wt, gitdir, "config", "--get", "remote.origin.url").stdout.strip()
         title = wt_git(wt, gitdir, "log", "-1", "--format=%s", branch).stdout.strip() or branch
         repo = github_repo(url)

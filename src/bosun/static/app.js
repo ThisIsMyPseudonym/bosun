@@ -5,12 +5,15 @@ const { el, api, plural } = MC;
 const $ = (s) => document.querySelector(s);
 const S = { raw: false, demo: false, prefs: {}, items: [], allItems: [], projects: [], history: [], openKey: null,
             list: { group: "route", sort: "risk" }, find: "", jobs: [], fixes: [], trayOpen: false, dormantOpen: false, showIgnored: false, needsAll: false,
-            autopilot: { on: false, time: null, queued: [] }, relaunch: [], automationOffers: [], notify: { on: true }, agents: { system: false, external: false } };
+            autopilot: { on: false, time: null, queued: [] }, relaunch: [], automationOffers: [], notify: { on: true },
+            agents: { install: false, system: false, external: false },
+            scanners: { shell_history: false, browser_extensions: false } };
 
 // What you said about an item, and whether it is back: worked out by the server (attention.py), never here.
 MC.standing = (i) => i.standing || { state: "", back: "", said: "" };
-// a project you ignored stays out of sight, except for what is being attacked (the server's rule: attention.py)
-const projectIgnored = (st, i) => !!(i.project && (st.prefs[`project:${i.project}`] || {}).ignored) && !(i.kev || i.malicious);
+// a project you ignored stays out of sight, except for what is being attacked or a resurfaced high-risk secret (attention.py)
+const projectIgnored = (st, i) => !!(i.project && (st.prefs[`project:${i.project}`] || {}).ignored)
+  && !(i.kev || i.malicious || (i.source === "secret" && (i.risk || 0) >= 7) || (i.standing && i.standing.back));
 MC.isIgnored = (st, i) => MC.standing(i).state === "ignored" || projectIgnored(st, i);
 
 // `action`: one thing to do about what was just said, e.g. { label: "Undo", act }
@@ -30,7 +33,25 @@ function banner(msg, kind = "error", action = null) {
 
 MC.banner = banner;
 
+let renderDeferred = false;
+function isInteractingWithMain() {
+  const main = $("#main");
+  if (!main) return false;
+  const act = document.activeElement;
+  if (act && main.contains(act) && /^(INPUT|TEXTAREA|SELECT)$/.test(act.tagName) && !act.getAttribute("data-fk")) return true;
+  const sel = window.getSelection && window.getSelection();
+  if (sel && sel.toString().trim() && sel.anchorNode && main.contains(sel.anchorNode)) return true;
+  return false;
+}
+
+function flushDeferredRender() {
+  if (!renderDeferred || isInteractingWithMain()) return;
+  renderDeferred = false;
+  try { MC.render(); } catch (e) { console.error(e); }
+}
+
 MC.render = function render() {
+  renderDeferred = false;
   // in front of you: not put away, and not in an ignored project (unless you asked to see those)
   S.items = S.allItems.filter((i) => !MC.standing(i).state && (S.showIgnored || !projectIgnored(S, i)));
   // put away: acknowledged and snoozed, listed at the foot of their page; ignored, behind "Show N ignored"
@@ -56,17 +77,60 @@ MC.render = function render() {
   }
 };
 
+// Persistent security alerts (developer signer mismatch, quarantined apps): never overwritten by routine banners.
+const secAlerts = new Map();
+const dismissedSecAlerts = new Set();
+const nativeNotified = new Set();
+function renderSecBanner() {
+  const b = $("#sec-banner");
+  if (!b) return;
+  const active = [...secAlerts.entries()].filter(([id]) => !dismissedSecAlerts.has(id));
+  if (!active.length) { b.hidden = true; b.replaceChildren(); return; }
+  b.replaceChildren(...active.map(([id, a]) => el("div", {},
+    a.msg,
+    a.action ? el("button", { class: "link accent", text: a.action.label, onclick: a.action.act }) : null,
+    el("button", { class: "link", text: "Dismiss", onclick: () => { dismissedSecAlerts.add(id); renderSecBanner(); } }))));
+  b.hidden = false;
+}
+function addSecAlert(id, msg, action = null) {
+  secAlerts.set(id, { msg, action });
+  renderSecBanner();
+  if (S.notify.on && !nativeNotified.has(id)) {
+    nativeNotified.add(id);
+    try {
+      window.webkit?.messageHandlers?.bosunNotify?.postMessage({
+        id: `sec:${id}`, title: "Bosun Security Alert", body: msg, hash: "#/pc", urgent: true,
+      });
+    } catch { /* not in Bosun.app */ }
+  }
+}
+
+function syncNativeCompanion() {
+  const h = window.webkit?.messageHandlers?.bosunState;
+  if (!h) return;
+  const open = S.allItems.filter((i) => !MC.standing(i).state && !projectIgnored(S, i));
+  const urgentItems = open.filter((i) => i.lane === "now" || i.lane === "plan");
+  const urgent = urgentItems.length + (S.relaunch || []).length;
+  const exploited = urgentItems.filter((i) => i.kev || i.malicious).length;
+  const stale = !!(S.snapTs && !S.refreshRunning && (Date.now() / 1000 - S.snapTs) > 36 * 3600);
+  const summary = exploited ? `${plural(urgent, "urgent item")} (${exploited} under attack)`
+    : urgent ? `${plural(urgent, "urgent item")} need${urgent === 1 ? "s" : ""} attention`
+    : stale ? "Check overdue"
+    : S.raw ? "All clear" : "Checking…";
+  try { h.postMessage({ urgent, exploited, stale, summary }); } catch { /* ignore */ }
+}
+
 let lastStateSig = "", lastErrKey = "";
-async function load(forceRender = false) {
+async function load(forceRender = false, fromPoll = false) {
   let changed = forceRender;
   try {
-    // "visible" tells the server you're actively looking, so it doesn't send a notification about what's on screen
-    const visible = document.visibilityState === "visible" && document.hasFocus();
-    const st = await api(`/api/state${visible ? "?visible=1" : ""}`);
+    // "visible" tells the server you're actively looking, so an unfocused macOS window doesn't silence notifications
+    const watchingNow = document.visibilityState === "visible" && (typeof document.hasFocus !== "function" || document.hasFocus());
+    const st = await api(`/api/state${watchingNow ? "?visible=1" : ""}`);
     const sig = JSON.stringify([
       st.snapshot?.ts, st.snapshot?.errors, st.refresh, st.prefs, st.autopilot,
-      st.relaunch, st.watches, st.notify, st.agents, st.view, st.claude_enabled, st.assistant_available,
-      st.terminal, st.kept, st.rejected, st.assistant, st.demo, st.automation_offers,
+      st.relaunch, st.watches, st.notify, st.agents, st.scanners, st.view, st.claude_enabled, st.assistant_available,
+      st.terminal, st.machine?.kept, st.machine?.rejected, st.assistant, st.demo, st.automation_offers,
     ]);
     changed = changed || sig !== lastStateSig;
     lastStateSig = sig;
@@ -74,14 +138,25 @@ async function load(forceRender = false) {
     S.demo = !!st.demo; S.automationOffers = st.automation_offers || [];
     S.claude = st.claude_enabled || Boolean(st.assistant_available); S.view = st.view || "auto";
     S.agents = st.agents || S.agents;
+    S.scanners = st.scanners || S.scanners;
     MC.assistantInfo = st.assistant || null;  // the Ask Bosun panel's model and login
     S.prefs = st.prefs; S.history = st.history || []; S.autopilot = st.autopilot || S.autopilot; S.relaunch = st.relaunch || [];
     if (st.machine) MC.MACHINE = st.machine;
     S.watches = st.watches || {}; announceWatches();
+    // Surface apps Bosun quarantined out of Applications after a failed developer-signature check
+    const recentCut = Date.now() / 1000 - 7 * 86400;
+    for (const r of (MC.MACHINE.rejected || [])) {
+      if ((r.when || 0) >= recentCut) {
+        addSecAlert(`rejected:${r.path}`,
+          `Security check failed: Bosun moved ${r.name} out of Applications because it did not pass the developer signature check.`,
+          { label: "Details", act: () => { location.hash = "#/pc"; } });
+      }
+    }
     if (st.list_prefs) { MC.fold.seed(st.list_prefs.folds); if (!S.listTouched) S.list = st.list_prefs.pc || S.list; }
     // a manual update that is still going (the page was reloaded, or opened in another window): show it again
     if (st.terminal && MC.termOpen) MC.termOpen(st.terminal.job, st.terminal.key, MC.nameOf({ allItems: (st.snapshot || {}).items || [] }, st.terminal.key));
     const snap = st.snapshot;
+    S.snapErrors = snap?.errors || [];
     if (snap) { const moved = S.snapTs && S.snapTs !== snap.ts; S.allItems = snap.items; S.projects = snap.projects; S.raw = true; S.snapTs = snap.ts; if (moved) MC.peek.stale(); }
     // "auto": simple when this computer has no code projects; a choice made in the sidebar sticks
     MC.SIMPLE = S.view === "simple" || (S.view === "auto" && S.raw && !S.projects.length);
@@ -89,7 +164,8 @@ async function load(forceRender = false) {
     const r = st.refresh;
     S.refreshRunning = r.running;
     const what = r.rechecking && r.rechecking.length ? ` · re-checking ${r.rechecking.join(", ")}…` : r.running ? " · refreshing…" : "";
-    $("#scope").textContent = snap ? `Checked ${MC.ago(snap.ts)}${what}` : (r.running ? "First check running…" : "No data yet");
+    const staleNote = snap && !r.running && (Date.now() / 1000 - snap.ts) > 36 * 3600 ? " · overdue" : "";
+    $("#scope").textContent = snap ? `Checked ${MC.ago(snap.ts)}${staleNote}${what}` : (r.running ? "First check running…" : "No data yet");
     $("#claude").textContent = st.claude_enabled ? `Claude Code summaries (${st.model})` : "Basic summaries (claude CLI not found)";
     const askBtn = $("#ask");
     if (askBtn) {
@@ -108,8 +184,13 @@ async function load(forceRender = false) {
     } else if (!errs.length) {
       lastErrKey = "";
     }
+    syncNativeCompanion();
   } catch (e) { banner(`Could not load dashboard data: ${e.message}`); return; }
   if (!changed) return;
+  if (fromPoll && isInteractingWithMain()) {
+    renderDeferred = true;
+    return;
+  }
   try { MC.render(); }
   catch (e) { console.error(e); banner(`This page could not be drawn (a bug in Bosun, not in your data): ${e.message}`); }
 }
@@ -120,7 +201,8 @@ function announceWatches() {
   for (const [key, w] of Object.entries(S.watches || {})) {
     if (!w.done || announced.has(`${key}|${w.done}`)) continue;
     announced.add(`${key}|${w.done}`);
-    if (w.signer_changed) banner(`${w.name} is now ${w.done}, but it is signed by a different developer than the copy it replaced. Bosun did not install it. Check where it came from before you open it.`);
+    if (w.signer_changed) addSecAlert(`watch:${key}|${w.done}`,
+      `${w.name} is now ${w.done}, but it is signed by a different developer than the copy it replaced. Bosun did not install it. Check where it came from before you open it.`);
     else banner(`${w.name} is now ${w.done}. Updated ✓`, "info");
   }
 }
@@ -136,7 +218,7 @@ async function loadJobs() {
   clearTimeout(pollTimer);
   // while upgrades run (and until the follow-up re-check lands), poll both jobs and state;
   // a job waiting for an app to close changes rarely, so check on it slowly
-  if (busy || waiting || watching()) pollTimer = setTimeout(async () => { await load(); await loadJobs(); if (S.openKey) MC.actions.open(S.openKey); }, busy ? 3000 : 20000);
+  if (busy || waiting || watching()) pollTimer = setTimeout(async () => { await load(false, true); await loadJobs(); if (S.openKey) MC.actions.open(S.openKey); }, busy ? 3000 : 20000);
 }
 
 function renderBell() {
@@ -238,6 +320,20 @@ It closes and reopens with your tabs. Text typed into a form that isn't saved ma
     await loadJobs(); MC.render();
   },
   async upgrade(keys) {
+    // Soft supply-chain nudge: routine non-security releases first seen < 72h ago ask once before installing;
+    // KEV, High-risk (>= 7) security fixes, and malware removals always run immediately with one click.
+    const nowS = Date.now() / 1000, soakS = (S.autopilot.wait_days || 3) * 86400;
+    const byKey = new Map(S.allItems.map((i) => [i.key, i]));
+    const freshRoutine = keys.map((k) => byKey.get(k)).filter((i) =>
+      i && !i.kev && !i.malicious && (i.risk || 0) < 7 && i.offered && (nowS - i.offered) < soakS);
+    if (freshRoutine.length) {
+      const desc = freshRoutine.map((i) => {
+        const hrs = Math.max(1, Math.round((nowS - i.offered) / 3600));
+        return `${i.name} ${i.available || ""} (seen ${hrs < 24 ? `${hrs}h` : `${Math.round(hrs / 24)}d`} ago)`.trim();
+      }).join("\n");
+      if (!confirm(`Recently published update${freshRoutine.length === 1 ? "" : "s"}:\n\n${desc}\n\n`
+        + "Most tampered releases are caught and pulled within 3 days. Install now anyway?")) return;
+    }
     try {
       const r = await api("/api/upgrade", { method: "POST", body: JSON.stringify({ keys }) });
       const skipped = r.skipped.length ? ` ${r.skipped.length} skipped: ${r.skipped.map((s) => s.reason).join("; ")}` : "";
@@ -440,10 +536,12 @@ $("#refresh").addEventListener("click", async () => {
   catch (e) { banner(e.message); }
   load();
 });
+document.addEventListener("focusout", () => { if (renderDeferred) setTimeout(flushDeferredRender, 50); });
+document.addEventListener("selectionchange", () => { if (renderDeferred) setTimeout(flushDeferredRender, 150); });
 load().then(() => {  // deep link: ?open=<item key> opens that item's details
   const key = new URLSearchParams(location.search).get("open");
   if (key) MC.actions.open(key);
 });
 loadJobs();
-setInterval(load, 15000);
+setInterval(() => load(false, true), 15000);
 })();

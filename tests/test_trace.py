@@ -138,7 +138,7 @@ def test_http_requests_are_spans_without_query_strings(store):
 def test_jobs_remember_their_run_and_whoever_queued_them(store, monkeypatch):
     s = load_settings()
     monkeypatch.setattr("bosun.actions.proc.run",
-                        lambda argv, timeout=0: proc.Result(tuple(argv), 1, "", "Error: Permission denied @ x\n"))
+                        lambda argv, timeout=0, **kw: proc.Result(tuple(argv), 1, "", "Error: Permission denied @ x\n"))
     up = Upgrader(store, s)
     with trace.run("action", subject="upgrade", actor="agent:test") as action:
         job_id = store.create_job("brew:jq", ["brew", "upgrade", "jq"])

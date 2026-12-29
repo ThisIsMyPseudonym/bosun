@@ -3,6 +3,45 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+Real-world macOS security protection, hardened update & fixer sandboxes, read-only external MCP default,
+and native macOS menu bar companion.
+
+### Security
+- **External `bosun mcp` read-only by default:** external coding agents connected via `bosun mcp` now start
+  read-only (plus non-destructive local queries/refreshes with `auto_upgrade=False` and no scanner/self-update
+  side effects). Installing updates, pinning MCP servers, starting/discarding fixes, and cancelling waiting
+  jobs require turning on the new off-by-default **install** switch under **AI usage → Agents**. Scheduled
+  `bosun refresh` runs retain Autopilot and maintenance.
+- **macOS Security Posture & Persistence Shield:** added default-on, read-only, zero-TCC collectors for
+  FileVault, SIP, Signed System Volume, Gatekeeper, Application Firewall, XProtect freshness, Software Update
+  and MDM deferrals, automatic login, screen-lock delay, exposed sharing/non-loopback TCP listeners, and
+  baseline-diffed LaunchAgents, LaunchDaemons, app-bundled background items, System Extensions, and legacy kexts.
+- **Workstation Credentials & AI Config Auditing:** added default-on dotfile credential hygiene (`~/.ssh`
+  private-key permissions/passphrases, loose dotfile modes, plaintext static keys), expanded repo secret
+  detection, static project-level MCP config scanning (`.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`,
+  `.gemini/settings.json`, `.codex/config.toml`), and static AI agent config, baselined hook, and hidden-Unicode
+  prompt-injection auditing (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.claude/skills/**/*.md`). Opt-in
+  shell-history and Chromium/Firefox browser-extension scanners are available under **AI usage → Optional scanners**.
+- **Update, Cask & Fixer Hardening:** added CodeDirectory identifier, Hardened Runtime, and sensitive-entitlement
+  regression checks to `appguard`/`caskguard`; fail-closed `.pkg` signature verification before admin cask
+  installs (including grouped suites and `MAC_APP` installs); full Homebrew `catalog_version` build-suffix drift
+  checks and waiting-clock resets; queued-argv target malware refusal without false-positive installed-malware
+  labels; scrubbed fixer environment (`CleanEnv`, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`), semantic `package.json`
+  `scripts` diff guards, and expanded secret-path denials; hard 2 MiB streaming body caps and bounded SSE slots.
+
+### Added
+- **macOS Vulnerability & Ecosystem Coverage:** added Apple macOS, Safari, and Xcode NVD CVE enrichment with a
+  per-refresh lookup budget, ~40 validated macOS app CPE mappings, Sparkle appcast release-note extraction,
+  Squirrel.Mac / `electron-updater` probing, Mac App Store update hints, depth-2 `/Applications/*/*.app`
+  discovery, multi-Chromium staged-update relaunch (Chrome, Brave, Edge, Arc, Vivaldi), and `mise`, `rustup`,
+  `uv tool`, and `pipx` runtime/tool auditing.
+- **Native macOS Companion & Dashboard UX:** added a menu bar status item (`NSStatusItem`), Dock badges,
+  native `UNUserNotificationCenter` alerts with deep-link routing, persistent code-signing identity selection,
+  non-blocking background `Bosun.app` rebuilds, a Today workstation security status strip, focus-preserving
+  polling, and resilient SSE reconnection in Ask Bosun and Terminal.
+
 ## 1.2.0 - 2026-12-04
 
 Automatic error triage for failed runs and an Automations engine with presets, schedules, verdict triggers, and

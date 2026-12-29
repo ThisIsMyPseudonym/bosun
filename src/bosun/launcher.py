@@ -7,9 +7,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -108,9 +110,10 @@ def open_dashboard(url: str, wait: float = START_WAIT_S, data_dir: Path | None =
             time.sleep(0.5)
     target = auth.login_url(url, data_dir) if data_dir else url
     if print_url:
-        if data_dir:
-            refresh_mac_app(data_dir)  # the window that asked may be older than this checkout: rebuild it for next time
         print(target, flush=True)
+        if data_dir:
+            # Detach any stale-binary rebuild so stdout closes immediately and Bosun.app opens without a 5-10s freeze
+            refresh_mac_app_background(data_dir)
         return True
     if machine.IS_MAC and native_app_installed():  # Bosun's own window signs itself in
         proc.run(["open", str(MAC_APP)], timeout=30)
@@ -171,33 +174,113 @@ def native_app_installed(app: Path | None = None) -> bool:
     return ((app or MAC_APP) / "Contents" / "Resources" / "source.sha256").is_file()
 
 
-def build_native(app: Path, compiler: str) -> str:
-    """Compile Bosun's window into the bundle. "" on success, else what the compiler said."""
+_IDENTITY_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"')
+
+
+def signing_identity() -> tuple[str, bool]:
+    """Choose a persistent code-signing identity for Bosun.app so macOS keeps notification and TCC
+    permissions stable across rebuilds (Apple TN3127). Returns (identity, is_persistent)."""
+    explicit = os.environ.get("BOSUN_CODESIGN_IDENTITY", "").strip()
+    if explicit:
+        return (explicit, explicit != "-")
+    r = proc.run(["security", "find-identity", "-v", "-p", "codesigning"], timeout=10)
+    if r.ok and r.stdout:
+        found: list[tuple[str, str]] = []
+        for line in r.stdout.splitlines():
+            m = _IDENTITY_RE.match(line)
+            if m:
+                found.append((m.group(1), m.group(2)))
+        for matcher in (
+            lambda name: "bosun" in name.lower(),
+            lambda name: "apple development" in name.lower(),
+            lambda name: "developer id application" in name.lower(),
+        ):
+            for sha, name in found:
+                if matcher(name):
+                    return (sha, True)
+    return ("-", False)
+
+
+def sign_mac_app(app: Path) -> tuple[bool, bool]:
+    """Sign Bosun.app with a persistent identity when available, else ad-hoc. Returns (ok, is_persistent)."""
+    identity, persistent = signing_identity()
+    r = proc.run(["codesign", "--force", "--deep", "--sign", identity, str(app)], timeout=60)
+    if not r.ok:
+        log.warning("codesign for %s failed: %s", app, (r.stderr or r.stdout).strip()[:200])
+        return False, persistent
+    if not persistent:
+        log.info("Bosun.app signed ad-hoc; create a local 'Bosun' Code Signing certificate in Keychain Access "
+                 "or set BOSUN_CODESIGN_IDENTITY to keep macOS notification permissions stable across updates")
+    return True, persistent
+
+
+def build_native(app: Path, compiler: str, *, write_hash: bool = True) -> str:
+    """Compile Bosun's window into the bundle. "" on success, else what the compiler said.
+    Callers that sign the bundle afterward pass `write_hash=False` and call `_mark_source_hash(app)` only after
+    `sign_mac_app(app)` succeeds so a failed codesign never suppresses retry."""
     binary = app / "Contents" / "MacOS" / "bosun"
     tmp = binary.with_name("bosun.build")
     # through xcrun, which tells the compiler where the macOS SDK is; the bare compiler can't find its standard library
     r = proc.run(["xcrun", compiler, "-swift-version", "5", "-O", "-o", str(tmp), str(MAC_SOURCE), "-framework", "Cocoa",
-                  "-framework", "WebKit"], timeout=300)
+                  "-framework", "WebKit", "-framework", "UserNotifications"], timeout=300)
     if not r.ok:
         tmp.unlink(missing_ok=True)
         return (r.stderr or r.stdout).strip()[-400:] or f"swiftc exit {r.returncode}"
     os.replace(tmp, binary)  # a running window keeps the old file; the next launch gets this one
-    (app / "Contents" / "Resources" / "source.sha256").write_text(source_hash(), encoding="utf-8")
+    if write_hash:
+        (app / "Contents" / "Resources" / "source.sha256").write_text(source_hash(), encoding="utf-8")
     return ""
 
 
+def needs_mac_app_refresh(app: Path | None = None) -> bool:
+    """True only when a native Bosun.app exists and BosunWindow.swift changed since it was last compiled."""
+    app = app or MAC_APP
+    marker = app / "Contents" / "Resources" / "source.sha256"
+    if not machine.IS_MAC or not marker.is_file():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8").strip() != source_hash()
+    except OSError:
+        return False
+
+
 def refresh_mac_app(data_dir: Path, app: Path | None = None) -> None:
-    """After Bosun updates itself, the window app may be built from older source: rebuild it. Never raises."""
+    """After Bosun updates itself, the window app may be built from older source: rebuild and re-sign it. Never raises."""
     try:
         app = app or MAC_APP
-        marker = app / "Contents" / "Resources" / "source.sha256"
-        if not machine.IS_MAC or not marker.is_file() or marker.read_text(encoding="utf-8").strip() == source_hash():
+        if not needs_mac_app_refresh(app):
             return
         compiler = swiftc()
-        problem = build_native(app, compiler) if compiler else "the Xcode command line tools are gone"
+        problem = build_native(app, compiler, write_hash=False) if compiler else "the Xcode command line tools are gone"
+        if not problem:
+            signed_ok, _ = sign_mac_app(app)
+            if signed_ok:
+                (app / "Contents" / "Resources" / "source.sha256").write_text(source_hash(), encoding="utf-8")
+            else:
+                problem = "codesign failed"
         log.info("Bosun's window app rebuilt for the new version" if not problem else f"window app not rebuilt: {problem}")
     except Exception:
         log.exception("refreshing Bosun's window app failed")
+
+
+def refresh_mac_app_background(data_dir: Path, app: Path | None = None) -> bool:
+    """Kick off a detached rebuild when BosunWindow.swift changed so `bosun open --print-url` never blocks."""
+    app = app or MAC_APP
+    if not needs_mac_app_refresh(app):
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; from pathlib import Path; from bosun.launcher import refresh_mac_app; "
+             "refresh_mac_app(Path(sys.argv[1]), Path(sys.argv[2]))",
+             str(data_dir), str(app)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        log.exception("could not start background rebuild for Bosun.app")
+        return False
 
 
 def _install_linux(uv: str) -> list[str]:
@@ -238,7 +321,7 @@ def _install_mac(uv: str, data_dir: Path) -> list[str]:
     helper.write_text(mac_script(uv, str(PROJECT_ROOT), log_file, "--print-url"), encoding="utf-8")
     helper.chmod(0o755)
     compiler = swiftc()
-    problem = build_native(app, compiler) if compiler else "the Xcode command line tools aren't installed"
+    problem = build_native(app, compiler, write_hash=False) if compiler else "the Xcode command line tools aren't installed"
     native = not problem
     if not native:
         (contents / "Resources" / "source.sha256").unlink(missing_ok=True)
@@ -248,11 +331,19 @@ def _install_mac(uv: str, data_dir: Path) -> list[str]:
     with open(contents / "Info.plist", "wb") as fh:
         plistlib.dump(MAC_INFO_NATIVE if native else MAC_INFO, fh)
     icon = _mac_icon(contents / "Resources" / "bosun.icns")
+    signed_ok, signed_persistent = (True, False)
+    if native:
+        signed_ok, signed_persistent = sign_mac_app(app)
+        if signed_ok:
+            (contents / "Resources" / "source.sha256").write_text(source_hash(), encoding="utf-8")
+        else:
+            (contents / "Resources" / "source.sha256").unlink(missing_ok=True)
     app.touch()  # Finder caches icons by the bundle's date
     lsregister = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/"
                   "lsregister")
     proc.run([lsregister, "-f", str(app)], timeout=60)  # Spotlight and Launchpad see it now, not later
-    how = ("its own window and Dock icon" if native else
+    sig_note = "" if not native or signed_persistent else " (ad-hoc signed; add a local 'Bosun' code-signing cert to keep macOS notification permissions across updates)"
+    how = (f"its own window, menu bar companion, and Dock icon{sig_note}" if native else
            f"opens in a browser window; no Dock icon of its own because {problem.splitlines()[-1][:160]}")
     return [f"App: {app}{'' if icon else ' (without its icon: sips/iconutil failed)'}: {how} "
             "(Spotlight or Launchpad: Bosun; drag it to the Dock to keep it there)"]

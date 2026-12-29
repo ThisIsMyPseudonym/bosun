@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +51,7 @@ class Guard:
     assess: Callable[[Path], str] | None = None
     holds: Callable[[Path, str], bool] | None = None  # is the bundle really signed by this team (appguard.signed_by)
     home: Path | None = None
+    pause: Callable[[float], None] = time.sleep
     who: appguard.Signer | None = field(default=None, init=False)
     copy: Path | None = field(default=None, init=False)
     also: tuple[Path, ...] = ()  # other folders with kept copies, pruned too (appguard.kept_roots)
@@ -112,12 +114,16 @@ class Guard:
         was = self.item.installed
         app = self.read(self.path) if self.path.is_dir() else None
         if not ok:
-            if app and app.version == was:
+            if app and app.version == was and (self.who is None or self._holds(self.path, self.who.team)):
                 return f"Nothing was changed: {self.name} {was} is still in place."
             return self._undo("Homebrew failed part-way.")
         if app is None:
             return self._undo(f"Homebrew reported success, but {self.name} is not in Applications.")
-        if bad := self._assess(self.path):
+        bad = self._assess(self.path)
+        if bad:  # Gatekeeper may need the network for a notarisation ticket: one retry before undoing
+            self.pause(8)
+            bad = self._assess(self.path)
+        if bad:
             return self._undo(f"Stopped: the new {self.name} did not check out: {bad}.")
         now = self._sign(self.path)
         if not (appguard.same_signer(self.who, now) and self._holds(self.path, self.who.team)):
@@ -135,11 +141,22 @@ class Guard:
             gone = self.run([brew, "uninstall", "--cask", self.token], timeout=600, env=ENV)
             if not gone.ok:
                 left = f" Homebrew still lists it: run `brew uninstall --cask {self.token}` to clear that."
-        if self.copy is None:
-            return f"{why} There is no kept copy to put back.{left}"
+        if self.copy is not None:
+            try:
+                # the kept copy is checked as it lands (unless a test stands in for codesign)
+                team = self.who.team if self.who and self.holds is None else ""
+                appguard.restore(self.copy, self.path, self.run, team=team, deep=bool(team))
+                return f"{why} Bosun put {self.name} {self.item.installed} back.{left}"
+            except (appguard.GuardError, OSError) as exc:
+                problem = f"Bosun could not put {self.item.installed} back ({exc})"
+        else:
+            problem = "There is no kept copy to put back"
+        # never leave an unverified bundle in Applications if restore could not complete
         try:
-            # the kept copy is checked as it lands (unless a test stands in for codesign)
-            appguard.restore(self.copy, self.path, self.run, team=self.who.team if self.who and self.holds is None else "")
-        except (appguard.GuardError, OSError) as exc:
-            return f"{why} Bosun could not put {self.item.installed} back ({exc}). The copy is at {self.copy}.{left}"
-        return f"{why} Bosun put {self.name} {self.item.installed} back.{left}"
+            if self.path.exists():
+                moved = appguard.set_aside(self.path, self.root)
+                return (f"{why} {problem}, so it moved the new {self.name} out of Applications, to {moved}."
+                        + (f" The copy is at {self.copy}." if self.copy else "") + left)
+        except OSError as exc:
+            problem += f", and could not move the new one out of Applications ({exc})"
+        return f"{why} {problem}.{f' The copy is at {self.copy}.' if self.copy else ''}{left}"

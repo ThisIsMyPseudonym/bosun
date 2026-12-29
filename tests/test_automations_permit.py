@@ -43,6 +43,7 @@ from bosun.registry import (
     KeyIn,
     ListPrefsIn,
     OfferDecideIn,
+    ScannerPolicyIn,
     OnIn,
     PrefIn,
     QueryIn,
@@ -230,6 +231,7 @@ FORBIDDEN_AUTOMATION_ACTIONS = [
     ("delete_automation", AutomationIdIn(automation_id=1)),
     ("pause_automations", OnIn(on=True)),
     ("decide_offer", OfferDecideIn(firing_id=1, approve=True)),
+    ("set_scanner_policy", ScannerPolicyIn(shell_history=True)),
     # EXTERNAL action
     ("open_pr", FixIdIn(fix_id=1)),
     # Panel actions (terminal & Ask Bosun)

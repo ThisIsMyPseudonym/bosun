@@ -86,6 +86,9 @@ MC.api = async function api(path, opts = {}, again = true) {
   const res = await fetch(path, { ...opts,
     headers: { "content-type": "application/json", "x-bosun-token": sent, ...(opts.headers || {}) } });
   const body = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    try { window.webkit?.messageHandlers?.bosunSignedOut?.postMessage(true); } catch { /* not in Bosun.app */ }
+  }
   if (res.status === 403 && body.error === "missing or invalid token") {
     if (again && await MC.freshToken(sent)) return MC.api(path, opts, false);
     // could not catch up by itself: from here the banner says so, with the one click that fixes it (app.js)
@@ -317,7 +320,9 @@ const firstSentence = (s) => ((s || "").match(/^.*?[.…](?=\s|$)/) || [s || ""]
 // Who makes it, for grouping by publisher: from the bundle id or winget id; tools group under their package manager.
 MC.publisherOf = function publisherOf(i) {
   const via = { brew: "Homebrew", "brew-cask": "Homebrew", "npm-global": "npm", "pip-global": "pip", apt: "apt", snap: "snap", "wsl-apt": "WSL",
-                macos: "Apple", "windows-update": "Microsoft", distro: "The distribution", mcp: "MCP servers", runtime: "Runtimes", image: "Docker" }[i.source];
+                macos: "Apple", "windows-update": "Microsoft", distro: "The distribution", posture: "Mac security",
+                persistence: "Startup items", "browser-ext": "Browser extensions", creds: "Credentials",
+                "ai-config": "AI configs", mcp: "MCP servers", runtime: "Runtimes", image: "Docker" }[i.source];
   if (via) return via;
   if (i.vendor) return i.vendor;
   const parts = String(i.package_id || "").split(".");

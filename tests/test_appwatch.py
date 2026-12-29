@@ -89,7 +89,7 @@ def client(tmp_path, apps, monkeypatch):
     store.save_snapshot([blender(apps), blender(apps, package_id="evil", location="/tmp/Evil.app")], [])
     monkeypatch.setattr("bosun.server.machine.IS_MAC", True)
     monkeypatch.setattr("bosun.server.Path.home", lambda: tmp_path)
-    monkeypatch.setattr("bosun.appwatch.appguard.signer", lambda path, **kw: BLENDER_TEAM)
+    monkeypatch.setattr("bosun.appwatch.appguard.verified_signer", lambda path, **kw: BLENDER_TEAM)
     c = TestClient(create_app(s, store, TOKEN), base_url=f"http://127.0.0.1:{s.port}", cookies=signed_in(s.port))
     c.app_store = store
     return c

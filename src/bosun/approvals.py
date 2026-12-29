@@ -68,7 +68,12 @@ class Approvals:
 
     def request(self, action: str, body: BaseModel, conversation_id: str = "") -> Approval:
         now = self._clock()
-        a = Approval(secrets.token_urlsafe(18), action, digest(action, body), body.model_dump(mode="json", exclude_defaults=True),
+        shown = body.model_dump(mode="json", exclude_defaults=True)
+        # Keep security-relevant defaults visible on the approval card (e.g. refresh auto_upgrade=True)
+        full = body.model_dump(mode="json")
+        if action == "refresh" and "auto_upgrade" in full:
+            shown["auto_upgrade"] = full["auto_upgrade"]
+        a = Approval(secrets.token_urlsafe(18), action, digest(action, body), shown,
                      conversation_id, now, now + self.ttl_s)
         with self._lock:
             for old in [k for k, v in self._all.items() if v.state != "pending" and now - v.created > KEEP_S]:
@@ -117,14 +122,23 @@ class Approvals:
             return a
 
     def stop(self, conversation_id: str) -> list[Approval]:
-        """The user pressed Stop: whatever that conversation was asking is answered no."""
+        """The user pressed Stop: invalidate both pending and approved-but-unused approvals under the same lock
+        used by `consume()`, closing any Stop-vs-Approve race atomically."""
         with self._lock:
-            stopped = [a for a in self._all.values() if a.conversation_id == conversation_id and a.state == "pending"]
+            stopped = [a for a in self._all.values()
+                       if a.conversation_id == conversation_id and a.state in ("pending", "approved")]
             for a in stopped:
                 a.state, a.reason, a.decided = "stopped", "the user stopped the assistant", self._clock()
         for a in stopped:
             a._answered.set()
         return stopped
+
+    def void(self, approval_id: str) -> None:
+        """Invalidate an approval if the turn stopped right as the user clicked Approve."""
+        with self._lock:
+            a = self._all.get(approval_id)
+            if a is not None and a.state == "approved":
+                a.state, a.reason = "stopped", "the user stopped the assistant"
 
     def get(self, approval_id: str) -> Approval | None:
         return self._all.get(approval_id)

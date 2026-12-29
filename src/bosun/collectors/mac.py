@@ -21,6 +21,7 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -72,12 +73,19 @@ def _names_the_build(available: str, build: str, installed: str) -> bool:
     return len(a) == len(b) >= 3 and b[:2] == i[:2] and build != installed
 
 
+def _looks_like_build(part: str) -> bool:
+    """A trailing numeric component of 5+ digits (like Office's 26102031 or Zoom's 88465) is a build number,
+    not a semantic patch level."""
+    return len(part) >= 5 and part.isdigit()
+
+
 def app_is_newer(available: str | None, installed: str | None, build: str | None = "") -> bool:
     """Is the catalog's version newer than the app on disk? An app has two version numbers and a cask may list
     either. Microsoft's casks list the build: the catalog's 16.114.26110224 and an Excel that calls itself 16.114.4
     are the same release (its build is 16.114.26110224), so when the catalog's number has the build's shape it is
-    compared with the build. Otherwise only as many parts as the app shows are compared: Word 16.114 against the
-    cask's 16.114.26102031, Zoom's "6.4.0 (51205)" as 6.4.0."""
+    compared with the build. When the app reports fewer components and the catalog's next component is a build
+    number (e.g. Word 16.114 vs 16.114.26102031, Zoom 6.4.0 vs 7.2.2.88465), compare the shared prefix; real
+    patch releases (e.g. 1.2 vs 1.2.1) are compared in full so security patches are never dropped."""
     a, i, b = cask_version(available), (installed or "").split(" ")[0], (build or "").split(" ")[0]
     if not is_known(a) or not is_known(i):
         return bool(a) and bool(i) and a != i and is_newer(a, i)
@@ -85,8 +93,11 @@ def app_is_newer(available: str | None, installed: str | None, build: str | None
         return False
     if is_known(b) and _names_the_build(a, b, i):
         return Version(a) > Version(b)
-    n = len(i.split("."))
-    return Version(".".join(a.split(".")[:n])) > Version(i)
+    ap, ip = a.split("."), i.split(".")
+    n = len(ip)
+    if len(ap) > n and _looks_like_build(ap[n]):
+        return Version(".".join(ap[:n])) > Version(i)
+    return Version(a) > Version(i)
 
 
 # --- Homebrew metadata ------------------------------------------------------------
@@ -120,21 +131,40 @@ def cask_app_paths(cask: dict) -> list[str]:
     out = []
     for a in cask.get("artifacts") or []:
         if isinstance(a, dict) and "app" in a:
-            target = a.get("target") or ""
-            names = [n for n in a["app"] if isinstance(n, str)]
-            out.append(target or f"/Applications/{Path(names[0]).name}" if names else target)
+            entries = a["app"] if isinstance(a["app"], list) else [a["app"]]
+            top_target = a.get("target") or ""
+            in_list_target = next((x.get("target") for x in entries if isinstance(x, dict) and isinstance(x.get("target"), str)), "")
+            target = top_target or in_list_target
+            if target:
+                out.append(target if target.startswith(("/", "~")) else f"/Applications/{target.lstrip('/')}")
+            else:
+                for n in entries:
+                    if isinstance(n, str) and n:
+                        out.append(f"/Applications/{Path(n).name}")
     return [p for p in out if p]
 
 
 def cask_needs_admin(cask: dict) -> bool:
-    """pkg installers, privileged helpers, and files outside Homebrew's prefix need sudo."""
+    """pkg installers, sudo installer scripts, privileged helpers, and files outside Homebrew's prefix need sudo."""
     if _artifacts(cask, "pkg"):
         return True
+    for inst in _artifacts(cask, "installer"):
+        for step in inst if isinstance(inst, list) else [inst]:
+            if not isinstance(step, dict):
+                continue
+            script = step.get("script")
+            if isinstance(script, dict) and script.get("sudo"):
+                return True
+            if step.get("manual"):
+                return True
     for u in _artifacts(cask, "uninstall"):
         for step in u if isinstance(u, list) else [u]:
             if not isinstance(step, dict):
                 continue
             if step.get("pkgutil") or step.get("launchctl"):
+                return True
+            script = step.get("script")
+            if isinstance(script, dict) and script.get("sudo"):
                 return True
             deletes = step.get("delete") or []
             if any(str(d).startswith(("/Library/", "/usr/local/")) for d in ([deletes] if isinstance(deletes, str) else deletes)):
@@ -242,19 +272,26 @@ def is_wrapped_ios_app(path: Path) -> bool:
 
 
 def scan_apps(dirs: tuple[Path, ...] = (Path("/Applications"), Path.home() / "Applications")) -> list[App]:
-    """The apps in these folders. One whose Info.plist can't be read is left out, and the page says how many."""
+    """The apps in these folders (depth 1 and depth 2, e.g. `/Applications/Utilities/*.app` or
+    `/Applications/Setapp/*.app`, without descending into another `.app` bundle). Replacement guards
+    (`appguard.bundle`) remain stricter and only replace direct non-symlinked bundles."""
     apps, unread = [], []
     for d in dirs:
-        if d.is_dir():
-            # not dot-names: a copy Bosun is moving into place is not an app yet (appguard.restore)
-            for p in sorted(d.glob("*.app")):
-                if p.name.startswith("."):
-                    continue
-                a = read_app(p)
-                if a:
-                    apps.append(a)
-                elif not is_wrapped_ios_app(p):
-                    unread.append(p.stem)
+        if not d.is_dir():
+            continue
+        candidates = list(sorted(d.glob("*.app")))
+        for sub in sorted(d.iterdir()):
+            if sub.name.startswith(".") or sub.suffix == ".app" or sub.is_symlink() or not sub.is_dir():
+                continue
+            candidates.extend(sorted(sub.glob("*.app")))
+        for p in candidates:
+            if p.name.startswith("."):
+                continue
+            a = read_app(p)
+            if a:
+                apps.append(a)
+            elif not is_wrapped_ios_app(p):
+                unread.append(p.stem)
     if unread:
         n = len(unread)
         names = ", ".join(unread[:3]) + (f" and {n - 3} more" if n > 3 else "")
@@ -281,7 +318,7 @@ def formula_items(outdated: dict, formulae: dict[str, dict]) -> list[Item]:
         if o and not o.get("pinned") and is_newer(o.get("current_version"), installed):
             note = (f"Homebrew marks {name} {why}: take this update, then plan a move off it",) if dead else ()
             items.append(Item(Source.BREW, name, name, installed, o["current_version"], location="Homebrew",
-                              release_notes_url=url, reasons=note))
+                              release_notes_url=url, reasons=note, catalog_version=str(o["current_version"])))
         elif dead and on_request:  # Homebrew stopped maintaining it: no more security fixes from brew
             items.append(Item(Source.BREW, name, name, installed, None, location="Homebrew", release_notes_url=url,
                               unsupported=True, reasons=(f"Homebrew marks {name} {why}: it gets no more updates",),
@@ -329,6 +366,8 @@ def cask_items(outdated: dict, casks: dict[str, dict], apps: dict[str, App], ask
     items = []
     for token, c in sorted(casks.items()):
         o = outdated.get(("cask", token))
+        dead = c.get("disabled") or c.get("deprecated")
+        why = c.get("disable_reason") or c.get("deprecation_reason") or "deprecated"
         if not o:
             # only while the app on disk is still the version Bosun put back: versions are not compared, because a
             # catalogue's number is not always written like the app's own ("2026.11.1-4" against "1.138.0")
@@ -337,24 +376,36 @@ def cask_items(outdated: dict, casks: dict[str, dict], apps: dict[str, App], ask
             if behind and latest:
                 admin = cask_needs_admin(c)
                 items.append(Item(Source.BREW_CASK, token, (c.get("name") or [token])[0], behind.version, latest,
-                                  location=behind.path, reinstall=True,
+                                  location=behind.path, reinstall=True, catalog_version=str(c.get("version") or ""),
                                   manual=f"brew reinstall --cask {token}" if admin else "", password_cask=token if admin else "",
                                   release_notes_url=github_url(c.get("url", ""), c.get("homepage", "")) or c.get("homepage", "")))
+            elif dead:
+                on_disk = next((apps[p] for p in cask_app_paths(c) if p in apps), None)
+                inst = on_disk.version if on_disk and on_disk.version else cask_version(c.get("installed"))
+                reason = (f"Homebrew marks {token} {why}" if "gatekeeper" in str(why).lower()
+                          else f"Homebrew marks {token} {why}: it gets no more updates")
+                items.append(Item(Source.BREW_CASK, token, (c.get("name") or [token])[0], inst, None,
+                                  location=on_disk.path if on_disk else "Homebrew", unsupported=True,
+                                  release_notes_url=github_url(c.get("url", ""), c.get("homepage", "")) or c.get("homepage", ""),
+                                  reasons=(reason,),
+                                  manual=f"Move to a maintained app, or remove it: brew uninstall --cask {token}"))
             continue
         on_disk = next((apps[p] for p in cask_app_paths(c) if p in apps), None)
         installed = on_disk.version if on_disk and on_disk.version else cask_version((o.get("installed_versions") or [""])[-1])
-        available = cask_version(o.get("current_version"))
+        raw_available = str(o.get("current_version") or "")
+        available = cask_version(raw_available)
         if o.get("pinned") or not app_is_newer(available, installed, on_disk.build if on_disk else ""):
             continue
         admin = cask_needs_admin(c)
         manual = f"brew upgrade --cask {token}" if admin else ""
-        # an admin cask of an app that updates itself: ask its own updater too (Bosun can't just run it unattended)
-        verdict = ask(on_disk) if ask and admin and on_disk and c.get("auto_updates") else Verdict()
+        verdict = ask(on_disk) if ask and on_disk and c.get("auto_updates") else Verdict()
+        note = (f"Homebrew marks {token} {why}: take this update, then plan a move off it",) if dead else ()
         items.append(Item(Source.BREW_CASK, token, (c.get("name") or [token])[0], installed, available,
                           location=on_disk.path if on_disk else "Homebrew", self_updates=bool(c.get("auto_updates")),
                           release_notes_url=github_url(c.get("url", ""), c.get("homepage", "")) or c.get("homepage", ""),
-                          manual=manual, password_cask=token if admin else "",
-                          run="brew-cask-upgrade" if admin else "", updater=verdict.state, updater_name=verdict.by))
+                          manual=manual, password_cask=token if admin else "", reasons=note,
+                          run="brew-cask-upgrade" if admin else "", updater=verdict.state, updater_name=verdict.by,
+                          catalog_version=raw_available))
     return items
 
 
@@ -375,7 +426,13 @@ def catalog_index(catalog: list[dict]) -> tuple[dict[str, dict], dict[str, dict]
                     continue
                 for key in ("quit", "signal"):
                     vals = step.get(key) or []
+                    flat = []
                     for v in [vals] if isinstance(vals, str) else vals:
+                        if isinstance(v, list):
+                            flat.extend(v)
+                        else:
+                            flat.append(v)
+                    for v in flat:
                         if isinstance(v, str) and "." in v and v.upper() != v:
                             by_bundle.setdefault(v, c)
                 deletes = step.get("delete") or []
@@ -415,6 +472,12 @@ def takeover_cask(a: App, c: dict, by_path: dict[str, dict], installed: frozense
         return ""
     if _artifacts(c, "pkg") or _artifacts(c, "installer") or cask_needs_admin(c):
         return ""
+    # No preflight/postflight hooks, binaries, arbitrary artifacts, or cask/formula dependencies: only plain app + uninstall/zap
+    if not all(isinstance(a, dict) and set(a) - {"target"} <= {"app", "uninstall", "zap"} for a in c.get("artifacts") or []):
+        return ""
+    deps = c.get("depends_on")
+    if isinstance(deps, dict) and (deps.get("cask") or deps.get("formula")):
+        return ""
     conflicts = (c.get("conflicts_with") or {}).get("cask") or []
     if any(t in installed for t in ([conflicts] if isinstance(conflicts, str) else conflicts)):
         return ""
@@ -435,8 +498,8 @@ def app_items(apps: list[App], brew_paths: set[str], catalog: list[dict], brew: 
     by_path, by_bundle = catalog_index(catalog)
     items = []
     for a in apps:
-        if a.path in brew_paths or a.app_store or a.bundle_id.startswith("com.apple."):
-            continue  # Homebrew, the App Store, or macOS updates these
+        if a.path in brew_paths or a.app_store or a.bundle_id.startswith("com.apple.") or a.bundle_id == "com.bosun.launcher":
+            continue  # Homebrew, the App Store, macOS, or Bosun itself updates these
         c = by_path.get(a.path) or by_bundle.get(a.bundle_id)
         if not c or not app_is_newer(c.get("version"), a.version, a.build):
             # Homebrew's catalog doesn't know the app, or isn't ahead of it. The app's own update feed is the better
@@ -463,9 +526,11 @@ def app_items(apps: list[App], brew_paths: set[str], catalog: list[dict], brew: 
 
 
 def own_feed_item(a: App, ask: Ask | None, cask: dict | None = None) -> Item | None:
-    """An update the app's own feed (Sparkle) offers, for an app Homebrew's catalog doesn't know or isn't ahead
-    of. The app installs it itself: Bosun says so and opens the app. Nothing is downloaded from the feed."""
-    if not (a.feed and ask and a.bundle_id):
+    """An update the app's own feed (Sparkle or Electron `app-update.yml`) offers, for an app Homebrew's catalog
+    doesn't know or isn't ahead of. The app installs it itself: Bosun says so and opens the app."""
+    if not (ask and a.bundle_id):
+        return None
+    if not a.feed and not appupdaters.electron_feed_url(a.path):
         return None
     verdict = ask(a)
     if verdict.state != appupdaters.CONFIRMED or not is_newer(verdict.version, a.version):
@@ -476,14 +541,107 @@ def own_feed_item(a: App, ask: Ask | None, cask: dict | None = None) -> Item | N
                 updater_name=verdict.by, suite=cask_suite(cask) if cask else "")
 
 
+# --- Mac App Store update hints (mas outdated or cached read-only iTunes Lookup API) ---
+_MAS_OUTDATED_RE = re.compile(r"^\s*(\d+)\s+(.+?)\s+\(([^)]+)\s*->\s*([^)]+)\)\s*$")
+_MAS_LOOKUP_CACHE = "mas_lookup"
+_MAS_LOOKUP_TTL_H = 24.0
+
+
+def parse_mas_outdated(text: str) -> dict[str, tuple[str, str]]:
+    """Parse `mas outdated` -> `{lowercased_name: (installed, available)}`."""
+    out: dict[str, tuple[str, str]] = {}
+    for line in (text or "").splitlines():
+        m = _MAS_OUTDATED_RE.match(line)
+        if m:
+            out[m.group(2).strip().lower()] = (m.group(3).strip(), m.group(4).strip())
+    return out
+
+
+def mas_items(apps: list[App], mas_outdated: dict[str, tuple[str, str]] | None = None,
+              itunes_versions: dict[str, str] | None = None) -> list[Item]:
+    """Emit update items for Mac App Store apps (`Contents/_MASReceipt`) via `mas outdated` or iTunes Lookup hints."""
+    items: list[Item] = []
+    by_mas = mas_outdated or {}
+    by_itunes = itunes_versions or {}
+    for a in apps:
+        if not a.app_store or not a.bundle_id or a.bundle_id.startswith("com.apple."):
+            continue
+        hit = by_mas.get(a.name.lower())
+        if hit and app_is_newer(hit[1], a.version, a.build):
+            items.append(Item(
+                Source.MAC_APP, a.bundle_id, a.name, a.version, hit[1],
+                location=a.path, self_updates=True, release_notes_url="macappstore://showUpdatesPage",
+                manual="Open the Mac App Store > Updates to install this update.",
+                reasons=("Mac App Store update reported by `mas outdated`",),
+            ))
+            continue
+        avail = by_itunes.get(a.bundle_id)
+        if avail and app_is_newer(avail, a.version, a.build):
+            items.append(Item(
+                Source.MAC_APP, a.bundle_id, a.name, a.version, avail,
+                location=a.path, self_updates=True, release_notes_url="macappstore://showUpdatesPage",
+                manual="Open the Mac App Store > Updates to install this update (availability depends on your storefront/account).",
+                reasons=("Mac App Store catalog lists a newer version (public lookup hint)",),
+            ))
+    return items
+
+
+def _fetch_mas_versions(apps: list[App], store: Store, http: httpx.Client | None = None,
+                        run: Callable[..., proc.Result] = proc.run) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """Prefer `mas outdated` when installed; otherwise batch-query Apple's public iTunes Lookup API (cached 24h)."""
+    mas_apps = [a for a in apps if a.app_store and a.bundle_id and not a.bundle_id.startswith("com.apple.")]
+    if not mas_apps:
+        return {}, {}
+    mas_bin = shutil.which("mas")
+    if mas_bin:
+        r = run([mas_bin, "outdated"], timeout=60)
+        if r.ok:
+            return parse_mas_outdated(r.stdout), {}
+    itunes: dict[str, str] = {}
+    missing: list[str] = []
+    for a in mas_apps:
+        cached = store.cache_get(_MAS_LOOKUP_CACHE, a.bundle_id, max_age_hours=_MAS_LOOKUP_TTL_H)
+        if cached is not None:
+            if isinstance(cached, str) and cached:
+                itunes[a.bundle_id] = cached
+        else:
+            missing.append(a.bundle_id)
+    if missing:
+        try:
+            client = http or httpx.Client(timeout=15, headers={"User-Agent": "bosun/1.0"})
+            try:
+                for start in range(0, len(missing), 40):
+                    chunk = missing[start : start + 40]
+                    r = client.get("https://itunes.apple.com/lookup", params={"bundleId": ",".join(chunk)})
+                    if r.status_code != 200:
+                        continue
+                    found: dict[str, str] = {}
+                    for entry in (r.json().get("results") or []):
+                        bid, ver = str(entry.get("bundleId") or ""), str(entry.get("version") or "")
+                        if bid and ver:
+                            found[bid] = ver
+                    for bid in chunk:
+                        ver = found.get(bid, "")
+                        store.cache_put(_MAS_LOOKUP_CACHE, bid, ver)
+                        if ver:
+                            itunes[bid] = ver
+            finally:
+                if http is None:
+                    client.close()
+        except (httpx.HTTPError, ValueError) as exc:
+            log.debug("iTunes Lookup API unavailable for MAS apps: %s", exc)
+    return {}, itunes
+
+
 def coverage(apps: list[App], brew_paths: set[str], catalog: list[dict]) -> dict:
     """How many of this Mac's apps Bosun can check for updates, and which it can't. An app nobody can ask about
     never shows up in a list of updates; this is where it is counted. An app whose catalog version cannot be compared
     with its own ("latest", no number) is not counted as checked, whichever way it is listed."""
     by_path, by_bundle = catalog_index(catalog)
-    out = {"apps": len(apps), "by_their_own_store": 0, "by_homebrew": 0, "by_catalog": 0, "by_own_feed": 0, "uncomparable": [],
-           "unchecked": []}
-    for a in apps:
+    checked_apps = [a for a in apps if a.bundle_id != "com.bosun.launcher"]
+    out = {"apps": len(checked_apps), "by_their_own_store": 0, "by_homebrew": 0, "by_catalog": 0, "by_own_feed": 0,
+           "uncomparable": [], "unchecked": []}
+    for a in checked_apps:
         if a.app_store or a.bundle_id.startswith("com.apple."):
             out["by_their_own_store"] += 1  # the App Store and macOS keep these current
         elif a.path in brew_paths:
@@ -521,10 +679,15 @@ def load_cask_catalog(cache: Path, http: httpx.Client | None = None, max_age_hou
         if kept and "depends_on" in kept[0]:  # a copy saved before Bosun kept depends_on is fetched again
             return kept
     try:
-        client = http or httpx.Client(timeout=60, headers={"User-Agent": "bosun/1.0"})
-        r = client.get(CASK_API)
-        r.raise_for_status()
-        data = r.json()
+        if http is not None:
+            r = http.get(CASK_API)
+            r.raise_for_status()
+            data = r.json()
+        else:
+            with httpx.Client(timeout=60, headers={"User-Agent": "bosun/1.0"}) as client:
+                r = client.get(CASK_API)
+                r.raise_for_status()
+                data = r.json()
         if not data or not isinstance(data, list) or not all(isinstance(c, dict) for c in data):
             raise ValueError("not a list of casks")  # the real one has thousands
         slim = [{**{k: c.get(k) for k in ("token", "name", "homepage", "version", "auto_updates", "disabled", "artifacts",
@@ -564,10 +727,41 @@ def load_cask_catalog(cache: Path, http: httpx.Client | None = None, max_age_hou
 
 _SU_LABEL = re.compile(r"^\*\s*Label:\s*(?P<label>.+)$")
 _SU_TITLE = re.compile(r"Title:\s*(?P<title>[^,]+),\s*Version:\s*(?P<version>[^,]+)")
+_SU_SECURITY_KW = ("macos", "safari", "security", "xprotect", "rapid security", "background security")
 
 
-def parse_softwareupdate(text: str, os_version: str = "") -> list[Item]:
+def _apple_installed_versions(os_version: str = "", run: Callable[..., proc.Result] = proc.run) -> dict[str, str]:
+    """Read installed versions for Apple components updated via `softwareupdate` (macOS, Safari, Xcode, CLT, XProtect)."""
+    out: dict[str, str] = {}
+    if os_version:
+        out["macos"] = os_version
+    for key, plist_path in (("safari", Path("/Applications/Safari.app/Contents/Info.plist")),
+                            ("xcode", Path("/Applications/Xcode.app/Contents/Info.plist"))):
+        info = read_plist(plist_path)
+        ver = plist_text(info, "CFBundleShortVersionString") if info else ""
+        if ver:
+            out[key] = ver
+    if Path("/usr/sbin/pkgutil").exists():
+        r = run(["/usr/sbin/pkgutil", "--pkg-info", "com.apple.pkg.CLTools_Executables"], timeout=15)
+        if r.ok:
+            m = re.search(r"^version:\s*([0-9][0-9.]+)", r.stdout, re.M)
+            if m:
+                out["clt"] = m.group(1).strip()
+    if Path("/usr/bin/xprotect").exists():
+        r = run(["/usr/bin/xprotect", "version"], timeout=15)
+        if r.ok:
+            m = re.search(r"Version:\s*([0-9.]+)", f"{r.stdout}\n{r.stderr}")
+            if m:
+                out["xprotect"] = m.group(1).strip()
+    return out
+
+
+def parse_softwareupdate(text: str, os_version: str = "",
+                         installed_versions: dict[str, str] | None = None) -> list[Item]:
     items = []
+    vers = dict(installed_versions or {})
+    if os_version and "macos" not in vers:
+        vers["macos"] = os_version
     lines = text.splitlines()
     for n, line in enumerate(lines):
         m = _SU_LABEL.match(line.strip())
@@ -576,11 +770,25 @@ def parse_softwareupdate(text: str, os_version: str = "") -> list[Item]:
         detail = lines[n + 1] if n + 1 < len(lines) else ""
         t = _SU_TITLE.search(detail)
         title, version = (t["title"].strip(), t["version"].strip()) if t else (m["label"], "")
+        low = f"{title} {m['label']}".lower()
         is_os = title.lower().startswith("macos")
+        if is_os:
+            inst = vers.get("macos", "")
+        elif "safari" in low:
+            inst = vers.get("safari", "")
+        elif "command line tools" in low:
+            inst = vers.get("clt", "")
+        elif "xcode" in low:
+            inst = vers.get("xcode", "")
+        elif "xprotect" in low:
+            inst = vers.get("xprotect", "")
+        else:
+            inst = ""
         restart = "restart" in detail.lower()
+        is_sec = is_os or any(kw in low for kw in _SU_SECURITY_KW)
         items.append(Item(
-            Source.MACOS, m["label"].strip(), title, os_version if is_os else "", version or None,
-            location="Software Update", security_pocket=is_os or "security" in title.lower(),
+            Source.MACOS, m["label"].strip(), title, inst, version or None,
+            location="Software Update", security_pocket=is_sec,
             manual=("Open System Settings > General > Software Update" + (" (needs a restart)." if restart else ".")),
             opens="updates",
         ))
@@ -633,21 +841,94 @@ def collect_macos_status(s: Settings) -> list[Item]:
 # --- language runtimes past or near end of life -----------------------------------------
 
 # Homebrew formula base name -> endoflife.date product
-RUNTIME_PRODUCTS = {"node": "nodejs", "python": "python", "postgresql": "postgresql", "php": "php", "ruby": "ruby",
-                    "go": "go", "mysql": "mysql", "redis": "redis", "mongodb-community": "mongodb"}
+RUNTIME_PRODUCTS = {
+    "node": "nodejs", "python": "python", "postgresql": "postgresql", "php": "php", "ruby": "ruby",
+    "go": "go", "mysql": "mysql", "redis": "redis", "mongodb-community": "mongodb",
+    "openjdk": "openjdk", "rust": "rust", "bun": "bun", "deno": "deno",
+    "nginx": "nginx", "mariadb": "mariadb", "elixir": "elixir",
+}
+_MISE_PRODUCTS = {
+    "node": "nodejs", "nodejs": "nodejs", "python": "python", "ruby": "ruby", "go": "go",
+    "rust": "rust", "php": "php", "bun": "bun", "deno": "deno", "elixir": "elixir", "java": "openjdk",
+}
 
 
 def _cycle_of(version: str, product: str) -> str:
     parts = version.lstrip("v").split(".")
-    return parts[0] if product in ("nodejs", "postgresql") else ".".join(parts[:2])
+    return parts[0] if product in ("nodejs", "postgresql", "openjdk") else ".".join(parts[:2])
 
 
-def runtime_items(nvm_versions: list[tuple[str, str]], formulae: dict[str, dict], eol: EolClient) -> list[Item]:
+def parse_mise_ls(text: str) -> list[tuple[str, str, str]]:
+    """Parse `mise ls --json` -> `[(endoflife_product, version, install_path)]`."""
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for tool, entries in data.items():
+        product = _MISE_PRODUCTS.get(str(tool).lower())
+        if not product or not isinstance(entries, list):
+            continue
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            ver = str(e.get("version") or "").strip()
+            path = str(e.get("install_path") or "mise").strip()
+            if ver and is_known(ver):
+                out.append((product, ver, path))
+    return out
+
+
+def parse_rustup_version(text: str) -> str:
+    """Parse `rustc --version` -> `'1.84.1'` or ''."""
+    m = re.search(r"\brustc\s+(\d+\.\d+(?:\.\d+)?)", text or "")
+    return m.group(1) if m else ""
+
+
+def parse_uv_tool_list(text: str) -> list[tuple[str, str]]:
+    """Parse `uv tool list` -> `[(package, version)]`."""
+    out: list[tuple[str, str]] = []
+    for line in (text or "").splitlines():
+        if line.startswith((" ", "\t", "-")):
+            continue
+        m = re.match(r"^([A-Za-z0-9._-]+)\s+v?(\d+\.\d+[A-Za-z0-9._-]*)", line.strip())
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def parse_pipx_list(text: str) -> list[tuple[str, str]]:
+    """Parse `pipx list --json` -> `[(package, version)]`."""
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return []
+    venvs = data.get("venvs") if isinstance(data, dict) else None
+    if not isinstance(venvs, dict):
+        return []
+    out: list[tuple[str, str]] = []
+    for name, meta in venvs.items():
+        pkg = ((meta or {}).get("metadata") or {}).get("main_package") or {}
+        ver = str(pkg.get("package_version") or "").strip()
+        if ver:
+            out.append((str(pkg.get("package") or name), ver))
+    return out
+
+
+def runtime_items(nvm_versions: list[tuple[str, str]], formulae: dict[str, dict], eol: EolClient,
+                  *, mise_versions: list[tuple[str, str, str]] | None = None,
+                  rustup_version: str = "") -> list[Item]:
     """nvm_versions: [(version, path)]. Only runtimes past or within ~6 months of end of life."""
     candidates: list[tuple[str, str, str, str, str]] = []  # (product, version, name, location, how)
     for version, path in nvm_versions:
         v = version.lstrip("v")
         candidates.append(("nodejs", v, f"Node.js {v.split('.')[0]} (nvm)", path, "nvm"))
+    for product, version, path in (mise_versions or ()):
+        candidates.append((product, version, f"{product} {version} (mise)", path, f"mise:{product}"))
+    if rustup_version:
+        candidates.append(("rust", rustup_version, f"Rust {rustup_version} (rustup)", "rustup", "rustup"))
     for name, f in formulae.items():
         base = name.split("@")[0]
         if base in RUNTIME_PRODUCTS:
@@ -663,6 +944,10 @@ def runtime_items(nvm_versions: list[tuple[str, str]], formulae: dict[str, dict]
         rec = sup.recommended
         if how == "nvm":
             manual = f"nvm install {rec} && nvm alias default {rec}, then switch projects over and run: nvm uninstall {version}"
+        elif how.startswith("mise:"):
+            manual = f"mise use -g {product}@{rec} (and prune old versions with `mise prune`)"
+        elif how == "rustup":
+            manual = "Run `rustup update` to move to a supported Rust toolchain."
         else:
             base = how.split(":", 1)[1].split("@")[0]
             manual = f"brew install {base}@{rec} (or {base}), move projects over, then: brew uninstall {how.split(':', 1)[1]}"
@@ -678,54 +963,99 @@ def nvm_versions(root: Path | None = None) -> list[tuple[str, str]]:
 
 # --- collectors ------------------------------------------------------------------------
 
+_brew_info_lock = threading.Lock()
+_brew_info_cache: tuple[float, dict[str, dict], dict[str, dict]] | None = None
+_BREW_INFO_TTL_S = 30.0
+
+
+def invalidate_brew_cache() -> None:
+    """Drop the short-lived `brew info` cache after an upgrade so immediate rechecks read fresh state."""
+    global _brew_info_cache
+    with _brew_info_lock:
+        _brew_info_cache = None
+
+
+def _brew_installed_info() -> tuple[dict[str, dict], dict[str, dict]]:
+    """Share `brew info --json=v2 --installed` across parallel collectors in the same refresh."""
+    global _brew_info_cache
+    with _brew_info_lock:
+        now = time.time()
+        if _brew_info_cache is not None and now - _brew_info_cache[0] < _BREW_INFO_TTL_S:
+            return _brew_info_cache[1], _brew_info_cache[2]
+        info = _brew("info", "--json=v2", "--installed")
+        if not info.ok:
+            raise RuntimeError(f"brew info failed: {info.stderr[:300]}")
+        parsed = parse_brew_info(info.stdout)
+        _brew_info_cache = (time.time(), parsed[0], parsed[1])
+        return parsed
+
+
 def _brew_state() -> tuple[dict, dict[str, dict], dict[str, dict]]:
     out = _brew("outdated", "--json=v2", "--greedy")
     if not out.ok and not out.stdout.strip():  # a failed listing is not "nothing on offer"
         raise RuntimeError(f"brew outdated failed: {out.stderr[:300]}")
-    info = _brew("info", "--json=v2", "--installed")
-    if not info.ok:
-        raise RuntimeError(f"brew info failed: {info.stderr[:300]}")
-    formulae, casks = parse_brew_info(info.stdout)
+    formulae, casks = _brew_installed_info()
     return parse_brew_outdated(out.stdout), formulae, casks
 
 
 CATALOG_EVERY_S = 6 * 3600
 _catalog_at = 0.0
+_CATALOG_SETTING = "brew_catalog_updated_at"
 
 
-def refresh_brew_catalog(run: Callable[..., proc.Result] | None = None, now: float | None = None) -> bool:
+def refresh_brew_catalog(run: Callable[..., proc.Result] | None = None, now: float | None = None,
+                         store: Store | None = None) -> bool:
     """`brew update`: fetch Homebrew's current catalogue. It installs nothing. Bosun lists with Homebrew's
     automatic refresh off (so a listing never changes under it), and unattended upgrades run with it off too (so
     they install what was listed); this is the one place the catalogue moves, at most every few hours. If it
     fails (offline), the listing is of the catalogue as it stood."""
     global _catalog_at
     now = time.time() if now is None else now
-    if now - _catalog_at < CATALOG_EVERY_S:
+    last = _catalog_at
+    if store is not None:
+        try:
+            persisted = float(store.setting(_CATALOG_SETTING) or 0)
+            if persisted > last:
+                last = persisted
+        except (ValueError, TypeError):
+            pass
+    if now - last < CATALOG_EVERY_S:
         return False
     r = (run or _brew)("update", timeout=300)
     if not r.ok:
         log.warning("brew update failed (exit %s); listing from the catalogue as it stood", r.returncode)
         return False
     _catalog_at = now
+    if store is not None:
+        try:
+            store.set_setting(_CATALOG_SETTING, str(now))
+        except Exception:
+            pass
     return True
 
 
 def collect_brew(s: Settings) -> list[Item]:
     if not has_brew():
         return []
+    store = Store(s.db_path)
     try:
-        refresh_brew_catalog()
-    except Exception:  # a timeout, a missing binary: the listing below says what is wrong, if anything is
-        log.exception("brew update could not run")
-    outdated, formulae, casks = _brew_state()
-    apps = {a.path: a for a in scan_apps()}
-    try:
-        from .. import goback  # late: goback reads this module
-        put_back = goback.put_back(Store(s.db_path))
-    except Exception:
-        log.exception("could not read which apps were put back")
-        put_back = {}
-    return formula_items(outdated, formulae) + cask_items(outdated, casks, apps, ask=_asker(s), put_back=put_back)
+        try:
+            refresh_brew_catalog(store=store)
+        except Exception:  # a timeout, a missing binary: the listing below says what is wrong, if anything is
+            log.exception("brew update could not run")
+        outdated, formulae, casks = _brew_state()
+        apps = {a.path: a for a in scan_apps()}
+        try:
+            from .. import goback  # late: goback reads this module
+            put_back = goback.put_back(store)
+        except Exception:
+            log.exception("could not read which apps were put back")
+            put_back = {}
+        with appupdaters.Asker(store) as asker:
+            ask = lambda app: asker.ask(app.bundle_id, app.path, app.version, app.feed)
+            return formula_items(outdated, formulae) + cask_items(outdated, casks, apps, ask=ask, put_back=put_back)
+    finally:
+        store.close()
 
 
 def _asker(s: Settings) -> Ask:
@@ -735,27 +1065,100 @@ def _asker(s: Settings) -> Ask:
 
 def collect_mac_apps(s: Settings) -> list[Item]:
     brew = has_brew()
-    info = _brew("info", "--json=v2", "--installed") if brew else None
-    _, casks = parse_brew_info(info.stdout) if info and info.ok else ({}, {})
+    try:
+        _, casks = _brew_installed_info() if brew else ({}, {})
+    except RuntimeError:
+        casks = {}
     brew_paths = {p for c in casks.values() for p in cask_app_paths(c)}
     catalog = load_cask_catalog(s.data_dir / "cask-catalog.json")
     apps = scan_apps()
-    try:  # for the page and for `bosun query`'s neighbours: what was looked at, not only what was found
-        cov = coverage(apps, brew_paths, catalog)
-        Store(s.db_path).set_setting(COVERAGE_SETTING, json.dumps(cov))
-        log.info("mac apps: %d, of which %d can't be checked for updates", cov["apps"], len(cov["unchecked"]))
-    except Exception:
-        log.exception("recording app coverage failed")
-    return app_items(apps, brew_paths, catalog, brew=brew, ask=_asker(s), installed=set(casks))
+    store = Store(s.db_path)
+    try:
+        try:  # for the page and for `bosun query`'s neighbours: what was looked at, not only what was found
+            cov = coverage(apps, brew_paths, catalog)
+            store.set_setting(COVERAGE_SETTING, json.dumps(cov))
+            log.info("mac apps: %d, of which %d can't be checked for updates", cov["apps"], len(cov["unchecked"]))
+        except Exception:
+            log.exception("recording app coverage failed")
+        with appupdaters.Asker(store) as asker:
+            ask = lambda app: asker.ask(app.bundle_id, app.path, app.version, app.feed)
+            found = app_items(apps, brew_paths, catalog, brew=brew, ask=ask, installed=set(casks))
+        by_mas, by_itunes = _fetch_mas_versions(apps, store)
+        return found + mas_items(apps, by_mas, by_itunes)
+    finally:
+        store.close()
 
 
 def collect_softwareupdate(_: Settings) -> list[Item]:
     ver = proc.run(["sw_vers", "-productVersion"], timeout=30).stdout.strip()
     r = proc.run(["softwareupdate", "--list"], timeout=600)
-    return parse_softwareupdate(r.stdout + "\n" + r.stderr, ver)
+    if not r.ok:
+        raise RuntimeError(f"softwareupdate --list failed (exit {r.returncode}): {(r.stderr or r.stdout)[:300]}")
+    return parse_softwareupdate(r.stdout + "\n" + r.stderr, ver, _apple_installed_versions(ver))
+
+
+def _mise_versions(run: Callable[..., proc.Result] = proc.run) -> list[tuple[str, str, str]]:
+    mise = shutil.which("mise")
+    if not mise:
+        return []
+    r = run([mise, "ls", "--json"], timeout=30)
+    return parse_mise_ls(r.stdout) if r.ok else []
+
+
+def _rustup_version(run: Callable[..., proc.Result] = proc.run) -> str:
+    rustup = shutil.which("rustup")
+    rustc = shutil.which("rustc")
+    if not (rustup and rustc):
+        return ""
+    r = run([rustc, "--version"], timeout=15)
+    return parse_rustup_version(r.stdout) if r.ok else ""
+
+
+def _tool_items(run: Callable[..., proc.Result] = proc.run) -> list[Item]:
+    """Emit installed `uv tool` and `pipx` Python CLI tools (OSV-enrichable via ecosystem='PyPI')."""
+    out: list[Item] = []
+    seen: set[tuple[str, str]] = set()
+    uv = shutil.which("uv")
+    if uv:
+        r = run([uv, "tool", "list"], timeout=30)
+        if r.ok:
+            for pkg, ver in parse_uv_tool_list(r.stdout):
+                key = ("uv-tool", pkg.lower())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(Item(Source.RUNTIME, f"uv-tool:{pkg}", f"{pkg} (uv tool)", ver, None,
+                                    location="uv tool", ecosystem="PyPI",
+                                    manual=f"Upgrade with `uv tool upgrade {pkg}`."))
+    pipx = shutil.which("pipx")
+    if pipx:
+        r = run([pipx, "list", "--json"], timeout=30)
+        if r.ok:
+            for pkg, ver in parse_pipx_list(r.stdout):
+                key = ("pipx", pkg.lower())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(Item(Source.RUNTIME, f"pipx:{pkg}", f"{pkg} (pipx)", ver, None,
+                                    location="pipx", ecosystem="PyPI",
+                                    manual=f"Upgrade with `pipx upgrade {pkg}`."))
+    return out
 
 
 def collect_runtimes(s: Settings) -> list[Item]:
-    info = _brew("info", "--json=v2", "--installed") if has_brew() else None
-    formulae, _ = parse_brew_info(info.stdout) if info and info.ok else ({}, {})
-    return runtime_items(nvm_versions(), formulae, EolClient(Store(s.db_path)))
+    from ..enrich.osv import OsvClient
+
+    try:
+        formulae, _ = _brew_installed_info() if has_brew() else ({}, {})
+    except RuntimeError:
+        formulae = {}
+    store = Store(s.db_path)
+    try:
+        eol_items = runtime_items(
+            nvm_versions(), formulae, EolClient(store),
+            mise_versions=_mise_versions(), rustup_version=_rustup_version(),
+        )
+        # Audit installed `uv tool` / `pipx` tools against OSV, surfacing only vulnerable ones to avoid Batch noise
+        tools = _tool_items()
+        vuln_tools = [t for t in OsvClient(store).enrich(tools) if t.vulns_fixed or t.vulns_remaining] if tools else []
+    finally:
+        store.close()
+    return eol_items + vuln_tools

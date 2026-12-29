@@ -164,11 +164,13 @@ class Terminals:
     def get(self, job_id: int) -> Live | None:
         return self._runs.get(job_id)
 
-    def write(self, job_id: int, data: str) -> None:
+    def write(self, job_id: int, data: str, *, secret: bool = False) -> None:
         """Type into the running command. `data` goes to its terminal and is not kept anywhere."""
         live = self._runs.get(job_id)
         session = live.session if live else None
-        if session is None or not session.write(data):
+        if session is None or not session.write(data, secret=secret):
+            if session is not None and secret and session.alive():
+                raise NotRunning("The command is no longer hiding password input; your password was not sent")
             raise NotRunning("That command is not running (it has finished, or it hasn't started yet)")
 
     def stop(self, job_id: int) -> str:

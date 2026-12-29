@@ -190,7 +190,10 @@ def test_cve_check_says_whether_anyone_looked():
     assert cve_check(app) == "unchecked"
     assert cve_check(app.seen_by("NVD")) == "checked"
     assert cve_check(app.with_(vulns_fixed=(Vuln("CVE-2024-1"),))) == "checked"  # a finding is proof someone looked
-    assert cve_check(Item(Source.MACOS, "macOS", "macOS", "26.0", "26.1")) == ""  # the OS has its own updater
+    mac = Item(Source.MACOS, "macOS", "macOS", "26.0", "26.1")
+    assert cve_check(mac) == "unchecked"  # macOS, Safari, and Xcode are checked against NVD
+    assert cve_check(mac.seen_by("NVD")) == "checked"
+    assert cve_check(Item(Source.WINDOWS_UPDATE, "KB1234", "Windows", "11", "11")) == ""  # Windows Update judges itself
     assert cve_check(Item(Source.SECRET, "env", ".env", "", None)) == ""
 
 

@@ -11,6 +11,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from . import machine, proc, trace
 from .terminal import Terminals
@@ -90,7 +91,29 @@ def unattended(actor: str | None) -> bool:
     return bool(actor) and actor not in ("user", "cli", "system")
 
 
-def brew_drift(argv: list[str], run=None) -> str | None:
+def _version_matches(now: list[str], expect: str, catalog_expect: str = "") -> bool:
+    """Compare Homebrew's live `current_version` list against what Bosun listed.
+    When `catalog_expect` carries a build suffix (e.g. `1.2.3,456`), require an exact match so silent
+    rebuilds under the same marketing version are caught."""
+    if catalog_expect and "," in catalog_expect:
+        return any(v == catalog_expect for v in now)
+    if "," in expect:
+        return any(v == expect for v in now)
+    return any(v == expect or v.split(",")[0].strip() == expect for v in now)
+
+
+def _brew_upgrade_target(argv: list[str]) -> tuple[str, str, str, str] | None:
+    """Parse `(brew_bin, verb, kind, name)` from a Homebrew upgrade/reinstall/install argv, or None."""
+    for i, tok in enumerate(argv[:6]):
+        if tok == "brew" or tok.endswith("/brew"):
+            rest = argv[i + 1 :]
+            if len(rest) == 3 and rest[0] in ("upgrade", "reinstall", "install") and rest[1] in ("--formula", "--cask"):
+                return tok, rest[0], rest[1], rest[2]
+            return None
+    return None
+
+
+def brew_drift(argv: list[str], run=None, expected_catalog: str = "") -> str | None:
     """For an unattended Homebrew upgrade: why it must not run, or None. Homebrew installs whatever its
     catalogue says now, and anything (a `brew install` in a terminal) may have moved the catalogue since Bosun
     listed the version that waited. So Homebrew is asked again, one name, just before the install."""
@@ -111,10 +134,46 @@ def brew_drift(argv: list[str], run=None) -> str | None:
     except (ValueError, AttributeError, TypeError):
         return f"Not run: Homebrew could not say which version of {name} it offers now, so Bosun can't tell it is still {expect}."
     now = [str(e.get("current_version") or "") for e in entries]
-    if any(v == expect or v.split(",")[0].strip() == expect for v in now):
+    if _version_matches(now, expect, expected_catalog):
         return None
-    return (f"Not run: Homebrew now offers {name} {now[0]}, not the {expect} that waited. " if now else
+    want = expected_catalog or expect
+    return (f"Not run: Homebrew now offers {name} {now[0]}, not the {want} that waited. " if now else
             f"Not run: Homebrew no longer lists an update for {name}. ") + "Bosun decides again at its next check."
+
+
+def manual_brew_drift(keys: list[str], argv: list[str], store: Store, run=None) -> str | None:
+    """Revalidate Homebrew's catalogue right before a manual click or terminal recipe so silent version or
+    build-suffix drift (e.g. from another terminal's `brew update`) never installs an unreviewed release."""
+    n = len(_BREW_AS_LISTED)
+    if argv[:n] == _BREW_AS_LISTED or len(keys) != 1:
+        return None
+    parsed = _brew_upgrade_target(argv)
+    if parsed is None:
+        return None
+    brew, verb, kind, name = parsed
+    listed = next((d for d in (store.latest_snapshot() or {}).get("items", []) if d.get("key") == keys[0]), None)
+    if not listed or listed.get("source") not in ("brew", "brew-cask"):
+        return None
+    if verb == "reinstall" and listed.get("reinstall"):
+        return None  # put-back app: Homebrew's record is already ahead of disk, so `brew outdated` won't list it
+    expect = str(listed.get("available") or "")
+    cat_expect = str(listed.get("catalog_version") or "")
+    if not expect and not cat_expect:
+        return None
+    greedy = ["--greedy"] if kind == "--cask" else []
+    r = (run or proc.run)([*_BREW_AS_LISTED, brew, "outdated", "--json=v2", *greedy, kind, name], timeout=300)
+    try:
+        data = json.loads(r.stdout or "")
+        entries = [e for key in ("formulae", "casks") for e in data.get(key) or [] if e.get("name") == name]
+    except (ValueError, AttributeError, TypeError):
+        return (f"Not run: Homebrew could not confirm which version of {name} it offers now, so Bosun refused "
+                f"to install an unverified release (expected {cat_expect or expect}).")
+    now = [str(e.get("current_version") or "") for e in entries]
+    if _version_matches(now, expect, cat_expect):
+        return None
+    want = cat_expect or expect
+    return (f"Not run: Homebrew now offers {name} {now[0]}, not the {want} you reviewed. " if now else
+            f"Not run: Homebrew no longer lists an update for {name} (expected {want}). ") + "Refresh Bosun to review the new version first."
 
 
 
@@ -141,7 +200,8 @@ def upgrade_argv(item: Item, s: Settings, askpass: str | None = None, unattended
         case Source.NPM_GLOBAL:
             name = _check(_NPM_NAME, item.package_id, "npm package")
             ver = _check(_VERSION, item.available, "version")
-            return [machine.NPM, "install", "-g", f"{name}@{ver}"]
+            # Unattended global npm upgrades never run package install/postinstall lifecycle scripts
+            return [machine.NPM, "install", "-g", *(["--ignore-scripts"] if unattended else []), f"{name}@{ver}"]
         case Source.PIP_GLOBAL:
             name = _check(_PYPI_NAME, item.package_id, "PyPI package")
             ver = _check(_VERSION, item.available, "version")
@@ -283,20 +343,168 @@ BLOCKERS = {
 }
 
 
+def running_ps_text() -> str:
+    """Raw `ps -axo comm=` output on macOS (full executable paths, needed for `appguard.running`)."""
+    if machine.IS_WINDOWS:
+        return ""
+    return proc.run(["ps", "-axo", "comm="], timeout=30).stdout
+
+
 def running_processes() -> set[str]:
     if machine.IS_WINDOWS:
         return machine.parse_tasklist(proc.run(["tasklist", "/FO", "CSV", "/NH"], timeout=30).stdout)
-    return machine.parse_ps(proc.run(["ps", "-axo", "comm="], timeout=30).stdout)
+    return machine.parse_ps(running_ps_text())
 
 
 WAIT_LIMIT_S = 24 * 3600  # a blocked upgrade waits this long for the app to close, then gives up
 
 
-def preflight(item: Item, running: set[str] | None = None) -> str | None:
+def _running_mac_app(source: str, location: str, name: str, *, manual: bool = False,
+                     running: set[str] | None = None, ps_text: str | None = None,
+                     check_manual: bool = False) -> str | None:
+    """Check whether a macOS `.app` cask bundle is currently executing, using `appguard.running(path, ps_text)`
+    so apps whose binary differs from their bundle name (e.g. Visual Studio Code -> Electron/Code, iTerm -> iTerm2)
+    are caught accurately."""
+    if not machine.IS_MAC or source != Source.BREW_CASK.value or not (location or "").endswith(".app"):
+        return None
+    if manual and not check_manual:
+        return None
+    path = Path(location)
+    if ps_text is not None:
+        from . import appguard
+        if appguard.running(path, ps_text):
+            return f"Quit {name} first (save your work). (still running: {name})"
+        return None
+    if running is not None:
+        stem = location.rsplit("/", 1)[-1].removesuffix(".app").lower()
+        if stem and stem in running:
+            return f"Quit {name} first (save your work). (still running: {name})"
+        return None
+    if not path.is_dir():
+        return None
+    from . import appguard
+    raw = running_ps_text()
+    if appguard.running(path, raw):
+        return f"Quit {name} first (save your work). (still running: {name})"
+    return None
+
+
+def preflight(item: Item, running: set[str] | None = None, ps_text: str | None = None) -> str | None:
     """None if it's safe to start; otherwise what the user must do first."""
-    return preflight_key(item.key, running)
+    msg = preflight_key(item.key, running)
+    if msg:
+        return msg
+    return _running_mac_app(item.source.value, item.location or "", item.name, manual=bool(item.manual),
+                            running=running, ps_text=ps_text)
 
 
+def _is_brew_argv(argv: list[str]) -> bool:
+    return any(a == "brew" or a.endswith("/brew") for a in argv[:6])
+
+
+def _queued_target_version(argv: list[str] | None) -> tuple[str, str, str] | None:
+    """Extract the immutable target `(ecosystem, package, version)` encoded in a queued upgrade `argv`, if any,
+    so malware checks never drift if a newer snapshot arrives while the job sits in the queue."""
+    if not argv:
+        return None
+    for tok in argv:
+        if tok.startswith(_EXPECT):
+            return "", "", tok[len(_EXPECT):]
+    # npm install -g [--ignore-scripts] pkg@ver
+    if any(Path(a).name.lower().removesuffix(".cmd") == "npm" for a in argv[:2]) and "install" in argv[:3]:
+        spec = argv[-1]
+        if "@" in spec and spec.rfind("@") > 0:
+            pkg, ver = spec.rsplit("@", 1)
+            return "npm", pkg, ver
+    # ... -m pip install --upgrade pkg==ver
+    if "pip" in argv[:4] and "install" in argv[:6]:
+        spec = argv[-1]
+        if "==" in spec:
+            pkg, ver = spec.split("==", 1)
+            return "PyPI", pkg, ver
+    # winget upgrade --id pid ... --version ver
+    if argv[0].lower() == "winget" and "--version" in argv:
+        vi = argv.index("--version")
+        if vi + 1 < len(argv):
+            pid = argv[argv.index("--id") + 1] if "--id" in argv and argv.index("--id") + 1 < len(argv) else ""
+            return "", pid, argv[vi + 1]
+    return None
+
+
+def target_malware_refusal(keys: list[str], store: Store, *, live: bool = True,
+                           actor: str | None = None, osv_client=None,
+                           argv: list[str] | None = None) -> str:
+    """Block installing a target version reported as malware (OSV `MAL-*`).
+    - Checks the immutable target version encoded in `argv` first (preventing snapshot-drift bypasses).
+    - Positive cached malware blocks never expire on their own (stay blocked until a fresh OSV check clears them).
+    - Snapshot items already marked `target_malicious` or with `MAL-*` in `vulns_remaining` are refused immediately.
+    - For npm/PyPI targets whose `osv_target` cache is missing or older than 24h, query OSV live before install."""
+    snap = store.latest_snapshot() or {}
+    listed = {d.get("key"): d for d in snap.get("items", [])}
+    client = osv_client
+    queued = _queued_target_version(argv)
+
+    def _check_one(eco: str, pkg: str, avail: str, name: str, osv_name: str = "") -> str:
+        if not (eco and pkg and avail):
+            return ""
+        cache_key = f"{eco}:{pkg}@{avail}"
+        ever = store.cache_get("osv_target", cache_key, max_age_hours=None)
+        if isinstance(ever, dict) and ever.get("malicious"):
+            ids = ", ".join(ever.get("ids") or ["MAL"])
+            return f"Not run: {name} {avail} is reported as malware ({ids}). Bosun will not install it."
+        fresh = store.cache_get("osv_target", cache_key, max_age_hours=24)
+        if isinstance(fresh, dict) and fresh.get("malicious") is False:
+            return ""
+        if live and eco in ("npm", "PyPI"):
+            nonlocal client
+            try:
+                if client is None:
+                    import httpx
+                    from .enrich.osv import OsvClient
+                    client = OsvClient(store, httpx.Client(timeout=10, headers={"User-Agent": "bosun/1.0"}))
+                is_mal, ids = client.check_target_malware(eco, pkg, avail, osv_name)
+                if is_mal:
+                    return f"Not run: {name} {avail} is reported as malware ({', '.join(ids)}). Bosun will not install it."
+            except Exception as exc:
+                log.warning("live OSV target malware check failed for %s: %s", cache_key, exc)
+                if unattended(actor):
+                    return (f"Not run: Bosun could not reach OSV.dev to verify {name} {avail} is not malware "
+                            "before an unattended install. Retry later or install from the dashboard.")
+        return ""
+
+    # 0. Check the immutable queued target version in argv even if the snapshot moved on
+    if queued and queued[0] and queued[1] and queued[2]:
+        first_item = listed.get(keys[0]) if len(keys) == 1 else None
+        q_name = (first_item.get("name") if first_item else "") or queued[1]
+        q_osv = (first_item.get("osv_name") if first_item else "") or ""
+        bad = _check_one(queued[0], queued[1], queued[2], q_name, q_osv)
+        if bad:
+            return bad
+
+    for k in keys:
+        item = listed.get(k)
+        if not item:
+            continue
+        eco, pkg = item.get("ecosystem") or "", item.get("package_id") or ""
+        avail = item.get("available") or ""
+        name = item.get("name") or pkg or k
+        # 1. Snapshot already recorded a target-version MAL-* advisory
+        t_mal = [str(x) for x in (item.get("target_malicious") or ()) if str(x).startswith("MAL-")]
+        rem_mal = [v.get("id", "MAL") for v in (item.get("vulns_remaining") or [])
+                   if any(str(x).startswith("MAL-") for x in (v.get("id", ""), *(v.get("aliases") or ())))]
+        all_mal = list(dict.fromkeys([*t_mal, *rem_mal]))
+        if all_mal and (not queued or not queued[2] or queued[2] == avail):
+            return f"Not run: {name} {avail} is reported as malware ({', '.join(all_mal)}). Bosun will not install it."
+        versions_to_check = []
+        if queued and queued[2] and (not queued[1] or queued[1] == pkg):
+            versions_to_check.append(queued[2])
+        if avail and avail not in versions_to_check:
+            versions_to_check.append(avail)
+        for ver in versions_to_check:
+            bad = _check_one(eco, pkg, ver, name, item.get("osv_name") or "")
+            if bad:
+                return bad
+    return ""
 def preflight_key(key: str, running: set[str] | None = None) -> str | None:
     names, advice = BLOCKERS.get(key, ((), ""))
     if not names:
@@ -322,6 +530,7 @@ class Upgrader:
         self._queue: queue.Queue[tuple[int | tuple[int, ...], list[str], str, bool]] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+        self.exec_lock = threading.Lock()  # serializes upgrade execution against user-initiated app restore
 
     def start(self, item: Item, allow_password: bool = False, actor: str | None = None) -> int:
         """Queue one upgrade; returns the job id. If an app that must be closed first is running,
@@ -505,20 +714,30 @@ class Upgrader:
         except UnsafeItem:
             return False
 
-    def release_waiting(self, running: set[str] | None = None, now: float | None = None) -> list[int]:
+    def release_waiting(self, running: set[str] | None = None, now: float | None = None,
+                        ps_text: str | None = None) -> list[int]:
         """Start waiting jobs whose blocking apps have closed; give up on ones older than a day."""
         waiting = self.store.waiting_jobs()
         if not waiting:
             return []
-        running = running_processes() if running is None else running
+        if running is None and ps_text is None and machine.IS_MAC:
+            ps_text = running_ps_text()
+            running = machine.parse_ps(ps_text)
+        else:
+            running = running_processes() if running is None else running
         now = time.time() if now is None else now
         started = []
-        listed: dict[str, dict] | None = None
+        listed: dict[str, dict] = {d["key"]: d for d in (self.store.latest_snapshot() or {}).get("items", [])}
         for j in waiting:
             blocked = preflight_key(j["item_key"], running)
+            if not blocked:
+                item_d = listed.get(j["item_key"])
+                if item_d:
+                    blocked = _running_mac_app(
+                        item_d.get("source", ""), item_d.get("location", ""), item_d.get("name", j["item_key"]),
+                        manual=bool(item_d.get("manual")), running=running if ps_text is None else None,
+                        ps_text=ps_text, check_manual=True)
             if not blocked and unattended(j.get("actor")):
-                if listed is None:
-                    listed = {d["key"]: d for d in (self.store.latest_snapshot() or {}).get("items", [])}
                 if not self._still_autopilots(j, listed):
                     if self.store.cancel_waiting_job(j["id"]):
                         self.store.note_job(j["id"], "Not run: what is on offer changed while this waited for the app "
@@ -577,6 +796,10 @@ class Upgrader:
 
     def _run(self, job_id: int | tuple[int, ...], argv: list[str], in_terminal: bool = False) -> bool:
         """Each job runs as its own traced run (jobs sharing one command share one), linked to whoever queued it."""
+        with self.exec_lock:
+            return self._run_locked(job_id, argv, in_terminal)
+
+    def _run_locked(self, job_id: int | tuple[int, ...], argv: list[str], in_terminal: bool = False) -> bool:
         ids = job_id if isinstance(job_id, tuple) else (job_id,)
         job = self.store.job(ids[0]) or {}
         keys = [k for j in ids if (k := (self.store.job(j) or {}).get("item_key"))]
@@ -584,8 +807,9 @@ class Upgrader:
                        trace_id=job.get("trace_id") or None, parent=job.get("parent_trace", ""),
                        jobs=list(ids)) as run:
             log.info("job %s: %s", ",".join(map(str, ids)), " ".join(trace.redact.argv(argv)))
-            refused = self._store_copy(keys, argv)
-            if refused:  # an App Store copy of the app is there: every way in (Autopilot, a click, a recipe) stops
+            actor = job.get("actor") or None
+            refused = target_malware_refusal(keys, self.store, actor=actor, argv=argv) or self._store_copy(keys, argv)
+            if refused:  # malicious target or an App Store copy of the app is there: every way in stops
                 for j in ids:
                     self.store.finish_job(j, "failed", refused)
                 run.fail(refused)
@@ -594,25 +818,63 @@ class Upgrader:
                     self.terminal.finish(ids[0], status="failed", ended="error", note=refused, trace_id=run.trace_id)
                 return False
             if in_terminal:
-                return self._run_in_terminal(ids, keys[0] if keys else "", argv, run)
+                return self._run_in_terminal(ids, keys, argv, run)
             try:
-                drift = brew_drift(argv)
+                snap_items = {d.get("key"): d for d in (self.store.latest_snapshot() or {}).get("items", [])}
+                listed_items = [snap_items[k] for k in keys if k in snap_items]
+                listed_one = listed_items[0] if len(listed_items) == 1 else None
+                cat_ver = str(listed_one.get("catalog_version") or "") if listed_one else ""
+                drift = brew_drift(argv, expected_catalog=cat_ver) or manual_brew_drift(keys, argv, self.store)
                 if drift:
                     for j in ids:
                         self.store.finish_job(j, "failed", drift)
                     run.fail(drift)
                     return False
+                pkg_bad = self._verify_pkg_if_admin_cask(keys, argv, listed_items)
+                if pkg_bad:
+                    for j in ids:
+                        self.store.finish_job(j, "failed", pkg_bad)
+                    run.fail(pkg_bad)
+                    return False
                 guard = self._cask_guard(keys, argv)
+                if guard is not None and hasattr(guard, "unattended"):
+                    guard.unattended = unattended(actor)
                 refused = guard.before() if guard else ""
                 if refused:
                     for j in ids:
                         self.store.finish_job(j, "failed", refused)
                     run.fail(refused)
                     return False
-                r = proc.run(argv, timeout=1800)
+                # Prevent manual Homebrew clicks from silently auto-updating the tap and installing an unreviewed release;
+                # pass the app/version label via HOMEBREW_BOSUN_ASKPASS_WHAT (Homebrew preserves HOMEBREW_* env vars).
+                run_env: dict[str, str] = {}
+                if _is_brew_argv(argv) and "HOMEBREW_NO_AUTO_UPDATE=1" not in argv:
+                    run_env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+                uses_askpass = any(a.startswith("SUDO_ASKPASS=") for a in argv[:4])
+                if uses_askpass and listed_items:
+                    from . import askpass as _askpass
+                    first_l = listed_items[0]
+                    title = (first_l.get("suite") or first_l.get("name") or keys[0]) if len(listed_items) > 1 else (first_l.get("name") or keys[0])
+                    lbl = _askpass.label(title, first_l.get("installed") or "", first_l.get("available") or "")
+                    run_env["HOMEBREW_BOSUN_ASKPASS_WHAT"] = lbl
+                    run_env["BOSUN_ASKPASS_WHAT"] = lbl
+                run_kw = {"env": run_env} if run_env else {}
+                try:
+                    r = proc.run(argv, timeout=1800, **run_kw)
+                finally:
+                    if _is_brew_argv(argv):
+                        from .collectors import mac as _mac
+                        _mac.invalidate_brew_cache()
+                    if uses_askpass and not machine.IS_WINDOWS:
+                        try:
+                            import subprocess as _sp
+                            _sp.run(["/usr/bin/sudo", "-k"], stdin=_sp.DEVNULL, stdout=_sp.DEVNULL,
+                                    stderr=_sp.DEVNULL, timeout=5)
+                        except OSError:
+                            pass
                 problem = guard.after(r.ok) if guard else ""
                 if problem:
-                    self._after_rejection(guard, keys[0])
+                    self._after_rejection(guard, keys[0] if keys else "")
             except Exception as exc:  # thread boundary: record, never crash silently
                 log.exception("job %s crashed", ids)
                 for j in ids:
@@ -644,7 +906,14 @@ class Upgrader:
         """The new app was not accepted. If the earlier copy is back, remember it: Homebrew's record is now ahead
         of the app, and the collector lists the update again as a reinstall (goback.put_back). Either way the
         source is read again, so the row says what is there."""
-        self._changed.add(key.split(":", 1)[0])
+        sub_guards = getattr(guard, "guards", None)
+        if sub_guards is not None:
+            for sub_key, sub_g in sub_guards:
+                if getattr(sub_g, "put_back", False) or getattr(sub_g, "rejected", ""):
+                    self._after_rejection(sub_g, sub_key)
+            return
+        if key:
+            self._changed.add(key.split(":", 1)[0])
         if getattr(guard, "put_back", False):
             try:
                 from . import goback
@@ -668,32 +937,129 @@ class Upgrader:
             return (f"Not run: Bosun could not check whether the App Store also has a copy of this app "
                     f"({exc.__class__.__name__}). Nothing was changed. Update it yourself.")
 
+    def _verify_pkg_if_admin_cask(self, keys: list[str], argv: list[str], listed_items: list[dict] | dict | None) -> str:
+        """For macOS admin/pkg casks (single app or grouped suite), pre-fetch and check any standalone `.pkg`
+        signature before `sudo installer` can execute preinstall scripts."""
+        if not machine.IS_MAC or not keys:
+            return ""
+        items = ([listed_items] if isinstance(listed_items, dict) else list(listed_items or ()))
+        uses_askpass = any(a.startswith("SUDO_ASKPASS=") for a in argv[:4])
+        if not uses_askpass and not any(d.get("password_cask") for d in items):
+            return ""
+        parsed = _brew_upgrade_target(argv)
+        if parsed is None or parsed[2] != "--cask":
+            return ""
+        from . import caskguard
+        return caskguard.verify_fetched_pkg(parsed[3], parsed[0])
+
     def _cask_guard(self, keys: list[str], argv: list[str]):
-        """The before-and-after check for `brew upgrade --cask` or `brew reinstall --cask` of one app
-        (caskguard), or None."""
-        if len(keys) != 1 or len(argv) < 4 or argv[-2] != "--cask" or argv[-3] not in ("upgrade", "reinstall"):
+        """The before-and-after check for `brew upgrade|reinstall|install --cask` of one app or a grouped suite."""
+        parsed = _brew_upgrade_target(argv)
+        if not keys or parsed is None or parsed[2] != "--cask":
             return None
         from . import caskguard  # late: it reads the Mac collector
         from .serialize import item_from_dict
-        listed = next((d for d in (self.store.latest_snapshot() or {}).get("items", []) if d.get("key") == keys[0]), None)
-        try:
-            return caskguard.for_item(item_from_dict(listed) if listed else None, self.settings.data_dir,
-                                      chosen=self.settings.kept_apps_dir)
-        except Exception:  # the guard is an extra check: a snapshot it can't read must not stop upgrades
-            log.exception("could not set up the app check for %s", keys[0])
+        allow_mac_app = parsed[1] == "install"
+        snap_items = {d.get("key"): d for d in (self.store.latest_snapshot() or {}).get("items", [])}
+        built: list[tuple[str, object]] = []
+        for k in keys:
+            listed = snap_items.get(k)
+            if listed is None:
+                continue
+            try:
+                g = caskguard.for_item(item_from_dict(listed), self.settings.data_dir,
+                                       chosen=self.settings.kept_apps_dir, allow_mac_app=allow_mac_app)
+            except Exception as exc:  # fail closed: if guard setup crashes, refuse rather than upgrading unverified
+                log.exception("could not set up the app check for %s", k)
+                msg = (f"Not run: Bosun could not set up its developer-signature check for {k} "
+                       f"({exc.__class__.__name__}). Nothing was changed.")
+                return type("_RefusingGuard", (), {"before": lambda self, _m=msg: _m, "after": lambda self, ok: ""})()
+            if g is not None:
+                built.append((k, g))
+        if not built:
             return None
+        if len(built) == 1:
+            return built[0][1]
 
-    def _run_in_terminal(self, ids: tuple[int, ...], key: str, argv: list[str], run: trace.Run) -> bool:
+        class _MultiGuard:
+            def __init__(self, pairs: list[tuple[str, object]]):
+                self.guards = pairs
+                self.note = ""
+                self._unattended = False
+
+            @property
+            def unattended(self) -> bool:
+                return self._unattended
+
+            @unattended.setter
+            def unattended(self, val: bool) -> None:
+                self._unattended = val
+                for _, sub in self.guards:
+                    if hasattr(sub, "unattended"):
+                        sub.unattended = val  # type: ignore[attr-defined]
+
+            def before(self) -> str:
+                notes = []
+                for _, sub in self.guards:
+                    bad = sub.before()  # type: ignore[attr-defined]
+                    if bad:
+                        return bad
+                    if getattr(sub, "note", ""):
+                        notes.append(sub.note)  # type: ignore[attr-defined]
+                self.note = " ".join(notes)
+                return ""
+
+            def after(self, ok: bool) -> str:
+                problems, notes = [], []
+                for _, sub in self.guards:
+                    bad = sub.after(ok)  # type: ignore[attr-defined]
+                    if bad:
+                        problems.append(bad)
+                    elif getattr(sub, "note", ""):
+                        notes.append(sub.note)  # type: ignore[attr-defined]
+                self.note = " ".join(notes)
+                return "\n".join(problems)
+
+        return _MultiGuard(built)
+
+    def _run_in_terminal(self, ids: tuple[int, ...], keys: list[str] | str, argv: list[str], run: trace.Run) -> bool:
         """A manual run: the same job row, run record and failure hint as an upgrade; the command runs in the
         dashboard's terminal, where the person watching can answer it. `ids`: the jobs this one command serves
         (several for a suite); the terminal is the first one's."""
+        key_list = [keys] if isinstance(keys, str) else list(keys)
+        key = key_list[0] if key_list else ""
         job_id = ids[0]
 
         def finish_jobs(status: str, output: str) -> None:
             for j in ids:
                 self.store.finish_job(j, status, output)
 
+        # Revalidate Homebrew catalogue & standalone .pkg signature before launching an interactive brew recipe
+        if key_list:
+            if len(key_list) == 1:
+                drift = manual_brew_drift(key_list, argv, self.store)
+                if drift:
+                    self._guards.pop(job_id, None)
+                    finish_jobs("failed", drift)
+                    run.fail(drift)
+                    self.terminal.finish(job_id, status="failed", ended="error", note=drift, trace_id=run.trace_id)
+                    return False
+            snap_items = {d.get("key"): d for d in (self.store.latest_snapshot() or {}).get("items", [])}
+            listed_items = [snap_items[k] for k in key_list if k in snap_items]
+            pkg_bad = self._verify_pkg_if_admin_cask(key_list, argv, listed_items)
+            if pkg_bad:
+                self._guards.pop(job_id, None)
+                finish_jobs("failed", pkg_bad)
+                run.fail(pkg_bad)
+                self.terminal.finish(job_id, status="failed", ended="error", note=pkg_bad, trace_id=run.trace_id)
+                return False
+        if _is_brew_argv(argv):
+            live = self.terminal.get(job_id)
+            if live is not None:
+                live.env.setdefault("HOMEBREW_NO_AUTO_UPDATE", "1")
         guard = self._guards.pop(job_id, None)
+        if guard is None and key_list:
+            guard = self._cask_guard(key_list, argv)
         if guard:
             try:
                 refused = guard.before()
@@ -707,7 +1073,12 @@ class Upgrader:
                 return False
         try:
             r = self.terminal.execute(job_id, argv)
+            if _is_brew_argv(argv):
+                from .collectors import mac as _mac
+                _mac.invalidate_brew_cache()
             problem = guard.after(r.ok) if guard else ""
+            if problem and key:
+                self._after_rejection(guard, key)
         except Exception as exc:  # thread boundary: record, never crash silently
             log.exception("job %s crashed", job_id)
             finish_jobs("failed", f"internal error: {exc}")
@@ -717,18 +1088,19 @@ class Upgrader:
             return False
         ok = r.ok and not problem
         status = "succeeded" if ok else "cancelled" if r.ended == "stopped" else "failed"
+        unchecked = getattr(guard, "note", "") if guard and ok else ""
         output = (f"$ {' '.join(argv)}\n(exit {r.returncode})\n{r.text}" + (f"\n{r.note}" if r.note else "")
-                  + (f"\n{problem}" if problem else ""))
+                  + (f"\n{problem}" if problem else "") + (f"\n{unchecked}" if unchecked else ""))
         finish_jobs(status, output)
         hint = failure_hint(key, output) if status == "failed" else ""
         hint = "" if hint == GENERIC_HINT else hint
         if ok:
-            run.note(f"ran {key} here")
+            run.note(f"ran {key} here" + (f". {unchecked}" if unchecked else ""))
         else:
             run.fail(" ".join(x for x in (r.note, problem) if x)
                      or (f"exit {r.returncode}: {error_line(r.text)}" + (f"\n{hint}" if hint else "")),
                      status="failed" if status == "failed" else "interrupted")
         self.terminal.finish(job_id, status=status, returncode=r.returncode, ended=r.ended,
-                             note=" ".join(x for x in (r.note, problem) if x), hint=hint, trace_id=run.trace_id)
+                             note=" ".join(x for x in (r.note, problem, unchecked) if x), hint=hint, trace_id=run.trace_id)
         return ok
 

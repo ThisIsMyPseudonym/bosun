@@ -113,12 +113,16 @@ function Screen(box) {
 MC.TermScreen = Screen;  // for tests of the renderer
 
 // ---------- one run ----------
-const T = { job: null, key: null, name: "", es: null, screen: null, running: false, hidden: false, done: null };
+const T = { job: null, key: null, name: "", es: null, screen: null, running: false, hidden: false, serverHidden: false,
+            done: null, lastEventId: 0, reconnectTimer: null, reconnectTries: 0 };
 const panel = () => $("#terminal");
 const STATUS = { queued: "Waiting its turn…", running: "Running", succeeded: "Finished", failed: "Failed", cancelled: "Stopped",
                  abandoned: "Interrupted", unknown: "Gone" };
 
-function closeStream() { if (T.es) { T.es.close(); T.es = null; } }
+function closeStream() {
+  if (T.reconnectTimer) { clearTimeout(T.reconnectTimer); T.reconnectTimer = null; }
+  if (T.es) { T.es.close(); T.es = null; }
+}
 
 function setState() {
   const p = panel(); if (!p || p.hidden) return;
@@ -140,9 +144,12 @@ function setState() {
 async function send() {
   const input = panel().querySelector(".termin");
   const data = `${input.value}\n`;
+  const secret = !!T.hidden;
   input.value = "";
+  T.hidden = !!T.serverHidden;
+  setState();
   if (!T.running) return;
-  try { await api(`/api/terminal/${T.job}/input`, { method: "POST", body: JSON.stringify({ data }) }); }
+  try { await api(`/api/terminal/${T.job}/input`, { method: "POST", body: JSON.stringify({ data, secret }) }); }
   catch (e) { panel().querySelector(".termnote").textContent = e.message; }
 }
 
@@ -182,18 +189,45 @@ async function finished(d) {
   if (MC.refreshNow) MC.refreshNow().catch(() => {});
 }
 
-function listen(job) {
+function listen(job, after = 0) {
   closeStream();
-  const es = T.es = new EventSource(`/api/terminal/${job}/events`);
-  const on = (kind, fn) => es.addEventListener(kind, (e) => { if (T.es === es) fn(JSON.parse(e.data)); });
+  const suffix = after > 0 ? `?after=${after}` : "";
+  const es = T.es = new EventSource(`/api/terminal/${job}/events${suffix}`);
+  const on = (kind, fn) => es.addEventListener(kind, (e) => {
+    if (T.es !== es) return;
+    const eid = parseInt(e.lastEventId, 10);
+    if (!Number.isNaN(eid) && eid > T.lastEventId) T.lastEventId = eid;
+    T.reconnectTries = 0;
+    fn(JSON.parse(e.data));
+  });
   on("state", (d) => {
-    T.running = d.status === "running"; T.hidden = !!d.hidden;
+    T.running = d.status === "running";
+    T.serverHidden = !!d.hidden;
+    const inp = panel().querySelector(".termin");
+    // Never unmask a partially typed password on an incoming state event until the user sends or clears it.
+    T.hidden = (T.hidden && inp && inp.value.length > 0) ? true : T.serverHidden;
     if (d.command) panel().querySelector(".termcmd").textContent = `$ ${d.command}`;
     setState();
   });
   on("out", (d) => T.screen.write(d.text));
   on("done", finished);
-  es.onerror = () => { if (es.readyState === EventSource.CLOSED && T.es === es) { T.es = null; } };
+  es.onerror = () => {
+    if (T.es !== es || es.readyState !== EventSource.CLOSED) return;
+    T.es = null;
+    if (T.done || T.job !== job || panel().hidden) return;
+    const note = panel().querySelector(".termnote");
+    const retry = () => { T.reconnectTries = 0; listen(job, T.lastEventId); };
+    if (T.reconnectTries < 5) {
+      const delay = [1500, 3000, 5000, 8000, 12000][T.reconnectTries];
+      T.reconnectTries += 1;
+      note.replaceChildren("Connection to Bosun's terminal lost — reconnecting… ",
+        el("button", { class: "link accent", text: "Reconnect now", onclick: retry }));
+      T.reconnectTimer = setTimeout(() => { if (!T.done && T.job === job && !panel().hidden) listen(job, T.lastEventId); }, delay);
+    } else {
+      note.replaceChildren("Disconnected from Bosun's terminal. ",
+        el("button", { class: "link accent", text: "Reconnect", onclick: retry }));
+    }
+  };
 }
 
 function render(name) {
@@ -201,6 +235,7 @@ function render(name) {
   const box = el("div", { class: "term", role: "log", "aria-label": "Command output", tabindex: "0" });
   const input = el("input", { type: "text", class: "termin", autocomplete: "off", autocapitalize: "off", autocorrect: "off",
     spellcheck: "false", "aria-label": "Type an answer for the command", disabled: true,
+    oninput: (e) => { if (!e.target.value && T.hidden !== T.serverHidden) { T.hidden = T.serverHidden; setState(); } },
     onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); send(); } } });
   p.replaceChildren(
     el("div", { class: "termhead" }, el("h2", { text: name ? `Updating ${name}` : "Running here" }), el("span", { class: "chip termstatus" }),
@@ -217,7 +252,7 @@ function render(name) {
 // Show a run: one that was just started, or one still going after the page was reloaded.
 MC.termOpen = function termOpen(job, key, name) {
   if (T.job === job && !panel().hidden) return;
-  Object.assign(T, { job, key, name: name || "", running: false, hidden: false, done: null });
+  Object.assign(T, { job, key, name: name || "", running: false, hidden: false, serverHidden: false, done: null, lastEventId: 0, reconnectTries: 0 });
   panel().hidden = false;
   render(T.name);
   setState();

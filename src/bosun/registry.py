@@ -204,6 +204,7 @@ class QueryIn(_In):
 
 
 class AgentPolicyIn(_In):
+    install: bool | None = Field(None, description="Let agents install updates, pin MCP servers, and start or discard fixes")
     system: bool | None = Field(None, description="Let agents quit and reopen apps and open system updaters")
     external: bool | None = Field(None, description="Let agents push branches and open pull requests")
 
@@ -244,6 +245,11 @@ class AiRoutingIn(_In):
 class AiOverrideIn(_In):
     bucket: str = Field(pattern=_AI_BUCKET, description="Login bucket (e.g. claude or claude@work)")
     on: bool = Field(description="True: let background work past 75% until the window resets; False: clear")
+
+
+class ScannerPolicyIn(_In):
+    shell_history: bool | None = Field(None, description="Opt in to scanning ~/.zsh_history and ~/.bash_history for leaked credentials")
+    browser_extensions: bool | None = Field(None, description="Opt in to auditing Chromium and Firefox browser extensions (skips Safari)")
 
 
 class DiagnoseIn(TraceIn):
@@ -308,6 +314,7 @@ class TypeIn(_In):
     # exclude: what you type goes to the command's terminal and nowhere else. Not the audit trail, not the run's
     # attributes, not the log line every action writes.
     data: str = Field(min_length=1, max_length=4096, exclude=True, description="What was typed")
+    secret: bool = Field(False, description="True when the page sent password input while echo was hidden")
 
 
 class RefreshIn(_In):
@@ -467,6 +474,9 @@ SPECS: dict[str, ActionSpec] = _specs(
     ActionSpec("set_agent_policy", "Choose whether agents (Claude Code over MCP) may quit and reopen apps and open "
                "system updaters, and whether they may push branches and open pull requests",
                Risk.LOCAL, AgentPolicyIn, "POST", "/api/agents/policy", user_only=True),
+    ActionSpec("set_scanner_policy", "Turn opt-in local workstation scanners on or off (shell history credentials and "
+               "Chromium/Firefox browser extensions)",
+               Risk.LOCAL, ScannerPolicyIn, "POST", "/api/scanners/policy", user_only=True),
     ActionSpec("refresh", "Re-scan everything (2-4 minutes)", Risk.LOCAL, RefreshIn, "POST", "/api/refresh", 202),
     ActionSpec("recheck_project", "Re-scan one project now (seconds)",
                Risk.LOCAL, ProjectIn, "POST", "/api/projects/recheck"),
@@ -547,11 +557,25 @@ EXEMPT_ROUTES = {
 # --- runtime -------------------------------------------------------------------------------------------------
 Actor = str  # "user" | "autopilot" | "schedule" | "assistant" | "agent:<name>"
 
-# What an agent may do without being asked twice: read, change Bosun's own state, install. The two tiers above
-# that are each behind a setting only the user can change (set_agent_policy), off until they turn it on.
-AGENT_TIER_SETTINGS = {Risk.SYSTEM: "agents_allow_system", Risk.EXTERNAL: "agents_allow_external"}
-AGENT_TIER_WORDS = {Risk.SYSTEM: "quit and reopen apps and open system updaters",
-                    Risk.EXTERNAL: "push branches and open pull requests"}
+# What an agent may do without being asked twice: read and non-destructive local queries/refreshes only.
+# Installing/modifying software (including discarding fixes), system actions, and external actions are each
+# behind an off-by-default setting only the user can change (set_agent_policy).
+AGENT_TIER_SETTINGS = {
+    Risk.INSTALL: "agents_allow_install",
+    Risk.SYSTEM: "agents_allow_system",
+    Risk.EXTERNAL: "agents_allow_external",
+}
+AGENT_TIER_WORDS = {
+    Risk.INSTALL: "install updates, pin MCP servers, or start and discard fixes",
+    Risk.SYSTEM: "quit and reopen apps and open system updaters",
+    Risk.EXTERNAL: "push branches and open pull requests",
+}
+# Actions beyond Risk.INSTALL that mutate or destroy workspace/queue state and require the `install` switch too
+AGENT_INSTALL_ACTIONS = frozenset({"upgrade", "pin_mcp", "start_fix", "discard_fix", "cancel_job"})
+# Explicit server-side allowlist of non-destructive LOCAL actions a read-only agent may invoke by default
+AGENT_SAFE_LOCAL_ACTIONS = frozenset({
+    "refresh", "recheck_project", "explain_item", "set_view", "watch_app", "check_app",
+})
 
 
 ASSISTANT = "assistant"  # the built-in Ask Bosun assistant (assistant.py)
@@ -600,11 +624,31 @@ def agent_policy(store: Store | None) -> dict[str, bool]:
     return {risk.name.lower(): bool(store) and store.setting(key) == "1" for risk, key in AGENT_TIER_SETTINGS.items()}
 
 
-def set_agent_policy(store: Store, *, system: bool | None = None, external: bool | None = None) -> dict[str, bool]:
-    for risk, on in ((Risk.SYSTEM, system), (Risk.EXTERNAL, external)):
+def set_agent_policy(store: Store, *, install: bool | None = None, system: bool | None = None,
+                     external: bool | None = None) -> dict[str, bool]:
+    for risk, on in ((Risk.INSTALL, install), (Risk.SYSTEM, system), (Risk.EXTERNAL, external)):
         if on is not None:
             store.set_setting(AGENT_TIER_SETTINGS[risk], "1" if on else "0")
     return agent_policy(store)
+
+
+SCANNER_SETTINGS = {
+    "shell_history": "scan_shell_history",
+    "browser_extensions": "scan_browser_extensions",
+}
+
+
+def scanner_policy(store: Store | None) -> dict[str, bool]:
+    """Which opt-in local scanners the user has turned on (both off by default)."""
+    return {name: bool(store) and store.setting(key) == "1" for name, key in SCANNER_SETTINGS.items()}
+
+
+def set_scanner_policy(store: Store, *, shell_history: bool | None = None,
+                       browser_extensions: bool | None = None) -> dict[str, bool]:
+    for name, on in (("shell_history", shell_history), ("browser_extensions", browser_extensions)):
+        if on is not None:
+            store.set_setting(SCANNER_SETTINGS[name], "1" if on else "0")
+    return scanner_policy(store)
 
 
 @dataclass
@@ -676,11 +720,22 @@ class Actions:
                    "it sets a limit on what agents and automation may do")
             raise Forbidden(f"{spec.name} can only be done by you, in the Bosun dashboard: {why}")
         if is_agent(ctx.actor):
-            if spec.risk in AGENT_TIER_SETTINGS and not agent_policy(self.store)[spec.risk.name.lower()]:
-                raise Forbidden(f"{spec.name} is refused for agents: Bosun doesn't let agents {AGENT_TIER_WORDS[spec.risk]} "
-                                "until the user turns that on in the dashboard (AI usage, Agents). Ask the user to do "
-                                "this step themselves, or to turn the switch on")
-            return None
+            policy = agent_policy(self.store)
+            required: Risk | None = (
+                Risk.INSTALL if spec.name in AGENT_INSTALL_ACTIONS
+                else spec.risk if spec.risk in AGENT_TIER_SETTINGS
+                else None
+            )
+            if required is not None:
+                if not policy[required.name.lower()]:
+                    raise Forbidden(f"{spec.name} is refused for agents: Bosun doesn't let agents {AGENT_TIER_WORDS[required]} "
+                                    "until the user turns that on in the dashboard (AI usage, Agents). Ask the user to do "
+                                    "this step themselves, or to turn the switch on")
+                return None
+            if spec.risk == Risk.READ or spec.name in AGENT_SAFE_LOCAL_ACTIONS:
+                return None
+            raise Forbidden(f"{spec.name} is refused for agents: only explicitly allowed read-only and non-destructive "
+                            "actions are open to agents by default")
         if ctx.actor == TRIAGE:
             if spec.risk == Risk.READ and spec.name in TRIAGE_ALLOWED_ACTIONS:
                 return None

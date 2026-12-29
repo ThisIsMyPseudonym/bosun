@@ -38,14 +38,36 @@ _AGENT_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
 
 def load_key(data_dir: Path) -> str:
-    """This user's dashboard key, created on first use. Never logged, never sent anywhere."""
+    """This user's dashboard key, created atomically on first use. Never logged, never sent anywhere."""
     path = machine.private_dir(data_dir) / KEY_FILE
-    try:
-        key = path.read_text(encoding="utf-8").strip()
-        if len(key) >= 32:
-            return key
-    except OSError:
-        pass
+    for _ in range(3):
+        try:
+            key = path.read_text(encoding="utf-8").strip()
+            if len(key) >= 32:
+                if not machine.IS_WINDOWS:
+                    try:
+                        if path.stat().st_mode & 0o077:
+                            os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+                return key
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        key = secrets.token_urlsafe(48)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            # Another Bosun process created session.key concurrently, or an invalid/short file exists:
+            # re-read on next loop; if still invalid on final attempt, replace atomically below.
+            time.sleep(0.02)
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(key + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        return key
     key = secrets.token_urlsafe(48)
     tmp = path.with_name(f".{KEY_FILE}.{secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

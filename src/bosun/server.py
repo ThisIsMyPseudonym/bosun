@@ -32,6 +32,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from . import (appwatch, askpass, attention, auth, autopilot, diagnose, handoff, icons, kinds, listprefs, lock, machine, mcp_pin, mcp_server, notify, ptyrun, query, recipes,
@@ -49,8 +50,8 @@ from .registry import (ActionContext, ActionError, Actions, ActionSpec, AgentPol
                        AutomationIdIn, AutomationToggleIn, Conflict, ConversationIn, ConversationsIn, DecideIn, Empty,
                        Failed, FixIdIn, FixIn, Forbidden, Invalid, DiagnoseIn, JobIn, BundleIn, KeyIn, KeysIn, ListPrefsIn,
                        NotFound, OfferDecideIn, OnIn, PinIn, PrefIn, ProjectIn, RecipesIn, RefreshIn, RelaunchIn, QueryIn, Risk,
-                       RunbookIn, RunIn, RunManyIn, RunsIn, SaveAutomationIn, TraceIn, TriageFeedbackIn, TriageIn,
-                       TriageSettingsIn, TypeIn, ViewIn, UsageIn, AiLoginIn, AiLoginSetIn, AiRoutingIn, AiOverrideIn)
+                       RunbookIn, RunIn, RunManyIn, RunsIn, SaveAutomationIn, ScannerPolicyIn, TraceIn, TriageFeedbackIn,
+                       TriageIn, TriageSettingsIn, TypeIn, ViewIn, UsageIn, AiLoginIn, AiLoginSetIn, AiRoutingIn, AiOverrideIn)
 from .serialize import compact, item_from_dict
 from .store import Store
 from .providers import accounts as ai_accounts, router as ai_router, routing as ai_routing, usage as ai_usage
@@ -71,7 +72,22 @@ SIGNED_OUT = """<!doctype html><html lang="en"><head><meta charset="utf-8"><titl
 and this browser will be let in from then on.</p>
 <p>Why: Bosun can install software, so it doesn't answer other accounts or programs on this computer.</p>
 </main></body></html>"""
-OPEN_PATHS = ("/static/", "/favicon.ico", "/health")  # nothing about this machine: icons, scripts, "is it up"
+OPEN_EXACT = frozenset({"/favicon.ico", "/health"})  # nothing about this machine: icon, "is it up"
+OPEN_PREFIX = "/static/"
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB: prevents local OOM before auth/routing
+MAX_SSE_STREAMS = 12  # prevents exhausting Starlette's threadpool with unbounded SSE connections
+
+
+def _parse_last_event_id(raw: str, fallback: int) -> int:
+    """Safely parse an SSE Last-Event-ID header without risking ValueError/DoS on huge digits."""
+    s = (raw or "").strip()
+    if s and len(s) <= 12 and s.isascii() and s.isdigit():
+        return int(s)
+    return max(0, fallback)
+
+
+def _is_open(path: str) -> bool:
+    return path in OPEN_EXACT or path.startswith(OPEN_PREFIX)
 
 
 def create_app(s: Settings, store: Store | None = None, token: str | None = None,
@@ -99,9 +115,10 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if not refresh_file_lock.acquire():
             refresh_lock.release()
             return
-        refresh_state.update(running=True, rechecking=sorted(sources), trace_id=None)  # not the refresh's result
+        refresh_state.update(running=True, rechecking=sorted(sources))
         try:
             refresh_state["last_result"] = recheck(s, store, sources)
+            refresh_state["error"] = None
         except Exception:
             log.exception("re-check after upgrades failed")
         finally:
@@ -151,6 +168,21 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     explainer = Explainer(store, s.model, s.claude_sandbox)
     allowed_hosts = {f"127.0.0.1:{s.port}", f"localhost:{s.port}"}
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
+    sse_lock = threading.Lock()
+    sse_active = 0
+
+    def _acquire_sse() -> bool:
+        nonlocal sse_active
+        with sse_lock:
+            if sse_active >= MAX_SSE_STREAMS:
+                return False
+            sse_active += 1
+            return True
+
+    def _release_sse() -> None:
+        nonlocal sse_active
+        with sse_lock:
+            sse_active = max(0, sse_active - 1)
 
     app = FastAPI(title="Bosun", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -167,20 +199,20 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             response.set_cookie(cookie, value, max_age=auth.COOKIE_MAX_AGE_S, httponly=True, samesite="strict", path="/")
             return response
         triage_token = request.headers.get(auth.TRIAGE_TOKEN_HEADER)
-        if triage_token is not None and not path.startswith(OPEN_PATHS):
+        if triage_token is not None and not _is_open(path):
             return _refuse_triage(request, triage_token)
         assistant_token = request.headers.get(auth.ASSISTANT_TOKEN_HEADER)
-        if assistant_token is not None and not path.startswith(OPEN_PATHS):
+        if assistant_token is not None and not _is_open(path):
             return _refuse_assistant(request, assistant_token)
         authorization = request.headers.get("authorization")
-        if authorization is not None and not path.startswith(OPEN_PATHS):
+        if authorization is not None and not _is_open(path):
             return _refuse_agent(request, authorization, body)
         # Cookies are host-scoped, not port-scoped: another local server on 127.0.0.1:<other> is "same-site",
         # never "same-origin". Refuse cross-port browser requests before they can read data or scrape the token.
         fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        if fetch_site and fetch_site not in ("same-origin", "none") and not path.startswith(OPEN_PATHS):
+        if fetch_site and fetch_site not in ("same-origin", "none") and not _is_open(path):
             return JSONResponse({"error": "cross-origin request refused"}, status_code=403)
-        if not path.startswith(OPEN_PATHS) and not sessions.valid_cookie(request.cookies.get(cookie)):
+        if not _is_open(path) and not sessions.valid_cookie(request.cookies.get(cookie)):
             # reads too: the inventory of what's vulnerable here is exactly what an attacker wants
             if path == "/" and request.method == "GET":
                 return HTMLResponse(SIGNED_OUT, status_code=401)
@@ -189,6 +221,9 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             origin = request.headers.get("origin")
             if origin is not None and origin not in allowed_origins:
                 return JSONResponse({"error": "forbidden origin"}, status_code=403)
+            sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sec_fetch in ("cross-site", "same-site"):
+                return JSONResponse({"error": "forbidden fetch site"}, status_code=403)
             if not secrets.compare_digest(request.headers.get("x-bosun-token", "").encode("utf-8", "replace"),
                                           token.encode()):  # bytes: compare_digest refuses non-ASCII text
                 return JSONResponse({"error": "missing or invalid token"}, status_code=403)
@@ -280,9 +315,30 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        # an agent signs its request body, so read it here (Starlette replays it to the route)
-        body = await request.body() if "authorization" in request.headers else b""
-        response = _refuse(request, body) or await call_next(request)
+        response: Response | None = None
+        if request.headers.get("host", "") not in allowed_hosts:
+            response = JSONResponse({"error": "forbidden host"}, status_code=403)
+        else:
+            cl = request.headers.get("content-length", "")
+            if cl.isdigit() and int(cl) > MAX_REQUEST_BODY_BYTES:
+                response = JSONResponse({"error": "request body too large"}, status_code=413)
+        if response is None:
+            body = b""
+            if request.method not in ("GET", "HEAD") and not _is_open(request.url.path):
+                # Enforce the hard streaming body cap for all mutating/authenticated routes (prevents chunked OOM)
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > MAX_REQUEST_BODY_BYTES:
+                        response = JSONResponse({"error": "request body too large"}, status_code=413)
+                        break
+                    chunks.append(chunk)
+                if response is None:
+                    body = b"".join(chunks)
+                    request._body = body  # cache so Starlette replays it to the route
+            if response is None:
+                response = _refuse(request, body) or await call_next(request)
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = (
@@ -374,6 +430,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                 "demo": s.demo,
                 "automation_offers": adecide.waiting_offers(store),
                 "agents": registry.agent_policy(store),
+                "scanners": registry.scanner_policy(store),
                 "assistant": {"model": assistant.model if assistant else s.model,
                               "login": assistant.login if assistant else "claude"},
                 "terminal": _terminal_now(), "watches": appwatch.view(store),
@@ -495,18 +552,28 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         the stream carries only what the assistant_* actions and the assistant's own tool calls put there."""
         if getattr(request.state, "actor", "user") != "user":
             raise HTTPException(403, "the Ask Bosun panel is not open to agents")
-        last = request.headers.get("last-event-id", "")  # a reconnecting EventSource says where it got to
-        start = int(last) if last.isdigit() else max(0, after)
+        start = _parse_last_event_id(request.headers.get("last-event-id", ""), after)
+        if not _acquire_sse():
+            raise HTTPException(429, "too many open event streams")
+        released = [False]
+
+        def release_once() -> None:
+            if not released[0]:
+                released[0] = True
+                _release_sse()
 
         def lines():
-            for event in assistant.events(conversation_id, start):
-                if event is None:
-                    yield ": still here\n\n"  # keeps the connection, and notices a browser that went away
-                else:
-                    number, kind, data = event
-                    yield f"id: {number}\nevent: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+            try:
+                for event in assistant.events(conversation_id, start):
+                    if event is None:
+                        yield ": still here\n\n"  # keeps the connection, and notices a browser that went away
+                    else:
+                        number, kind, data = event
+                        yield f"id: {number}\nevent: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+            finally:
+                release_once()
 
-        return StreamingResponse(lines(), media_type="text/event-stream",
+        return StreamingResponse(lines(), media_type="text/event-stream", background=BackgroundTask(release_once),
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     # --- Bosun's terminal: a manual update, run here ---------------------------------------------------------------
@@ -599,7 +666,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if ctx.actor != "user":
             raise registry.Forbidden("Only the person at the dashboard can type into Bosun's terminal")
         try:
-            terminals.write(body.job_id, body.data)
+            terminals.write(body.job_id, body.data, secret=body.secret)
         except terminal.NotRunning as exc:
             raise Conflict(str(exc))
         return {"sent": True}
@@ -619,25 +686,35 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         Not an action: a stream, and one-way. The guard has asked for the session cookie and turned agents away."""
         if getattr(request.state, "actor", "user") != "user":
             raise HTTPException(403, "Bosun's terminal is not open to agents")
-        last = request.headers.get("last-event-id", "")
-        start = int(last) if last.isdigit() else max(0, after)
+        start = _parse_last_event_id(request.headers.get("last-event-id", ""), after)
+        if not _acquire_sse():
+            raise HTTPException(429, "too many open event streams")
         live = terminals.get(job_id)
+        released = [False]
+
+        def release_once() -> None:
+            if not released[0]:
+                released[0] = True
+                _release_sse()
 
         def lines():
-            if live is None:  # finished a while ago, or before a restart: what was kept is the job's output
-                job = store.job(job_id)
-                data = ({"status": job["status"], "ended": "gone", "output": job["output"] or "",
-                         "trace_id": job["trace_id"]} if job else {"status": "unknown", "ended": "gone"})
-                yield f"id: 1\nevent: done\ndata: {json.dumps(data)}\n\n"
-                return
-            for event in live.stream(start):
-                if event is None:
-                    yield ": still here\n\n"
-                else:
-                    number, kind, data = event
-                    yield f"id: {number}\nevent: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+            try:
+                if live is None:  # finished a while ago, or before a restart: what was kept is the job's output
+                    job = store.job(job_id)
+                    data = ({"status": job["status"], "ended": "gone", "output": job["output"] or "",
+                             "trace_id": job["trace_id"]} if job else {"status": "unknown", "ended": "gone"})
+                    yield f"id: 1\nevent: done\ndata: {json.dumps(data)}\n\n"
+                    return
+                for event in live.stream(start):
+                    if event is None:
+                        yield ": still here\n\n"
+                    else:
+                        number, kind, data = event
+                        yield f"id: {number}\nevent: {kind}\ndata: {json.dumps(data, default=str)}\n\n"
+            finally:
+                release_once()
 
-        return StreamingResponse(lines(), media_type="text/event-stream",
+        return StreamingResponse(lines(), media_type="text/event-stream", background=BackgroundTask(release_once),
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @actions.bind("relaunch_app")
@@ -667,8 +744,14 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
 
     @actions.bind("set_agent_policy")
     def set_agent_policy(ctx: ActionContext, body: AgentPolicyIn):
-        """What agents may do beyond installing. Only you: Actions.permit refuses everyone else."""
-        return registry.set_agent_policy(store, system=body.system, external=body.external)
+        """What agents may do beyond read-only inspection. Only you: Actions.permit refuses everyone else."""
+        return registry.set_agent_policy(store, install=body.install, system=body.system, external=body.external)
+
+    @actions.bind("set_scanner_policy")
+    def set_scanner_policy(ctx: ActionContext, body: ScannerPolicyIn):
+        """Opt-in local workstation scanners (shell history, browser extensions). Only you may toggle them."""
+        return registry.set_scanner_policy(store, shell_history=body.shell_history,
+                                           browser_extensions=body.browser_extensions)
 
     @actions.bind("status")
     def status(ctx: ActionContext, body: Empty):
@@ -778,10 +861,13 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             raise Conflict("Only an upgrade that is still waiting can be cancelled")
         return {"cancelled": body.job_id}
 
-    def _run_refresh(only: set[str] | None, auto_upgrade: bool, trace_id: str) -> None:
+    def _run_refresh(only: set[str] | None, auto_upgrade: bool, trace_id: str,
+                     allow_side_effects: bool = True, actor: str | None = None) -> None:
+        from . import refresh as _refresh_mod
+        tok = _refresh_mod._ALLOW_SIDE_EFFECTS.set(allow_side_effects)
         try:
             refresh_state["last_result"] = refresh(
-                s, store, only=only, auto_upgrade=auto_upgrade, upgrader=upgrader, trace_id=trace_id,
+                s, store, only=only, auto_upgrade=auto_upgrade, actor=actor, upgrader=upgrader, trace_id=trace_id,
             )
             refresh_state["error"] = None
         except Exception as exc:  # surface in UI, keep details in the log
@@ -789,6 +875,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
             refresh_state["last_result"] = None
             refresh_state["error"] = f"Refresh failed: {exc.__class__.__name__}. See server log."
         finally:
+            _refresh_mod._ALLOW_SIDE_EFFECTS.reset(tok)
             refresh_state["running"] = False
             refresh_file_lock.release()
             refresh_lock.release()
@@ -804,6 +891,15 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                               f"Known on this machine: {', '.join(sorted(COLLECTORS))}")
             if not only:
                 only = None
+        # `bosun refresh` forwards through the dashboard as agent:cli / agent:schedule so the server stays
+        # the single SQLite writer & Upgrader owner; external MCP agents stay read-only when `install` is off.
+        is_local_cli = ctx.actor in ("agent:cli", "agent:schedule")
+        agent_ro = registry.is_agent(ctx.actor) and not is_local_cli and not registry.agent_policy(store)["install"]
+        auto_upgrade = False if agent_ro else body.auto_upgrade
+        allow_side_effects = not agent_ro
+        refresh_actor = ("cli" if ctx.actor == "agent:cli"
+                         else "schedule" if ctx.actor == "agent:schedule"
+                         else ctx.actor)
         if not refresh_lock.acquire(blocking=False):
             raise Conflict("A refresh is already running")
         if not refresh_file_lock.acquire():
@@ -812,7 +908,7 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         tid = trace.new_id()
         refresh_state.update(running=True, last_result=None, error=None, rechecking=[], trace_id=tid)
         try:
-            trace.thread(_run_refresh, (only, body.auto_upgrade, tid), name="refresh")
+            trace.thread(_run_refresh, (only, auto_upgrade, tid, allow_side_effects, refresh_actor), name="refresh")
         except BaseException:
             refresh_state["running"] = False
             refresh_file_lock.release()
@@ -910,18 +1006,23 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         if not machine.IS_MAC:
             raise NotFound("Going back to a kept copy is a Mac feature")
         if ctx.actor != "user":
-            raise Invalid("Only a person at the dashboard can put an earlier copy of an app back")
-        if store.busy():
+            raise registry.Forbidden("Only a person at the dashboard can put an earlier copy of an app back")
+        if not upgrader.exec_lock.acquire(blocking=False):
             raise Invalid("An update is running: wait for it to finish, then go back")
         try:
-            out = goback.restore(appguard.kept_roots(s.data_dir, s.kept_apps_dir), body.bundle_id)
-        except goback.GoBackError as exc:
-            raise Failed(str(exc))
-        goback.remember(store, out["path"], out["left"], out["version"])
-        prefs = store.prefs()
-        for item in _items_by_key().values():
-            if item.get("location") == out["path"] and prefs.get(item["key"], {}).get("auto_upgrade"):
-                store.set_pref(item["key"], auto_upgrade=False)
+            if store.busy():
+                raise Invalid("An update is running: wait for it to finish, then go back")
+            try:
+                out = goback.restore(appguard.kept_roots(s.data_dir, s.kept_apps_dir), body.bundle_id)
+            except goback.GoBackError as exc:
+                raise Failed(str(exc))
+            goback.remember(store, out["path"], out["left"], out["version"])
+            prefs = store.prefs()
+            for item in _items_by_key().values():
+                if item.get("location") == out["path"] and prefs.get(item["key"], {}).get("auto_upgrade"):
+                    store.set_pref(item["key"], auto_upgrade=False)
+        finally:
+            upgrader.exec_lock.release()
         trace.thread(lambda: _recheck_after_upgrades({"mac-app", "brew-cask"}), name="recheck-went-back")
         return {"name": out["name"], "version": out["version"], "left": out["left"]}
 
@@ -1320,7 +1421,9 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                 store.set_state(body.key, attention.SNOOZED, until_ts=time.time() + body.days * 86400,
                                 **attention.seen(item))
             else:
-                store.set_state(body.key, body.state, **attention.seen(item))
+                until_ver = (str(item.get("available") or "")
+                             if body.state == attention.ACK and item.get("source") in ("persistence", "ai-config") else "")
+                store.set_state(body.key, body.state, until_version=until_ver, **attention.seen(item))
         if body.auto_upgrade is not None or (body.ignored is not None and body.state is None):
             store.set_pref(body.key, auto_upgrade=body.auto_upgrade,
                            ignored=body.ignored if body.state is None else None)

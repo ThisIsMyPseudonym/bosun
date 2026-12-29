@@ -51,10 +51,13 @@ Each item's details answer *"can someone hack my computer through this?"* from t
   program that took the dashboard's port while it was down can't report a refresh as done when none ran: the
   command refreshes on its own instead. `bosun mcp` checks it too, and tells the agent that the answer was not
   used, so a program on the port can't hand an agent made-up results as Bosun's.
-- What an agent may do is decided in the dashboard: read, change Bosun's own state, install. Quitting apps,
-  opening system updaters, pushing branches and opening pull requests are refused until you turn each on, and
-  no agent or automation can change those switches, the Claude budgets or Autopilot. Refused attempts are
-  recorded too. An agent never gets a password window.
+- What an agent may do is decided in the dashboard: by default external agents (`bosun mcp`) are read-only
+  (plus non-destructive local queries/refreshes with `auto_upgrade=False` and no scanner or self-update side
+  effects). Installing updates, pinning MCP servers, starting or discarding fixes, and cancelling waiting jobs
+  (`install`), quitting apps and opening system updaters (`system`), and pushing branches and opening pull
+  requests (`external`) are each off by default and refused until you turn them on under **AI usage → Agents**.
+  No agent or automation can change those switches, optional scanners, AI routing, overrides, or Autopilot.
+  Refused attempts are recorded too. An agent never gets a password window.
 - The Ask Bosun assistant is inside the dashboard and has no credential of its own. It can read. Anything else
   it asks for runs only with an approval the dashboard issued for that one action and that exact input, given
   by a request from your signed-in browser (cookie and page token); each approval is used once and lapses

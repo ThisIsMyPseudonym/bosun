@@ -8,16 +8,22 @@ from collections import Counter
 import time
 from pathlib import Path
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+import contextvars
 
 from . import appguard, attention, autopilot, icons, llm, machine, manifests, outages, scanner, selfupdate, trace, usage
 from .actions import AUTOPILOT, UnsafeItem, Upgrader
+from .collectors.ai_configs import collect_ai_configs
+from .collectors.browser_extensions import collect_browser_extensions
 from .collectors.containers import collect_dockerfiles, collect_images, dockerfile_items
 from .collectors.linux import collect_apt, collect_linux_runtimes, collect_linuxbrew, collect_snap
 from .collectors.mac import collect_brew, collect_mac_apps, collect_macos_status, collect_runtimes, collect_softwareupdate
+from .collectors.mac_persistence import collect_mac_persistence
+from .collectors.mac_posture import collect_mac_posture
 from .collectors.mcp import collect_mcp
 from .collectors.repos import collect_repos, scan_repos
 from .collectors.secrets import collect_secrets, secret_items
+from .collectors.workstation_secrets import collect_workstation_secrets
 from .collectors.system import (
     collect_choco,
     collect_npm_global,
@@ -45,13 +51,18 @@ from .serialize import item_from_dict, item_to_dict, project_to_dict
 from .store import Store
 
 log = logging.getLogger(__name__)
+_PREFETCHED_NOTES: contextvars.ContextVar[dict[str, tuple[str, str]] | None] = contextvars.ContextVar(
+    "_PREFETCHED_NOTES", default=None)
+_ALLOW_SIDE_EFFECTS: contextvars.ContextVar[bool] = contextvars.ContextVar("_ALLOW_SIDE_EFFECTS", default=True)
 
 Collector = Callable[[Settings], list[Item]]
 SHARED: dict[str, Collector] = {
     "npm-global": collect_npm_global,
     "repos": collect_repos,
     "secrets": collect_secrets,  # credentials committed to, or one `git add` away from, your repos
+    "workstation-secrets": collect_workstation_secrets,  # local dotfile credential hygiene & opt-in history scan
     "mcp": collect_mcp,  # MCP servers your AI tools load: unpinned, plain-text keys, plain http
+    "ai-configs": collect_ai_configs,  # AI agent settings, baselined repo hooks & hidden-Unicode audit
     "dockerfiles": collect_dockerfiles,
     "images": collect_images,
 }
@@ -68,6 +79,9 @@ MAC: dict[str, Collector] = {
     "mac-apps": collect_mac_apps,
     "softwareupdate": collect_softwareupdate,
     "macos-status": collect_macos_status,  # the release still supported, security responses on
+    "mac-posture": collect_mac_posture,  # FileVault, SIP, Gatekeeper, XProtect, Firewall, exposed services
+    "mac-persistence": collect_mac_persistence,  # LaunchAgents/Daemons, System Extensions (baseline + diff)
+    "browser-extensions": collect_browser_extensions,  # opt-in Chromium/Firefox extension audit (skips Safari)
     "runtimes": collect_runtimes,
 }
 LINUX: dict[str, Collector] = {
@@ -83,9 +97,11 @@ SOURCES_OF: dict[str, frozenset[str]] = {name: frozenset(srcs) for name, srcs in
     "winget": {Source.WINGET}, "choco": {Source.CHOCO}, "pip-global": {Source.PIP_GLOBAL}, "wsl-apt": {Source.WSL_APT},
     "windows": {Source.DISTRO, Source.WINDOWS_UPDATE}, "hardware": {Source.DEVICE}, "firmware": {Source.DEVICE},
     "brew": {Source.BREW, Source.BREW_CASK}, "mac-apps": {Source.MAC_APP}, "softwareupdate": {Source.MACOS},
-    "macos-status": {Source.DISTRO}, "runtimes": {Source.RUNTIME},
+    "macos-status": {Source.DISTRO}, "mac-posture": {Source.POSTURE}, "mac-persistence": {Source.PERSISTENCE},
+    "browser-extensions": {Source.BROWSER_EXT}, "runtimes": {Source.RUNTIME},
     "apt": {Source.APT, Source.DISTRO}, "snap": {Source.SNAP},
-    "npm-global": {Source.NPM_GLOBAL}, "repos": {Source.REPO}, "secrets": {Source.SECRET}, "mcp": {Source.MCP},
+    "npm-global": {Source.NPM_GLOBAL}, "repos": {Source.REPO}, "secrets": {Source.SECRET},
+    "workstation-secrets": {Source.CREDS}, "mcp": {Source.MCP}, "ai-configs": {Source.AI_CONFIG},
     "dockerfiles": {Source.CONTAINER}, "images": {Source.IMAGE},
 }.items()}
 
@@ -103,7 +119,10 @@ def _dedupe(items: list[Item]) -> list[Item]:
 ERROR_OWNER = {"brew-vulns": "brew"}
 
 
-def collect_all(s: Settings, only: set[str] | None = None) -> tuple[list[Item], list[str]]:
+COLLECTOR_TIMEOUT_S = 1800  # prevent a hung collector from wedging refresh_lock indefinitely
+
+
+def collect_all(s: Settings, only: set[str] | None = None, timeout: float = COLLECTOR_TIMEOUT_S) -> tuple[list[Item], list[str]]:
     items: list[Item] = []
     errors: list[str] = []
     chosen = {k: v for k, v in COLLECTORS.items() if not only or k in only}
@@ -113,24 +132,63 @@ def collect_all(s: Settings, only: set[str] | None = None) -> tuple[list[Item], 
             sp.set(items=len(got))
             return got
 
-    with ThreadPoolExecutor(max_workers=len(chosen) or 1) as pool:
-        futures = {name: pool.submit(trace.bound(one), name, fn) for name, fn in chosen.items()}
+    pool = ThreadPoolExecutor(max_workers=len(chosen) or 1)
+    try:
+        futures = {name: pool.submit(contextvars.copy_context().run, trace.bound(one), name, fn)
+                   for name, fn in chosen.items()}
+        deadline = time.monotonic() + timeout
         for name, fut in futures.items():
+            remaining = max(0.1, deadline - time.monotonic())
             try:
-                got = fut.result()
+                got = fut.result(timeout=remaining)
                 log.info("collector %s: %d items", name, len(got))
                 items.extend(got)
+            except FuturesTimeout:
+                log.error("collector %s timed out after %.0fs", name, timeout)
+                errors.append(f"{name}: timed out after {int(timeout)}s")
             except Exception as exc:  # one broken collector must not sink the refresh
                 log.exception("collector %s failed", name)
                 errors.append(f"{name}: {exc}")
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return _dedupe(items), errors
+
+
+def _fetch_notes(items: list[Item], store: Store, s: Settings | None) -> dict[str, tuple[str, str]]:
+    """Fetch release notes once before CVE extraction & summarization, caching `notes_url` and `notes_cves`
+    so `_named_cves` can confirm CVEs on the first run before Claude chooses a model and writes a summary."""
+    if s is None:
+        return {}
+    summarizer = Summarizer(store, s.model, s.claude_sandbox, routine_model=s.summary_model)
+    eligible = [
+        it for it in items
+        if it.source not in (Source.DISTRO, Source.WINDOWS_UPDATE, Source.POSTURE, Source.PERSISTENCE,
+                             Source.BROWSER_EXT, Source.CREDS, Source.AI_CONFIG)
+        and not it.project_scoped and it.source != Source.IMAGE and it.available
+        and summarizer.cached(it) is None
+    ]
+    if not eligible:
+        return {}
+
+    with ReleaseNotes(store=store) as notes:
+        def one(it: Item) -> tuple[str, tuple[str, str]]:
+            cache_key = f"{it.key}|{it.installed}->{it.available}"
+            url, text = notes.fetch(it)
+            store.cache_put("notes_url", cache_key, url)
+            store.cache_put("notes_cves", cache_key, list(cverecord.named(text)))
+            return it.key, (url, text)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return dict(pool.map(trace.bound(one), eligible))
 
 
 def _summarize_all(items: list[Item], store: Store, s: Settings, errors: list[str]) -> list[Item]:
     summarizer = Summarizer(store, s.model, s.claude_sandbox, routine_model=s.summary_model)
+    prefetched = _PREFETCHED_NOTES.get()
     with ReleaseNotes(store=store) as notes:
         def one(it: Item) -> Item:
-            if it.source in (Source.DISTRO, Source.WINDOWS_UPDATE):  # the OS itself: no release notes to read
+            if it.source in (Source.DISTRO, Source.WINDOWS_UPDATE, Source.POSTURE, Source.PERSISTENCE,
+                             Source.BROWSER_EXT, Source.CREDS, Source.AI_CONFIG):
                 return it if it.summary else it.with_(summary=heuristic_summary(it, ""))
             if it.project_scoped or it.source == Source.IMAGE or not it.available:  # keep what a collector already said
                 return it if it.summary else it.with_(summary=heuristic_summary(it, ""))
@@ -141,9 +199,12 @@ def _summarize_all(items: list[Item], store: Store, s: Settings, errors: list[st
                 url = store.cache_get("notes_url", cache_key) or it.release_notes_url
                 return it.with_(summary=cached, release_notes_url=url)
             with trace.span("summarize", it.key, installed=it.installed, available=it.available) as sp:
-                url, text = notes.fetch(it)
-                store.cache_put("notes_url", cache_key, url)
-                store.cache_put("notes_cves", cache_key, list(cverecord.named(text)))  # kept: a cached summary skips the fetch
+                if prefetched is not None and it.key in prefetched:
+                    url, text = prefetched[it.key]
+                else:
+                    url, text = notes.fetch(it)
+                    store.cache_put("notes_url", cache_key, url)
+                    store.cache_put("notes_cves", cache_key, list(cverecord.named(text)))
                 summary = summarizer.summarize(it, text)
                 sp.set(notes_url=url, notes_chars=len(text or ""), generated_by=summary.generated_by)
                 return it.with_(summary=summary, release_notes_url=url or it.release_notes_url)
@@ -224,12 +285,19 @@ def _rate_unrated(items: list[Item], records: cverecord.CveRecords) -> tuple[lis
     before = records.lookups
 
     def rate(v):
-        if v.cvss is not None or not v.id.startswith("CVE-") or records.lookups - before >= MAX_RATED:
+        if v.cvss is not None or records.lookups - before >= MAX_RATED:
             return v
-        rec = records.record(v.id)
-        if rec is None or rec.cvss is None:
+        cve_ids = v.cve_ids()  # covers both CVE-* ids and GHSA-* advisories carrying a CVE alias
+        if not cve_ids:
             return v
-        return type(v)(**{**v.__dict__, "cvss": rec.cvss, "vector": v.vector or rec.vector, "summary": v.summary or rec.summary})
+        for cid in cve_ids:
+            if records.lookups - before >= MAX_RATED:
+                break
+            rec = records.record(cid)
+            if rec is not None and rec.cvss is not None:
+                return type(v)(**{**v.__dict__, "cvss": rec.cvss, "vector": v.vector or rec.vector,
+                                  "summary": v.summary or rec.summary})
+        return v
 
     out = []
     for it in items:
@@ -262,8 +330,14 @@ def _finish(items: list[Item], projects: dict[str, Project], store: Store, s: Se
         except Exception as exc:
             log.exception("%s step failed", name)
             errors.append(f"{name}: {exc}")
-    with trace.span("step", "summaries", items=len(items)):
-        items = _summarize_all(items, store, s, errors)
+    # Split note fetching -> CVE confirmation -> summarization so Claude sees confirmed CVEs on the first run
+    prefetched_notes: dict[str, tuple[str, str]] = {}
+    try:
+        with trace.span("step", "fetch-notes", items=len(items)):
+            prefetched_notes = _fetch_notes(items, store, s)
+    except Exception as exc:
+        log.exception("fetch-notes step failed")
+        errors.append(f"fetch-notes: {exc}")
     try:
         with trace.span("enrich", "named-cves", items=len(items)) as sp:
             items, stats = _named_cves(items, store, kev, records)
@@ -271,6 +345,12 @@ def _finish(items: list[Item], projects: dict[str, Project], store: Store, s: Se
     except Exception as exc:
         log.exception("named-cves step failed")
         errors.append(f"named-cves: {exc}")
+    tok = _PREFETCHED_NOTES.set(prefetched_notes)
+    try:
+        with trace.span("step", "summaries", items=len(items)):
+            items = _summarize_all(items, store, s, errors)
+    finally:
+        _PREFETCHED_NOTES.reset(tok)
     with trace.span("step", "score"):
         items = classify([score(i) for i in items], projects)
     return sorted(items, key=lambda i: (-i.risk, -i.score, i.name.lower()))
@@ -322,14 +402,15 @@ def _traced(r: trace.Run, out: dict, what: str) -> dict:
 
 def refresh(s: Settings, store: Store, only: set[str] | None = None, auto_upgrade: bool = True,
             actor: str | None = None, upgrader: Upgrader | None = None,
-            trace_id: str | None = None) -> dict:
+            trace_id: str | None = None, allow_side_effects: bool = True) -> dict:
     """Collect, enrich, score, save a snapshot. With `only`, re-collect just those collectors and keep
     everything else from the latest snapshot (a collector that fails keeps its old findings too).
     When `upgrader` is provided (the running dashboard), auto-upgrades are queued on that single FIFO
     worker instead of running synchronously in parallel with it."""
     with trace.run("refresh", subject=",".join(sorted(only)) if only else "everything",
                    actor=actor, trace_id=trace_id) as r:
-        out = _traced(r, _refresh(s, store, only, auto_upgrade, upgrader=upgrader), "refresh")
+        out = _traced(r, _refresh(s, store, only, auto_upgrade, upgrader=upgrader,
+                                  allow_side_effects=allow_side_effects), "refresh")
     if not only:
         try:
             store.prune_traces()  # daily: spans for a month, runs for a year
@@ -344,34 +425,46 @@ def refresh(s: Settings, store: Store, only: set[str] | None = None, auto_upgrad
 
 
 def _refresh(s: Settings, store: Store, only: set[str] | None, auto_upgrade: bool,
-             upgrader: Upgrader | None = None) -> dict:
+             upgrader: Upgrader | None = None, allow_side_effects: bool = True) -> dict:
     started = time.time()
-    outages.clear()
     manifests.clear_caches()
     usage.clear_caches()
-    prev = store.latest_snapshot() if only else None
-    tools, errors = _update_scanner(s, store, only)
-    items, collect_errors = collect_all(s, only)
-    errors += collect_errors
+    prev = store.latest_snapshot()
+    side_effects = allow_side_effects and _ALLOW_SIDE_EFFECTS.get()
+    with outages.scope():
+        tools, errors = _update_scanner(s, store, only) if side_effects else ([], [])
+        items, collect_errors = collect_all(s, only)
+        errors += collect_errors
 
-    system = [i for i in items if not i.project_scoped]
-    repos = [i for i in items if i.project_scoped]
-    by_checkout = build_projects({i.location for i in repos})
-    repos = annotate(collapse(repos, by_checkout))
-    projects = {p.key: p for p in by_checkout.values()}
-    if prev:
-        projects = {**_projects_of(prev), **projects}  # fresh commit ages win
-    system = _enrich_system(system, store, s, errors, only)
-    items = _finish(system + repos, projects, store, s, errors)
-    errors += outages.take()  # a service that did not answer: one line each, however many lookups it cost
+        system = [i for i in items if not i.project_scoped]
+        repos = [i for i in items if i.project_scoped]
+        by_checkout = build_projects({i.location for i in repos})
+        repos = annotate(collapse(repos, by_checkout))
+        projects = {p.key: p for p in by_checkout.values()}
+        if prev:
+            projects = {**_projects_of(prev), **projects}  # fresh commit ages win
+        system = _enrich_system(system, store, s, errors, only)
+        items = _finish(system + repos, projects, store, s, errors)
+        errors += outages.take()  # a service that did not answer: one line each, however many lookups it cost
     saved = [item_to_dict(i) for i in items]
     saved_errors = errors
     if prev:
-        replaced = {src for name in only - _failed(errors) for src in SOURCES_OF.get(name, ())}
-        saved = _by_risk([d for d in prev["items"] if d["source"] not in replaced] + saved)
-        used = {d.get("project") for d in saved}
-        projects = {k: p for k, p in projects.items() if k in used}
-        saved_errors = [e for e in prev["errors"] if ERROR_OWNER.get(e.split(":", 1)[0], e.split(":", 1)[0]) not in only] + errors
+        if only:
+            replaced = {src for name in only - _failed(errors) for src in SOURCES_OF.get(name, ())}
+            saved = _by_risk([d for d in prev["items"] if d["source"] not in replaced] + saved)
+            used = {d.get("project") for d in saved}
+            projects = {k: p for k, p in projects.items() if k in used}
+            saved_errors = [e for e in prev["errors"] if ERROR_OWNER.get(e.split(":", 1)[0], e.split(":", 1)[0]) not in only] + errors
+        else:
+            # Even on a full refresh, preserve prior findings of any collector that failed so a transient error
+            # never wipes vulnerabilities or resets Autopilot's waiting period.
+            failed_sources = {src for name in _failed(errors) for src in SOURCES_OF.get(name, ())}
+            if failed_sources:
+                kept = [d for d in prev["items"] if d["source"] in failed_sources]
+                if kept:
+                    saved = _by_risk(kept + saved)
+            used = {d.get("project") for d in saved}
+            projects = {k: p for k, p in projects.items() if k in used}
     with trace.span("step", "save"):
         # every error being saved, not only this run's: a source that failed earlier and wasn't asked again
         # this time is still unread
@@ -413,7 +506,7 @@ def _refresh(s: Settings, store: Store, only: set[str] | None, auto_upgrade: boo
         if undated and autopilot.WAIT_DAYS > 0:
             errors.append(f"waiting period: {undated} updates have no first-seen date, so Autopilot holds them; "
                           "see the log for why the dates could not be saved")
-    if s.self_update and not only:  # last, so this refresh ran on one version of the code
+    if s.self_update and not only and side_effects:  # last, so this refresh ran on one version of the code
         try:
             with trace.span("step", "self-update"):
                 out = selfupdate.update(store, channel=s.update_channel, delay_hours=s.self_update_delay_hours)
@@ -440,7 +533,6 @@ def recheck(s: Settings, store: Store, sources: set[str]) -> dict:
 
 def _recheck(s: Settings, store: Store, sources: set[str]) -> dict:
     started = time.time()
-    outages.clear()
     manifests.clear_caches()
     usage.clear_caches()
     prev = store.latest_snapshot()
@@ -449,18 +541,21 @@ def _recheck(s: Settings, store: Store, sources: set[str]) -> dict:
     collectors = {COLLECTOR_FOR[x] for x in sources if x in COLLECTOR_FOR}
     if not collectors:
         return {"snapshot": prev["id"], "items": len(prev["items"]), "errors": [], "rechecked": []}
-    fresh, errors = collect_all(s, collectors)
-    fresh = [i for i in fresh if not i.project_scoped]
-    projects = _projects_of(prev)
-    fresh = _finish(_enrich_system(fresh, store, s, errors, collectors), projects, store, s, errors)
-    errors += outages.take()
+    with outages.scope():
+        fresh, errors = collect_all(s, collectors)
+        fresh = [i for i in fresh if not i.project_scoped]
+        projects = _projects_of(prev)
+        fresh = _finish(_enrich_system(fresh, store, s, errors, collectors), projects, store, s, errors)
+        errors += outages.take()
     # brew re-reads formulae and casks; a collector that failed keeps its old findings, as in a refresh
     replaced = {src for src, col in COLLECTOR_FOR.items() if col in collectors - _failed(errors)}
     kept = [d for d in prev["items"] if d["source"] not in replaced]
     merged = _by_risk(kept + [item_to_dict(i) for i in fresh])
+    kept_errors = [e for e in prev["errors"] if ERROR_OWNER.get(e.split(":", 1)[0], e.split(":", 1)[0]) not in collectors]
+    saved_errors = [*kept_errors, *errors]
     # unread: what failed now, and what had failed before and was not read again by this recheck
     unread = _unread(errors) | (_unread(prev["errors"]) - {str(getattr(src, "value", src)) for src in replaced})
-    snapshot_id = _save(merged, projects, [*prev["errors"], *errors], store, unread)
+    snapshot_id = _save(merged, projects, saved_errors, store, unread)
     log.info("recheck of %s done in %.0fs", sorted(sources), time.time() - started)
     return {"snapshot": snapshot_id, "items": len(merged), "errors": errors, "rechecked": sorted(sources)}
 
@@ -483,7 +578,6 @@ def recheck_project(s: Settings, store: Store, key: str) -> dict:
 
 def _recheck_project(s: Settings, store: Store, key: str) -> dict:
     started = time.time()
-    outages.clear()
     manifests.clear_caches()
     usage.clear_caches()
     prev = store.latest_snapshot()
@@ -492,17 +586,19 @@ def _recheck_project(s: Settings, store: Store, key: str) -> dict:
         raise ValueError("Unknown project; refresh and try again")
     checkouts = [Path(c) for c in projects[key].checkouts if Path(c).is_dir()]
     errors: list[str] = []
-    by_checkout = build_projects({str(c) for c in checkouts})
-    projects.update({p.key: p for p in by_checkout.values()})  # fresh commit age
-    found = scan_repos(s, checkouts, strict=True) + dockerfile_items(s, checkouts) + secret_items(s, checkouts)  # a failed scan must not read as "fixed"
-    fresh = _finish(annotate(collapse(found, by_checkout)), projects, store, s, errors)
-    errors += outages.take()
+    with outages.scope():
+        by_checkout = build_projects({str(c) for c in checkouts})
+        projects.update({p.key: p for p in by_checkout.values()})  # fresh commit age
+        found = scan_repos(s, checkouts, strict=True) + dockerfile_items(s, checkouts) + secret_items(s, checkouts)  # a failed scan must not read as "fixed"
+        fresh = _finish(annotate(collapse(found, by_checkout)), projects, store, s, errors)
+        errors += outages.take()
     fresh = [item_to_dict(i) for i in fresh if i.project == key]
     before = {d["key"]: d["name"] for d in prev["items"] if d.get("project") == key}
     after = {d["key"] for d in fresh}
     kept = [d for d in prev["items"] if d.get("project") != key]
     merged = _by_risk(kept + fresh)
-    snapshot_id = _save(merged, projects, [*prev["errors"], *errors], store)
+    # preserve unread sources from previous snapshot so other sources' Autopilot waiting clocks are never reset
+    snapshot_id = _save(merged, projects, [*prev["errors"], *errors], store, _unread(prev["errors"]))
     log.info("recheck of project %s done in %.0fs", key, time.time() - started)
     return {"snapshot": snapshot_id, "fixed": sorted(n for k, n in before.items() if k not in after),
             "new": sorted(d["name"] for d in fresh if d["key"] not in before), "remaining": len(fresh), "errors": errors}

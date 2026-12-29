@@ -23,6 +23,7 @@ AGENT = auth.AgentAuth(SESSION_KEY)  # signs each request
 USER = {"x-bosun-token": TOKEN}
 USER_ONLY = {"set_autopilot": {"on": True},
              "set_agent_policy": {"system": True, "external": True},
+             "set_scanner_policy": {"shell_history": True, "browser_extensions": True},
              "set_pref": {"key": "winget:Git.Git", "ignored": True}, "set_notify": {"on": False},
              # which AI CLI and whose plan sees this machine's data (a folder that exists anywhere will do)
              "add_ai_login": {"provider": "claude", "id": "work", "label": "Work", "home": tempfile.gettempdir()},
@@ -136,6 +137,9 @@ def test_the_agent_reaches_actions_only(agent):
 
 
 def test_actor_and_surface_reach_the_run_and_the_audit_trail(app, agent, user):
+    # By default agents are read-only; once the user opts in to `install`, agent upgrades run without askpass
+    assert agent.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, auth=AGENT).status_code == 403
+    registry.set_agent_policy(app.store, install=True)
     r = agent.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, auth=AGENT)
     assert r.status_code == 202
     assert app.upgrade_calls == [("winget:Git.Git", False)]  # no password window for an agent
@@ -162,7 +166,8 @@ def test_the_agent_names_itself_with_a_plain_label(app, agent):
     assert agent.post("/api/autopilot", json={"on": True}, headers={"X-Bosun-Agent": "user"}, auth=AGENT).status_code == 403
 
 
-def test_only_actions_that_change_something_say_which_run_they_were(agent):
+def test_only_actions_that_change_something_say_which_run_they_were(app, agent):
+    registry.set_agent_policy(app.store, install=True)
     assert TRACE_HEADER not in agent.get("/api/runs", auth=AGENT).headers
     r = agent.post("/api/upgrade", json={"keys": ["winget:Nope"]}, auth=AGENT)
     assert r.status_code == 404 and len(r.headers[TRACE_HEADER]) == 32  # a failed action is a run too
@@ -233,39 +238,50 @@ def test_agents_get_three_tiers_and_the_user_opens_the_other_two(app):
         except Forbidden:
             return False
 
-    gated = {n for n, sp in SPECS.items() if sp.risk in (Risk.SYSTEM, Risk.EXTERNAL)}
-    assert gated == {"relaunch_app", "open_app", "open_os_updates", "open_pr"}
-    assert {n for n, sp in SPECS.items() if not allowed(sp)} == gated | set(USER_ONLY) | PANEL | YOURS_ALONE
+    install_gated = {"upgrade", "pin_mcp", "start_fix", "discard_fix", "cancel_job"}
+    sys_ext_gated = {n for n, sp in SPECS.items() if sp.risk in (Risk.SYSTEM, Risk.EXTERNAL)}
+    assert sys_ext_gated == {"relaunch_app", "open_app", "open_os_updates", "open_pr"}
+    # Default: agents are read-only + non-destructive local; install, system, and external are all gated
+    assert {n for n, sp in SPECS.items() if not allowed(sp)} == (
+        install_gated | sys_ext_gated | set(USER_ONLY) | PANEL | YOURS_ALONE)
     for sp in SPECS.values():  # you, and Bosun's own automation, are not agents
         actions.permit(sp, ActionContext(actor="user"))
         if not sp.user_only:
             actions.permit(sp, ActionContext(actor="autopilot"))
 
+    registry.set_agent_policy(app.store, install=True)
+    assert {n for n, sp in SPECS.items() if not allowed(sp)} == sys_ext_gated | set(USER_ONLY) | PANEL | YOURS_ALONE
     registry.set_agent_policy(app.store, system=True)
     assert {n for n, sp in SPECS.items() if not allowed(sp)} == {"open_pr"} | set(USER_ONLY) | PANEL | YOURS_ALONE
     registry.set_agent_policy(app.store, external=True, system=False)
-    assert {n for n, sp in SPECS.items() if not allowed(sp)} == (gated - {"open_pr"}) | set(USER_ONLY) | PANEL | YOURS_ALONE
-    assert registry.agent_policy(None) == {"system": False, "external": False}  # nothing to say yes: no
+    assert {n for n, sp in SPECS.items() if not allowed(sp)} == (sys_ext_gated - {"open_pr"}) | set(USER_ONLY) | PANEL | YOURS_ALONE
+    assert registry.agent_policy(None) == {"install": False, "system": False, "external": False}  # nothing to say yes: no
 
 
 def test_the_switches_over_http(app, agent, user, monkeypatch):
     monkeypatch.setattr("bosun.machine.open_updates_argv", lambda: None)  # never open a real updater
+    assert agent.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, auth=AGENT).status_code == 403
+    assert agent.post("/api/fixes/1/discard", auth=AGENT).status_code == 403
     r = agent.post("/api/open-updates", auth=AGENT)
     assert r.status_code == 403 and "refused for agents" in r.json()["detail"] and "turns that on" in r.json()["detail"]
     assert agent.post("/api/fixes/1/pr", auth=AGENT).status_code == 403
-    assert user.get("/api/state").json()["agents"] == {"system": False, "external": False}
+    assert user.get("/api/state").json()["agents"] == {"install": False, "system": False, "external": False}
 
-    assert user.post("/api/agents/policy", json={"system": True}, headers=USER).json() == {"system": True, "external": False}
+    assert user.post("/api/agents/policy", json={"system": True}, headers=USER).json() == {
+        "install": False, "system": True, "external": False}
     assert agent.post("/api/open-updates", auth=AGENT).status_code == 404  # past the policy: the handler answered
     assert agent.post("/api/fixes/1/pr", auth=AGENT).status_code == 403
     assert agent.get("/api/status", auth=AGENT).json()["agents_may"] == {
-        "read": True, "local": True, "install": True, "system": True, "external": False}
+        "read": True, "local": True, "install": False, "system": True, "external": False}
 
-    assert user.post("/api/agents/policy", json={"system": False}, headers=USER).json() == {"system": False, "external": False}
+    assert user.post("/api/agents/policy", json={"install": True, "system": False}, headers=USER).json() == {
+        "install": True, "system": False, "external": False}
     assert agent.post("/api/open-updates", auth=AGENT).status_code == 403
+    assert agent.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, auth=AGENT).status_code == 202
 
 
 def test_status_is_the_short_answer(app, agent):
+    registry.set_agent_policy(app.store, install=True)
     app.store.save_snapshot([
         {**item_to_dict(Item(Source.BREW, "jq", "jq", "1.7.0", "1.7.1")), "lane": "batch", "risk": 2.0},
         {**item_to_dict(Item(Source.BREW, "openssl", "OpenSSL", "3.0", "3.1")), "lane": "now", "risk": 10.0, "kev": True},
@@ -292,6 +308,7 @@ def test_the_credential_is_masked_wherever_text_is_stored():
 
 
 def test_an_agents_request_is_held_by_the_waiting_period_and_a_click_is_not(app, agent, user, monkeypatch):
+    registry.set_agent_policy(app.store, install=True)
     monkeypatch.setattr("bosun.autopilot.WAIT_DAYS", 3)  # the fixture's item was first seen on offer just now
     before = len(app.upgrade_calls)
     r = agent.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, auth=AGENT)
@@ -305,6 +322,7 @@ def test_an_agents_request_is_held_by_the_waiting_period_and_a_click_is_not(app,
 
 def test_a_fix_for_an_exploited_flaw_is_held_a_day_for_an_agent_and_a_click_installs_it_at_once(app, agent, user, monkeypatch):
     from bosun.models import Vuln
+    registry.set_agent_policy(app.store, install=True)
     monkeypatch.setattr("bosun.autopilot.WAIT_DAYS", 3)
     fix = Item(Source.WINGET, "Git.Git", "Git", "2.50.0", "2.55.0", vulns_fixed=(Vuln("CVE-2026-1000", kev=True),))
     app.store.save_snapshot([item_to_dict(fix)], [])  # first seen on offer just now
@@ -317,6 +335,7 @@ def test_a_fix_for_an_exploited_flaw_is_held_a_day_for_an_agent_and_a_click_inst
 
 
 def test_the_upgrade_action_says_who_asked_so_an_agents_install_is_the_unattended_kind(app, agent, user):
+    registry.set_agent_policy(app.store, install=True)
     agent.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, auth=AGENT)
     user.post("/api/upgrade", json={"keys": ["winget:Git.Git"]}, headers=USER)
     by_agent, by_person = app.upgrade_actors[-2:]
@@ -333,6 +352,7 @@ def test_only_a_person_can_put_an_earlier_copy_of_an_app_back(app, agent):
 
 def test_an_agent_cannot_reinstall_what_was_put_back_and_is_told_why(app, agent, user):
     from bosun import goback
+    registry.set_agent_policy(app.store, install=True)
     cask = Item(Source.BREW_CASK, "thing", "Thing", "1.0", "2.0", location="/Applications/Thing.app", reinstall=True)
     app.store.save_snapshot([item_to_dict(cask)], [])
     goback.remember(app.store, "/Applications/Thing.app", "2.0", "1.0")

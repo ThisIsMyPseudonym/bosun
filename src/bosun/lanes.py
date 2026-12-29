@@ -102,8 +102,9 @@ def signal_reasons(item: Item) -> tuple[str, ...]:
 
 
 def readiness(item: Item) -> str:
-    if item.malicious or item.source in (Source.SECRET, Source.MCP):  # no version to wait for: the fix is in your hands
-        return "ready"
+    if item.malicious or item.source in (Source.SECRET, Source.MCP, Source.POSTURE, Source.PERSISTENCE,
+                                         Source.BROWSER_EXT, Source.CREDS, Source.AI_CONFIG):
+        return "ready"  # no version to wait for: the fix or review is in your hands
     if item.source == Source.CONTAINER:
         if item.unsupported or item.ends_soon:
             return "work" if item.available else "blocked"  # new base image: rebuild + test

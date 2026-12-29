@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from .. import kinds, llm, machine, proc  # noqa: F401  (proc: tests patch proc.run through here)
+from .. import kinds, llm, machine, proc, redact  # noqa: F401  (proc: tests patch proc.run through here)
 from ..models import Item, Summary
 from ..providers import accounts, catalog, run as ai_run
 from ..store import Store
@@ -157,13 +157,14 @@ class Summarizer:
 
     def prompt(self, item: Item, notes: str) -> str:
         vulns = "\n".join(
-            f"- {v.id} (CVSS {v.cvss if v.cvss is not None else '?'}{', ACTIVELY EXPLOITED' if v.kev else ''}): {v.summary}"
+            f"- {v.id} (CVSS {v.cvss if v.cvss is not None else '?'}{', ACTIVELY EXPLOITED' if v.kev else ''}): {redact.text(v.summary)}"
             for v in item.vulns_fixed) or "- none known"
         cut = " (truncated)" if len(notes) >= MAX_CHARS or TRIMMED in notes else ""
+        safe_notes = redact.text(notes).replace("</release_notes>", "< /release_notes>") if notes else "(no release notes found)"
         return (f"Package: {item.name} ({item.source}, id {item.package_id})\n"
                 f"Installed: {item.installed}\nAvailable: {item.available}\n\n"
                 f"Known vulnerabilities fixed by this upgrade:\n{vulns}\n\n"
-                f"<release_notes{cut}>\n{notes or '(no release notes found)'}\n</release_notes>")
+                f"<release_notes{cut}>\n{safe_notes}\n</release_notes>")
 
     def _ask(self, item: Item, notes: str, model: str, tier: Literal["light", "strong"], *,
              pin: accounts.Login | None = None, **attrs: Any) -> ai_run.Outcome:

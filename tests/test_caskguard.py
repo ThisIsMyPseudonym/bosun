@@ -406,7 +406,8 @@ def test_the_guard_is_found_for_each_way_a_cask_upgrade_is_run(tmp_path, monkeyp
     reinstall = actions.upgrade_argv(item.with_(reinstall=True), up.settings)
     for argv in (click, unattended, reinstall):
         assert up._cask_guard(["brew-cask:thing"], argv).path == path, argv
-    assert up._cask_guard(["brew-cask:thing", "brew-cask:other"], click) is None  # one command for several: not guarded
+    # Grouped cask suites are guarded too (verifying every installed bundle in the suite)
+    assert up._cask_guard(["brew-cask:thing", "brew-cask:other"], click).path == path
     assert up._cask_guard(["brew-cask:gone"], click) is None  # not in the latest check
     assert up._cask_guard(["brew:jq"], ["brew", "upgrade", "--formula", "jq"]) is None
 

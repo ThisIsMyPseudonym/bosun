@@ -1,32 +1,61 @@
-// Bosun's own window on macOS: a small native app showing the dashboard, so Bosun has its own Dock icon,
-// Cmd+Tab entry and window, not a tab or app window that belongs to a browser.
+// Bosun's own window on macOS: a lightweight native companion app with a Dock icon, optional menu bar
+// status item, Dock badge, and native notifications, showing the local dashboard in a sandboxed WebView.
 //
-// It holds no logic: the dashboard is the local web page. On launch it runs the helper next to it
+// It holds no business logic: the dashboard is the local web page. On launch it runs the helper next to it
 // (Contents/Resources/login-url, which is `bosun open --print-url`): that starts the dashboard if needed and
 // prints a one-time sign-in address, which this window loads. Only the dashboard's own address is shown
 // here; any other link opens in your browser.
 //
 // Built by `bosun install-launcher` with swiftc when the Xcode command line tools are installed.
 import Cocoa
+import UserNotifications
 import WebKit
 
 let selfTest = ProcessInfo.processInfo.environment["BOSUN_WINDOW_SELFTEST"] == "1"
+let menuBarPrefKey = "BosunShowMenuBar"
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler,
-                         WKDownloadDelegate {
+                         WKDownloadDelegate, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var web: WKWebView!
     var status: NSTextField!
+    var statusItem: NSStatusItem?
+    var statusSummaryItem: NSMenuItem?
+    var appMenuBarToggle: NSMenuItem?
     var home: URL?
     var signingIn = false
     var retryCount = 0
     var retryWork: DispatchWorkItem?
     var downloadDestinations: [ObjectIdentifier: URL] = [:]
-    var signedOut = false  // the page showing is the dashboard's 401: ⌘R signs in again rather than reloading it
+    var signedOut = false  // the page showing is 401: ⌘R signs in again rather than reloading it
+    var pageReady = false
+    var pendingHash: String? = nil
+    var urgentCount = 0
+    var statusSummary = "Checking…"
     let maxRetries = 10
 
+    var showMenuBar: Bool {
+        get { UserDefaults.standard.bool(forKey: menuBarPrefKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: menuBarPrefKey)
+            appMenuBarToggle?.state = newValue ? .on : .off
+            if newValue { setupStatusItem() } else { teardownStatusItem() }
+        }
+    }
+
+    var canUseUserNotifications: Bool {
+        !selfTest && Bundle.main.bundleIdentifier != nil
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
+        UserDefaults.standard.register(defaults: [menuBarPrefKey: true])
         buildMenu()
+        if canUseUserNotifications {
+            let center = UNUserNotificationCenter.current()
+            center.delegate = self
+            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
+
         let config = WKWebViewConfiguration()
         // The page copies prompts and commands to the clipboard. WebKit only allows that on some origins, so route
         // it through the app, which can always write the pasteboard.
@@ -37,15 +66,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         """
         config.userContentController.addUserScript(
             WKUserScript(source: bridge, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.userContentController.add(self, name: "bosunCopy")
+        for channel in ["bosunCopy", "bosunState", "bosunNotify", "bosunSignedOut"] {
+            config.userContentController.add(self, name: channel)
+        }
         web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.autoresizingMask = [.width, .height]
+        web.setValue(false, forKey: "drawsBackground")
 
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1320, height: 880),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Bosun"
+        window.backgroundColor = .windowBackgroundColor
         window.minSize = NSSize(width: 720, height: 480)
         window.center()
         window.setFrameAutosaveName("BosunMain")
@@ -61,10 +94,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         content.addSubview(status)
         window.contentView = content
         if !selfTest {
+            if showMenuBar { setupStatusItem() }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
         signIn()
+    }
+
+    // --- menu bar companion --------------------------------------------------------------------------------
+    func setupStatusItem() {
+        guard !selfTest, statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        let menu = NSMenu()
+        let summaryItem = NSMenuItem(title: statusSummary, action: nil, keyEquivalent: "")
+        summaryItem.isEnabled = false
+        menu.addItem(summaryItem)
+        menu.addItem(.separator())
+
+        let openItem = NSMenuItem(title: "Open Bosun", action: #selector(openWindow(_:)), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let refreshItem = NSMenuItem(title: "Check for Updates Now", action: #selector(triggerRefresh(_:)), keyEquivalent: "")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        menu.addItem(.separator())
+        let hideItem = NSMenuItem(title: "Hide Menu Bar Icon", action: #selector(toggleMenuBar(_:)), keyEquivalent: "")
+        hideItem.target = self
+        menu.addItem(hideItem)
+
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Bosun", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        item.menu = menu
+        statusItem = item
+        statusSummaryItem = summaryItem
+        updateCompanionChrome()
+    }
+
+    func teardownStatusItem() {
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+            statusSummaryItem = nil
+        }
+    }
+
+    func updateCompanionChrome() {
+        NSApp.dockTile.badgeLabel = urgentCount > 0 ? "\(urgentCount)" : nil
+        NSApp.dockTile.display()
+        statusSummaryItem?.title = statusSummary
+        if let btn = statusItem?.button {
+            let symbol = urgentCount > 0 ? "exclamationmark.shield.fill" : "shield.checkered"
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Bosun") {
+                img.isTemplate = true
+                btn.image = img
+                btn.imagePosition = urgentCount > 0 ? .imageLeading : .imageOnly
+            }
+            btn.title = urgentCount > 0 ? " \(urgentCount)" : ""
+            btn.toolTip = "Bosun — \(statusSummary)"
+        }
     }
 
     func emitJSON(_ payload: [String: Any]) {
@@ -101,15 +191,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     self.fail("Bosun could not be started: \(error.localizedDescription)")
                 }
             }
+            // Guard against a hung helper so the window never wedges permanently on launch.
+            let timeoutLock = NSLock()
+            var timedOut = false
+            let killer = DispatchWorkItem {
+                timeoutLock.lock()
+                let running = task.isRunning
+                if running { timedOut = true }
+                timeoutLock.unlock()
+                if running { task.terminate() }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 15.0, execute: killer)
             let data = out.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
+            killer.cancel()
+            timeoutLock.lock()
+            let didTimeout = timedOut
+            timeoutLock.unlock()
+
             let line = String(data: data, encoding: .utf8)?
                 .split(separator: "\n").last.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
             DispatchQueue.main.async {
                 self.signingIn = false
+                if didTimeout {
+                    return self.scheduleRetry()
+                }
                 guard task.terminationStatus == 0, let url = URL(string: line), self.isLocal(url) else {
                     return self.fail("Bosun didn't start. Details are in its log: ~/Library/Application Support/bosun/bosun.log")
                 }
+                self.signedOut = false
                 self.home = url
                 self.web.load(URLRequest(url: url))
             }
@@ -156,6 +266,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let expectedPort = home.port ?? 80
         let localHost = origin.host == "127.0.0.1" || origin.host == "localhost"
         return origin.protocol == "http" && localHost && origin.port == expectedPort
+    }
+
+    func safeHash(_ raw: String) -> String? {
+        guard raw.hasPrefix("#/"), raw.count <= 200 else { return nil }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#/_:%.-")
+        return raw.unicodeScalars.allSatisfy { allowed.contains($0) } ? raw : nil
     }
 
     func safeFilename(_ raw: String) -> String {
@@ -207,6 +323,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         retryWork?.cancel()
         retryWork = nil
         status.isHidden = true
+        pageReady = true
+        if let hash = pendingHash {
+            pendingHash = nil
+            web.callAsyncJavaScript("window.location.hash = h;", arguments: ["h": hash], in: nil, in: .page,
+                                    completionHandler: nil)
+        }
         if selfTest { runSelfTest() }
     }
 
@@ -246,16 +368,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
     }
 
-    // --- clipboard and downloads ---------------------------------------------------------------------------
+    // --- JS -> Swift bridges (clipboard, status badge, native notifications, sign-out hint) ----------------
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "bosunCopy",
-              message.frameInfo.isMainFrame,
+        guard message.frameInfo.isMainFrame,
               isHomeOrigin(message.frameInfo.securityOrigin),
               let url = message.frameInfo.request.url ?? web.url,
-              isHome(url),
-              let text = message.body as? String else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+              isHome(url) else { return }
+
+        switch message.name {
+        case "bosunCopy":
+            guard let text = message.body as? String else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+
+        case "bosunSignedOut":
+            signedOut = true
+
+        case "bosunState":
+            guard let dict = message.body as? [String: Any] else { return }
+            let urgent = max(0, min(999, (dict["urgent"] as? NSNumber)?.intValue ?? 0))
+            let summary = ((dict["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            urgentCount = urgent
+            statusSummary = summary.isEmpty ? (urgent > 0 ? "\(urgent) urgent" : "All clear") : String(summary.prefix(120))
+            updateCompanionChrome()
+
+        case "bosunNotify":
+            guard canUseUserNotifications, let dict = message.body as? [String: Any] else { return }
+            let title = String(((dict["title"] as? String) ?? "Bosun").prefix(120))
+            let body = String(((dict["body"] as? String) ?? "").prefix(400))
+            guard !body.isEmpty else { return }
+            let noteId = String(((dict["id"] as? String) ?? UUID().uuidString).prefix(80))
+            let urgent = (dict["urgent"] as? Bool) ?? false
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            if let hash = (dict["hash"] as? String).flatMap(safeHash) {
+                content.userInfo = ["hash": hash]
+            }
+            if #available(macOS 12.0, *) {
+                content.interruptionLevel = urgent ? .timeSensitive : .active
+            }
+            let req = UNNotificationRequest(identifier: noteId, content: content, trigger: nil)
+            UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+
+        default:
+            return
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let targetHash = (response.notification.request.content.userInfo["hash"] as? String).flatMap(safeHash)
+        DispatchQueue.main.async {
+            self.openWindow(nil)
+            if let hash = targetHash {
+                if self.pageReady, let url = self.web.url, self.isHome(url) {
+                    self.web.callAsyncJavaScript("window.location.hash = h;", arguments: ["h": hash], in: nil, in: .page,
+                                                 completionHandler: nil)
+                } else {
+                    self.pendingHash = hash
+                }
+            }
+            completionHandler()
+        }
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
@@ -298,7 +479,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     // --- app behaviour --------------------------------------------------------------------------------------
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { return true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return selfTest || !showMenuBar
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { openWindow(nil) }
+        return true
+    }
+
+    @objc func openWindow(_ sender: Any?) {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func triggerRefresh(_ sender: Any?) {
+        if let current = web.url, isHome(current), !signedOut {
+            web.evaluateJavaScript("document.getElementById('refresh')?.click();", completionHandler: nil)
+        } else {
+            signIn()
+        }
+    }
+
+    @objc func toggleMenuBar(_ sender: Any?) {
+        showMenuBar = !showMenuBar
+    }
 
     @objc func reload(_ sender: Any?) {
         retryCount = 0
@@ -309,6 +514,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
+    @objc func focusFind(_ sender: Any?) {
+        openWindow(nil)
+        web.evaluateJavaScript("(() => { const b = document.querySelector('.find input'); if (b) { b.focus(); b.select(); } })()",
+                               completionHandler: nil)
+    }
+
+    @objc func goBack(_ sender: Any?) { if web.canGoBack { web.goBack() } }
+    @objc func goForward(_ sender: Any?) { if web.canGoForward { web.goForward() } }
     @objc func zoomIn(_ sender: Any?) { web.pageZoom = min(2.0, web.pageZoom + 0.1) }
     @objc func zoomOut(_ sender: Any?) { web.pageZoom = max(0.6, web.pageZoom - 0.1) }
     @objc func zoomReset(_ sender: Any?) { web.pageZoom = 1.0 }
@@ -317,10 +530,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let main = NSMenu()
         let app = NSMenuItem(); main.addItem(app)
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About Bosun", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let mbItem = NSMenuItem(title: "Show Menu Bar Icon", action: #selector(toggleMenuBar(_:)), keyEquivalent: "")
+        mbItem.target = self
+        mbItem.state = showMenuBar ? .on : .off
+        appMenu.addItem(mbItem)
+        appMenuBarToggle = mbItem
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Bosun", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Bosun", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         app.submenu = appMenu
+
         let edit = NSMenuItem(); main.addItem(edit)
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -330,12 +552,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let findItem = NSMenuItem(title: "Find…", action: #selector(focusFind(_:)), keyEquivalent: "f")
+        findItem.target = self
+        editMenu.addItem(findItem)
         edit.submenu = editMenu
+
         let view = NSMenuItem(); main.addItem(view)
         let viewMenu = NSMenu(title: "View")
         let reloadItem = NSMenuItem(title: "Reload", action: #selector(reload(_:)), keyEquivalent: "r")
         reloadItem.target = self
         viewMenu.addItem(reloadItem)
+        viewMenu.addItem(.separator())
+        for (title, sel, key) in [("Back", #selector(goBack(_:)), "["),
+                                  ("Forward", #selector(goForward(_:)), "]")] {
+            let item = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+            item.target = self
+            viewMenu.addItem(item)
+        }
         viewMenu.addItem(.separator())
         for (title, sel, key) in [("Actual Size", #selector(zoomReset(_:)), "0"),
                                   ("Zoom In", #selector(zoomIn(_:)), "+"),
@@ -344,7 +578,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             item.target = self
             viewMenu.addItem(item)
         }
+        let zoomEq = NSMenuItem(title: "Zoom In", action: #selector(zoomIn(_:)), keyEquivalent: "=")
+        zoomEq.target = self
+        zoomEq.isAlternate = true
+        zoomEq.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(zoomEq)
         view.submenu = viewMenu
+
         let win = NSMenuItem(); main.addItem(win)
         let winMenu = NSMenu(title: "Window")
         winMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")

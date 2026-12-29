@@ -47,12 +47,16 @@ REACH_EXPLAIN = {
 
 
 def parse_vector(vector: str) -> dict[str, str]:
-    return dict(part.split(":", 1) for part in vector.split("/")[1:] if ":" in part)
+    """Parse CVSS v2 (`AV:N/AC:L/Au:N/...`), v3 (`CVSS:3.1/...`), and v4 (`CVSS:4.0/...`) vector strings."""
+    parts = [p for p in (vector or "").split("/") if ":" in p]
+    if parts and parts[0].upper().startswith("CVSS:"):
+        parts = parts[1:]
+    return dict(part.split(":", 1) for part in parts)
 
 
 def reach(v: Vuln) -> str:
     m = parse_vector(v.vector) if v.vector else {}
-    av, pr, ui = m.get("AV"), m.get("PR"), m.get("UI")
+    av, pr, au, ui = m.get("AV"), m.get("PR"), m.get("Au"), m.get("UI")
     if not av:
         return "unknown"
     if av == "P":
@@ -63,13 +67,26 @@ def reach(v: Vuln) -> str:
         return "needs_action"
     if av == "A":
         return "adjacent"
+    if au is not None:  # CVSS v2 Authentication: N = none, S/M = requires auth
+        return "remote" if au == "N" else "remote_auth"
     return "remote" if pr in (None, "N") else "remote_auth"
+
+
+def _best_cia(m: dict[str, str], keys: tuple[str, ...]) -> str:
+    """Highest impact level across CVSS v3 (C/I/A), v4 Vulnerable+Subsequent (VC/SC, VI/SI, VA/SA), and v2 (C/P)."""
+    rank = {"H": 2, "C": 2, "L": 1, "P": 1, "N": 0}
+    best = 0
+    for k in keys:
+        best = max(best, rank.get(m.get(k, ""), 0))
+    return "H" if best == 2 else "L" if best == 1 else "N"
 
 
 def impact(v: Vuln) -> str:
     """What an attacker gets, in words."""
     m = parse_vector(v.vector) if v.vector else {}
-    c, i, a = m.get("C") or m.get("VC"), m.get("I") or m.get("VI"), m.get("A") or m.get("VA")
+    c = _best_cia(m, ("C", "VC", "SC"))
+    i = _best_cia(m, ("I", "VI", "SI"))
+    a = _best_cia(m, ("A", "VA", "SA"))
     parts = []
     if c == "H" and i == "H":
         parts.append("full compromise of the affected component (read and change data)")
@@ -128,7 +145,7 @@ class EpssClient:
                 outages.note("epss", "FIRST's exploit-likelihood scores",
                              "those scores may be missing or out of date until it does",
                              unreadable=not isinstance(exc, httpx.HTTPError))
-                for c in chunk:  # an old answer beats none
+                for c in missing[start:]:  # an old answer beats none across all remaining un-fetched chunks
                     old = self.store.cache_get("epss", c)
                     if old:
                         out[c] = tuple(old)

@@ -121,7 +121,14 @@ class _Sink:
     def __init__(self, path: Path):
         self.path = path
         self.db = sqlite3.connect(path, check_same_thread=False, timeout=10, isolation_level=None)
-        self.db.execute("PRAGMA journal_mode=WAL")
+        for attempt in range(8):
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         self.lock = threading.Lock()
 
     def write(self, sql: str, args: tuple) -> None:
@@ -295,28 +302,44 @@ def instrument_httpx() -> None:
 
 
 # --- housekeeping ------------------------------------------------------------------------------------------------
+def _write_tx(db: sqlite3.Connection, fn):
+    if db.in_transaction:
+        return fn()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        out = fn()
+        db.execute("COMMIT")
+        return out
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
 def mark_interrupted(db: sqlite3.Connection, process: str | None = None) -> int:
     """Runs a dead process left as running: the dashboard's own at its start, anything older than STALE_RUN_HOURS."""
     now = time.time()
-    with db:
-        n = db.execute("UPDATE runs SET status='interrupted', finished=?, error='the process stopped before it finished' "
-                       "WHERE status='running' AND (started < ? OR (? IS NOT NULL AND process=? AND pid != ?))",
-                       (now, now - STALE_RUN_HOURS * 3600, process, process, os.getpid())).rowcount
-    return n
+    return _write_tx(db, lambda: db.execute(
+        "UPDATE runs SET status='interrupted', finished=?, error='the process stopped before it finished' "
+        "WHERE status='running' AND (started < ? OR (? IS NOT NULL AND process=? AND pid != ?))",
+        (now, now - STALE_RUN_HOURS * 3600, process, process, os.getpid()),
+    ).rowcount)
 
 
 def prune(db: sqlite3.Connection, now: float | None = None, span_days: float = SPAN_RETENTION_DAYS,
           run_days: float = RUN_RETENTION_DAYS) -> dict[str, int]:
     """Keep the database small: spans and log events for a month, runs for a year."""
     now = time.time() if now is None else now
-    with db:
+    def _do() -> dict[str, int]:
         spans = db.execute("DELETE FROM spans WHERE started < ?", (now - span_days * 86400,)).rowcount
         logs = db.execute("DELETE FROM log_events WHERE ts < ?", (now - span_days * 86400,)).rowcount
         logs += db.execute("DELETE FROM log_events WHERE id <= (SELECT MAX(id) FROM log_events) - ?",
                            (MAX_LOG_EVENTS,)).rowcount
         runs = db.execute("DELETE FROM runs WHERE started < ?", (now - run_days * 86400,)).rowcount
+        return {"spans": spans, "log_events": logs, "runs": runs}
+    counts = _write_tx(db, _do)
     mark_interrupted(db)
-    return {"spans": spans, "log_events": logs, "runs": runs}
+    return counts
 
 
 LAUNCH_LOGS = ("launchd.log", "launcher.log")  # written by launchd and the launcher script, not by Bosun's own handlers

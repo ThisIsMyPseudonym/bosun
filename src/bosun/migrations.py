@@ -792,9 +792,18 @@ def backup(db: sqlite3.Connection, path: Path, version: int) -> Path:
     source, target = sqlite3.connect(path, timeout=30), sqlite3.connect(tmp)
     try:
         source.backup(target)
-    finally:
+    except BaseException:
         target.close()
         source.close()
+        tmp.unlink(missing_ok=True)
+        raise
+    target.close()
+    source.close()
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
     _put_into_place(tmp, dest)
     pattern = re.compile(rf"{re.escape(path.name)}\.bak-v\d+")
     olds = []
@@ -857,10 +866,19 @@ def claim(db: sqlite3.Connection, checkout: Path | None = None, path: Path | Non
     if path is None:
         row = db.execute("PRAGMA database_list").fetchone()
         path = Path(row[2]) if row and row[2] else None
-    with db:
+    started_tx = not db.in_transaction
+    if started_tx:
+        db.execute("BEGIN IMMEDIATE")
+    try:
         db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (OWNER, str(Path(checkout or _checkout()).resolve())))
         if path is not None:
             db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (OWNER_DB, str(Path(path).resolve())))
+        if started_tx:
+            db.execute("COMMIT")
+    except BaseException:
+        if started_tx and db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
 
 
 def claim_file(path: Path, checkout: Path | None = None) -> None:
@@ -892,8 +910,10 @@ def refuse_foreign_checkout(db: sqlite3.Connection, path: Path, start: int, know
         return
     try:
         rows = dict(db.execute("SELECT key, value FROM settings WHERE key IN (?, ?)", (OWNER, OWNER_DB)).fetchall())
-    except sqlite3.Error:
-        return  # no settings table yet: a new database has no owner to protect
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return  # no settings table yet: a new database has no owner to protect
+        raise  # transient lock or other error: fail closed rather than bypassing ownership guard
     owner, where, here = rows.get(OWNER, ""), rows.get(OWNER_DB, ""), _checkout()
     if not owner or _same(owner, here):
         return
@@ -911,9 +931,6 @@ def refuse_foreign_checkout(db: sqlite3.Connection, path: Path, start: int, know
 def migrate(db: sqlite3.Connection, path: Path | None = None,
             migrations: tuple[Migration, ...] = MIGRATIONS) -> list[int]:
     """Apply every pending migration in order. Returns the versions applied by this call."""
-    db.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
-               "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied REAL NOT NULL)")
-    db.commit()
     known = latest_version(migrations)
     start = current_version(db)
     if start >= known:
@@ -922,6 +939,15 @@ def migrate(db: sqlite3.Connection, path: Path | None = None,
         return []
     if path is not None:
         refuse_foreign_checkout(db, path, start, known)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
+                   "version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied REAL NOT NULL)")
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
     if path is not None and _has_user_tables(db):  # v0 with tables = a database from before migrations
         # under the write lock, and only while a migration is still pending: a copy made before another process
         # migrated, put into place after it, would replace the backup migration 8 scrubbed with an unscrubbed one

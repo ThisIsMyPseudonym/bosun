@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import logging
 import os
+import plistlib
 import re
 import shutil
 import stat
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -32,17 +34,29 @@ log = logging.getLogger(__name__)
 
 CODESIGN = "/usr/bin/codesign"
 SPCTL = "/usr/sbin/spctl"
+PKGUTIL = "/usr/sbin/pkgutil"
 CP = "/bin/cp"
 KEEP_DAYS = 14
 KEEP_MAX_BYTES = 4 * 1024 ** 3  # all the kept copies together; the oldest go first (see prune)
 REJECTED_KEEP = 5  # bundles set aside as not to be run: this many of the newest stay, older ones are removed
-_REJECTED = re.compile(r"(?P<name>.+)-(?P<when>\d{8}-\d{6})\.rejected")
+_REJECTED = re.compile(r"(?P<name>.+)-(?P<when>\d{8}-\d{6})(?:-\d+)?\.rejected")
 ORIGIN = "origin"  # beside a kept bundle: the path it was copied from
 MARK = ".bosun-kept"  # beside a kept bundle: Bosun made this folder, so its pruning may remove it
 
 _TEAM = re.compile(r"^TeamIdentifier=([A-Z0-9]{10})$", re.M)
 _AUTHORITY = re.compile(r"^Authority=(.+)$", re.M)
+_CODE_ID = re.compile(r"^Identifier=(.+)$", re.M)
+_FLAGS_RUNTIME = re.compile(r"^CodeDirectory\b.*flags=0x[0-9a-f]+\([^)]*\bruntime\b", re.M | re.I)
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")  # a bundle id or a version, as a folder name
+
+# Entitlements that weaken macOS code-signing or allow dylib injection/debugging if unexpectedly introduced
+DANGEROUS_ENTITLEMENTS = frozenset({
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.get-task-allow",
+    "com.apple.security.cs.debugger",
+})
 
 Run = Callable[..., proc.Result]
 
@@ -57,10 +71,12 @@ def roots(home: Path | None = None) -> tuple[Path, ...]:
 
 def bundle(location: str, home: Path | None = None) -> Path | None:
     """The app bundle at `location`, only when it is a real `.app` folder directly inside an Applications folder
-    (where `scan_apps` looks). Not a symlink, not a path that climbs out, not a bundle nested in another."""
+    (where `scan_apps` looks). Not a symlink, not inside a symlinked Applications folder, not a path that climbs
+    out, not a bundle nested in another."""
     path = Path(location or "")
     if (not path.is_absolute() or path.suffix != ".app" or ".." in path.parts
-            or path.parent not in roots(home) or path.is_symlink() or not path.is_dir()):
+            or path.parent not in roots(home) or path.parent.is_symlink()
+            or path.is_symlink() or not path.is_dir()):
         return None
     return path
 
@@ -85,6 +101,15 @@ def signer(path: Path, run: Run = proc.run) -> Signer | None:
     return parse_codesign(f"{r.stderr}\n{r.stdout}") if r.ok else None  # codesign describes on stderr
 
 
+def verified_signer(path: Path, run: Run = proc.run, deep: bool = False) -> Signer | None:
+    """Like `signer`, but only returns the developer if `codesign --verify` confirms the signature chains to Apple
+    with that Team ID (never trusting an unverified TeamIdentifier claim)."""
+    who = signer(path, run)
+    if who is None:
+        return None
+    return who if signed_by(path, who.team, run, deep=deep) else None
+
+
 def described(path: Path, run: Run = proc.run) -> tuple[Signer | None, bool]:
     """-> (who the bundle says signed it, whether codesign could say). (None, True): unsigned or ad-hoc signed.
     (None, False): codesign failed for another reason, so nothing is known and nothing may be assumed."""
@@ -95,17 +120,76 @@ def described(path: Path, run: Run = proc.run) -> tuple[Signer | None, bool]:
     return None, "not signed at all" in text
 
 
-def signed_by(path: Path, team: str, run: Run = proc.run, deep: bool = False) -> bool:
+def signed_by(path: Path, team: str, run: Run = proc.run, deep: bool = False, identifier: str = "") -> bool:
     """Does the bundle's signature verify, and chain to Apple with a leaf certificate of this team? `codesign
     -dv` only prints the Team ID a bundle claims; this is the check that the claim holds. The team is ten
     letters and digits, checked here, so the requirement text is fixed but for it.
     `deep`: nested code is checked in full too (`--deep --strict`). Without it a changed resource inside a nested
     framework passes. Some apps that run fine fail the deep check as shipped, so callers ask for it only of a
-    bundle whose earlier copy passed it."""
+    bundle whose earlier copy passed it.
+    `identifier`: when given, also binds the signature's CodeDirectory identifier so a different app signed by the
+    same vendor Team ID (e.g. Microsoft, Google, Adobe) cannot be substituted."""
     if not re.fullmatch(r"[A-Z0-9]{10}", team or ""):
         return False
     need = f'anchor apple generic and certificate leaf[subject.OU] = "{team}"'
+    if identifier:
+        if not _ID.fullmatch(identifier):
+            return False
+        need += f' and identifier "{identifier}"'
     return run([CODESIGN, "--verify", *(["--deep", "--strict"] if deep else []), f"-R={need}", str(path)], timeout=600).ok
+
+
+def code_info(path: Path, run: Run = proc.run) -> tuple[str, bool]:
+    """-> (CodeDirectory identifier, hardened_runtime) from `codesign -dv --verbose=2`."""
+    r = run([CODESIGN, "-dv", "--verbose=2", str(path)], timeout=60)
+    if not r.ok:
+        return "", False
+    text = f"{r.stderr}\n{r.stdout}"
+    ident = _CODE_ID.search(text)
+    return (ident[1].strip() if ident else ""), bool(_FLAGS_RUNTIME.search(text))
+
+
+def entitlements(path: Path, run: Run = proc.run) -> frozenset[str] | None:
+    """Entitlement keys present on `path` (`codesign -d --entitlements :-`), or None if unreadable."""
+    r = run([CODESIGN, "-d", "--entitlements", ":-", str(path)], timeout=60)
+    if not r.ok:
+        return None
+    raw = r.stdout or ""
+    start = raw.find("<?xml")
+    if start < 0:
+        return frozenset() if "<?xml" not in raw and not raw.strip() else None
+    try:
+        data = plistlib.loads(raw[start:].encode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return frozenset(k for k, v in data.items() if isinstance(k, str) and v)
+
+
+def security_regressions(had_runtime: bool, has_runtime: bool,
+                         before_ents: frozenset[str] | None, after_ents: frozenset[str] | None) -> list[str]:
+    """Flag macOS security regressions between an installed app and its replacement."""
+    issues: list[str] = []
+    if had_runtime and not has_runtime:
+        issues.append("Hardened Runtime was removed")
+    if before_ents is not None and after_ents is not None:
+        added = sorted((after_ents - before_ents) & DANGEROUS_ENTITLEMENTS)
+        if added:
+            issues.append(f"added sensitive entitlement(s): {', '.join(added)}")
+    return issues
+
+
+def check_pkg(pkg_path: Path, run: Run = proc.run) -> str:
+    """Verify a macOS `.pkg` installer signature before `installer`/`sudo` runs any preinstall scripts.
+    Returns "" if signed by a trusted Developer ID Installer or Apple certificate; otherwise why not."""
+    if not pkg_path.is_file() or pkg_path.suffix.lower() != ".pkg":
+        return f"{pkg_path.name} is not a .pkg file"
+    r = run([PKGUTIL, "--check-signature", str(pkg_path)], timeout=60)
+    text = f"{r.stdout}\n{r.stderr}"
+    if not r.ok or "signed by a developer certificate issued by Apple" not in text and "signed by a certificate trusted by macOS" not in text:
+        return f"installer package signature did not verify ({_last_line(r)})"
+    return ""
 
 
 def verifies_deep(path: Path, run: Run = proc.run) -> bool:
@@ -133,7 +217,7 @@ def same_signer(before: Signer | None, after: Signer | None) -> bool:
 
 def running(path: Path, ps_text: str) -> bool:
     """Is anything inside this bundle running? `ps_text`: `ps -axo comm=` (macOS prints full paths)."""
-    prefix = f"{path}/"
+    prefix = f"{path.as_posix().rstrip('/')}/"
     return any(line.strip().startswith(prefix) for line in ps_text.splitlines())
 
 
@@ -315,7 +399,6 @@ def recover(path: Path) -> bool:
     """If a restore was cut short between its two renames (a crash, the power), the app is missing and what was
     there sits beside it under a hidden name: move it back. -> whether it did."""
     aside = path.with_name(f".{path.stem}.bosun-replaced.app")
-    holder = path.with_name(f".{path.stem}.bosun-restore")
     moved = False
     try:
         if not (path.exists() or path.is_symlink()) and aside.is_dir() and not aside.is_symlink():
@@ -323,29 +406,31 @@ def recover(path: Path) -> bool:
             moved = True
     except OSError:
         log.warning("could not move %s back into place", aside)
-    try:  # and the copy that was being staged, which would otherwise sit there, a whole app, until the next restore
-        if holder.is_dir() and not holder.is_symlink():
-            shutil.rmtree(holder, ignore_errors=True)
+    try:  # and any copy that was being staged, which would otherwise sit there, a whole app, until the next restore
+        prefix = f".{path.stem}.bosun-restore"
+        if path.parent.is_dir():
+            for holder in path.parent.iterdir():
+                if (holder.name == prefix or holder.name.startswith(f"{prefix}-")) and holder.is_dir() and not holder.is_symlink():
+                    shutil.rmtree(holder, ignore_errors=True)
     except OSError:
         pass
     return moved
 
 
 def restore(copy: Path, path: Path, run: Run = proc.run, team: str = "", deep: bool = False) -> None:
-    """Put a kept bundle back at `path`. The copy lands beside the target first and, given `team`, must be
-    signed by that team as it lies there (the kept copy sits in the user's data folder, where anything running
-    as the user could have changed it). Then two renames: what is there moves aside, the copy moves in. If the
-    second fails the first is undone, so there is never half an app; what was moved aside is deleted last.
+    """Put a kept bundle back at `path`. The copy lands beside the target first in a private randomized staging
+    folder and, given `team`, must be signed by that team as it lies there (the kept copy sits in the user's data
+    folder, where anything running as the user could have changed it). Then two renames: what is there moves aside,
+    the copy moves in. If the second fails the first is undone, so there is never half an app; what was moved aside
+    is deleted last.
     The copy is staged under its own name, inside a hidden folder: an app whose Info.plist names no executable
     is found by macOS through the bundle's name, and under any other name codesign calls it unsigned (seen with
     a real app, DB Browser for SQLite)."""
-    holder = path.with_name(f".{path.stem}.bosun-restore")
-    staging = holder / path.name
     aside = path.with_name(f".{path.stem}.bosun-replaced.app")
     recover(path)
-    _clear(holder)
     _clear(aside)
-    holder.mkdir()
+    holder = Path(tempfile.mkdtemp(prefix=f".{path.stem}.bosun-restore-", dir=str(path.parent)))
+    staging = holder / path.name
     try:
         _copy(copy, staging, run)
     except GuardError:
@@ -402,22 +487,29 @@ def set_aside(path: Path, root: Path) -> Path:
     """Move a bundle that must not be run out of Applications, to `<root>/rejected/`, as something macOS will
     not treat as an app: no `.app` name (so it is not offered for the app's documents or opened by a
     double-click) and nothing in it marked executable. -> where it went."""
-    dest = root / "rejected" / f"{path.stem}-{time.strftime('%Y%m%d-%H%M%S')}.rejected"
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    rejected_dir = root / "rejected"
+    rejected_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = rejected_dir / f"{path.stem}-{stamp}.rejected"
+    n = 1
+    while dest.exists() or dest.is_symlink():
+        n += 1
+        dest = rejected_dir / f"{path.stem}-{stamp}-{n}.rejected"
     try:
         shutil.move(str(path), str(dest))
     except OSError:
         if path.exists():  # across drives a move is a copy, then a removal: the copy failed, so clear its half
             shutil.rmtree(dest, ignore_errors=True)
         raise
-    for dirpath, _dirs, files in os.walk(dest):
+    for dirpath, _dirs, files in os.walk(dest, followlinks=False):
         for name in files:
             f = Path(dirpath) / name
             try:
-                if not f.is_symlink():
-                    f.chmod(f.stat().st_mode & 0o666)
-            except OSError:
-                pass
+                st = f.lstat()
+                if not os.path.islink(f) and (st.st_mode & 0o7111):
+                    os.chmod(f, st.st_mode & 0o666)
+            except OSError as exc:
+                log.warning("could not strip execute bits on rejected file %s: %s", f, exc)
     _trim_rejected(root)
     return dest
 

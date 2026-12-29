@@ -32,7 +32,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from pydantic import BaseModel, Field, ValidationError
 
-from . import auth, launcher
+from . import auth, launcher, redact
 from .config import PROJECT_ROOT, Settings
 from .registry import AGENT_TIER_SETTINGS, SPECS, TRIAGE_ALLOWED_ACTIONS, ActionError, ActionSpec, Risk, TraceIn
 
@@ -176,7 +176,8 @@ class Dashboard:
                  as_role: str = "agent", assistant_token: str | None = None, reply_key: str | None = None):
         self.s = s
         self.url = f"http://{s.host}:{s.port}"
-        self.agent = agent
+        # `bosun mcp` is always an external agent; never impersonate the local CLI or scheduled refresh.
+        self.agent = auth.DEFAULT_AGENT if agent in ("cli", "schedule") else agent
         self.as_role = as_role
         self._assistant_token = assistant_token
         self._reply_key = reply_key
@@ -260,9 +261,21 @@ class Dashboard:
         # the dashboard proves each answer to a signed request with the key (auth.reply_proof); something else
         # listening on the port can't, and what it says must not reach the agent as Bosun's. A 401 is the one
         # answer the dashboard gives without a proof: it didn't accept the credential, so it has nothing to prove.
-        if r.status_code != 401 and not auth.valid_reply(auth.load_key(self.s.data_dir),
-                                                         r.request.headers.get("authorization"),
-                                                         r.headers.get(auth.REPLY_HEADER)):
+        if r.status_code == 401:
+            # A 401 carries no reply proof, so allow only Bosun's own known short 401 messages and drop anything else.
+            try:
+                raw_err = (r.json() or {}).get("error")
+            except ValueError:
+                raw_err = None
+            known_401 = {
+                "invalid agent credential",
+                "not signed in: open Bosun from its icon, or run `bosun open`",
+            }
+            msg = raw_err if raw_err in known_401 else "Dashboard refused authentication (401); check that Bosun is running."
+            return Reply(401, {"error": msg}, r.headers.get("x-bosun-trace"))
+        if not auth.valid_reply(auth.load_key(self.s.data_dir),
+                                r.request.headers.get("authorization"),
+                                r.headers.get(auth.REPLY_HEADER)):
             self._checked = False
             raise DashboardDown(f"Something on port {self.s.port} answered, but couldn't show it is this machine's "
                                 "Bosun dashboard, so its answer was not used. Check what is listening there, or "
@@ -331,14 +344,15 @@ def _progress(t: dict, pending: list[str]) -> dict:
 # --- tool calls ------------------------------------------------------------------------------------------------
 def frame(tool: str, ok: bool, payload: Any, trace_id: str | None = None,
           limit: int = MAX_RESULT_CHARS) -> types.CallToolResult:
-    """One tool result: the reminder that its text is data, then the result, once."""
+    """One tool result: the reminder that its text is data, then the redacted result, once."""
+    safe_payload = redact.value(payload)
     body: dict[str, Any] = {"note": NOTE, "tool": tool, "ok": ok}
     if trace_id:
         body["trace_id"] = trace_id
-    body["result" if ok else "error"] = payload
+    body["result" if ok else "error"] = safe_payload
     text = json.dumps(body, default=str, separators=(",", ":"))
     if len(text) > limit:
-        inner = json.dumps(payload, default=str, separators=(",", ":"))
+        inner = json.dumps(safe_payload, default=str, separators=(",", ":"))
         body["result" if ok else "error"] = None
         body["truncated"] = (f"The result was {len(inner):,} characters; the first {limit:,} follow as "
                              "text. Ask for less: a lower limit, fewer columns, or `diagnose` instead of `get_trace`.")

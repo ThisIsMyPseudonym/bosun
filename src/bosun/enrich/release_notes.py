@@ -10,6 +10,8 @@ import re
 import shutil
 import socket
 import threading
+import xml.etree.ElementTree as ET
+from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 
@@ -69,10 +71,60 @@ def public_https(url: str, resolve=socket.getaddrinfo) -> bool:
     return bool(addrs) and all(a.is_global for a in addrs)
 
 
+_SPARKLE_NS = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+
+
 def _strip_html(text: str) -> str:
     text = re.sub(r"(?is)<(script|style|nav|header|footer)\b.*?</\1>", " ", text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     return re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", html.unescape(text))).strip()
+
+
+def parse_sparkle_notes(xml_text: str, installed: str, available: str | None) -> tuple[str, list[str]]:
+    """Extract release notes text + `<sparkle:releaseNotesLink>` URLs from a Sparkle appcast XML
+    for releases newer than `installed` (and up to `available`)."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return "", []
+    lo = Version(installed.split(" ")[0]) if is_known(installed) else None
+    hi = Version(available.split(" ")[0]) if available and is_known(available) else None
+    sections: list[tuple[str, str]] = []
+    links: list[str] = []
+    for entry in root.iter("item"):
+        enclosure = entry.find("enclosure")
+        attrs = enclosure.attrib if enclosure is not None else {}
+        ver = (entry.findtext(f"{_SPARKLE_NS}shortVersionString") or attrs.get(f"{_SPARKLE_NS}shortVersionString")
+               or entry.findtext(f"{_SPARKLE_NS}version") or attrs.get(f"{_SPARKLE_NS}version") or "").strip()
+        if ver and is_known(ver):
+            v = Version(ver)
+            if lo is not None and v <= lo:
+                continue
+            if hi is not None and v > hi:
+                continue
+        title = (entry.findtext("title") or ver or "Release").strip()
+        desc = (entry.findtext("description") or "").strip()
+        if desc:
+            cleaned = _strip_html(desc) if "<" in desc else desc
+            if cleaned:
+                sections.append((title, cleaned))
+        link = (entry.findtext(f"{_SPARKLE_NS}releaseNotesLink") or "").strip()
+        if link.startswith("https://"):
+            links.append(link)
+    return condense(sections), links
+
+
+def _sparkle_feed_for(location: str) -> str:
+    """Read `SUFeedURL` from a local macOS `.app` bundle's Info.plist, or ''."""
+    if not location or not location.endswith(".app"):
+        return ""
+    p = Path(location)
+    if not p.is_dir():
+        return ""
+    from ..collectors.mac import plist_text, read_plist
+    info = read_plist(p / "Contents" / "Info.plist") or {}
+    feed = plist_text(info, "SUFeedURL")
+    return feed if feed.startswith("https://") else ""
 
 
 def condense(sections: list[tuple[str, str]], budget: int = MAX_CHARS) -> str:
@@ -257,11 +309,51 @@ class ReleaseNotes:
                 url = item.release_notes_url
                 if _gh_owner_repo(url or ""):
                     return self._github_or_blank(url, item)
+                if item.source in (Source.BREW_CASK, Source.MAC_APP):
+                    sp_url, sp_text = self._sparkle_notes(item)
+                    if sp_text:
+                        return sp_url or url, sp_text
                 if url and _NOTES_URL.search(url):
                     return url, self._page(url)
                 return url, ""
             case _:
                 return item.release_notes_url, ""
+
+    def _sparkle_notes(self, item: Item) -> tuple[str, str]:
+        """Extract release notes from a macOS app's Sparkle appcast (`SUFeedURL`) when GitHub releases aren't used."""
+        feed = _sparkle_feed_for(item.location)
+        if not feed:
+            return "", ""
+        xml_text = self._raw_page(feed)
+        if not xml_text:
+            return "", ""
+        notes, links = parse_sparkle_notes(xml_text, item.installed, item.available)
+        if notes:
+            return (links[0] if links else feed), notes
+        for link in links[:2]:
+            page = self._page(link)
+            if page:
+                return link, page
+        return "", ""
+
+    def _raw_page(self, url: str) -> str:
+        """Fetch raw UTF-8 text (e.g. Sparkle XML) over validated public HTTPS with redirect re-checks."""
+        for _ in range(4):
+            if not public_https(url):
+                return ""
+            with self.http.stream("GET", url, follow_redirects=False) as resp:
+                if resp.is_redirect and resp.headers.get("location"):
+                    url = str(resp.url.join(resp.headers["location"]))
+                    continue
+                if resp.status_code != 200:
+                    return ""
+                body = b""
+                for chunk in resp.iter_bytes():
+                    body += chunk
+                    if len(body) >= MAX_PAGE_BYTES:
+                        break
+                return body[:MAX_PAGE_BYTES].decode(resp.encoding or "utf-8", errors="replace")
+        return ""
 
     def _github_or_blank(self, url: str, item: Item) -> tuple[str, str]:
         text = self._github_releases_from_url(url, item)

@@ -8,7 +8,7 @@
 const { el, api, plural } = MC;
 const $ = (s) => document.querySelector(s);
 const A = { open: false, view: "chat", cid: null, running: false, es: null, list: null, live: null, nodes: new Map(),
-            timers: new Set(), error: "" };
+            timers: new Set(), error: "", reconnectTimer: null, reconnectTries: 0, disconnectNote: null };
 const BASE = "/api/assistant";
 const usd = (n) => (n == null ? "" : n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`);
 const TOOL_WORDS = { read: "Looked at", local: "Ran", install: "Ran", system: "Ran", external: "Ran" };
@@ -168,14 +168,25 @@ function add(node) {
 // ---------- a turn, live ----------
 const DONE = { stopped: "Stopped.", budget: "This answer hit a cost limit and was cut short.", error: "" };
 
+function clearDisconnect() {
+  if (A.reconnectTimer) { clearTimeout(A.reconnectTimer); A.reconnectTimer = null; }
+  if (A.disconnectNote) { A.disconnectNote.remove(); A.disconnectNote = null; }
+}
+
 function closeStream() {
+  clearDisconnect();
   if (A.es) { A.es.close(); A.es = null; }
 }
 
 function listen(cid) {
   closeStream();
   const es = A.es = new EventSource(`${BASE}/conversations/${encodeURIComponent(cid)}/events`);
-  const on = (kind, fn) => es.addEventListener(kind, (e) => { if (A.es === es) fn(JSON.parse(e.data)); });
+  const on = (kind, fn) => es.addEventListener(kind, (e) => {
+    if (A.es !== es) return;
+    A.reconnectTries = 0;
+    clearDisconnect();
+    fn(JSON.parse(e.data));
+  });
   on("turn", (d) => { add(bubble("user", d.text)); setRunning(true); });
   on("text", (d) => {
     if (!A.live) { A.live = add(el("div", { class: "askmsg assistant live" })); A.liveText = ""; }
@@ -193,7 +204,7 @@ function listen(cid) {
   on("approval", (d) => { A.live = null; A.nodes.set(`a${d.id}`, add(approvalCard(d))); });
   on("approval_done", (d) => { const n = A.nodes.get(`a${d.id}`); if (n) n.settle(d.outcome, d.reason); });
   on("done", (d) => {
-    closeStream(); A.live = null;
+    closeStream(); A.live = null; A.reconnectTries = 0;
     if (d.status === "idle") { show(cid); return; }  // nothing is running (Bosun restarted): show what was kept
     const said = d.status === "error" ? d.error || "Something went wrong." : DONE[d.status];
     if (said) add(notice(said, d.status === "error" ? "bad" : ""));
@@ -201,7 +212,23 @@ function listen(cid) {
     // an approved action may have changed what the page shows, and the turn used some of the plan's quota
     if (MC.refreshNow) MC.refreshNow().then(renderFoot, () => {});
   });
-  es.onerror = () => { if (es.readyState === EventSource.CLOSED && A.es === es) { A.es = null; setRunning(false); } };
+  es.onerror = () => {
+    if (A.es !== es || es.readyState !== EventSource.CLOSED) return;
+    A.es = null;
+    if (!A.running || !A.open || A.cid !== cid) { setRunning(false); return; }
+    clearDisconnect();
+    const tries = A.reconnectTries;
+    const retryBtn = el("button", { class: "link accent", text: "Reconnect", onclick: () => { A.reconnectTries = 0; show(cid); } });
+    if (tries < 4) {
+      A.reconnectTries += 1;
+      const delay = [1500, 3000, 6000, 10000][tries];
+      A.disconnectNote = add(el("p", { class: "asknote bad" }, "Connection lost — reconnecting… ", retryBtn));
+      A.reconnectTimer = setTimeout(() => { if (A.open && A.cid === cid && A.running) show(cid); }, delay);
+    } else {
+      setRunning(false);
+      A.disconnectNote = add(el("p", { class: "asknote bad" }, "Disconnected from Bosun. ", retryBtn));
+    }
+  };
 }
 
 function setRunning(on) {

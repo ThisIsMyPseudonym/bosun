@@ -371,6 +371,58 @@ function greeting() {
   return h < 5 ? "Good evening." : h < 12 ? "Good morning." : h < 18 ? "Good afternoon." : "Good evening.";
 }
 
+const SECURITY_SOURCES = new Set(["posture", "persistence", "creds", "ai-config", "browser-ext"]);
+const SECURITY_COLLECTORS = new Set(["mac-posture", "mac-persistence", "workstation-secrets", "ai-configs", "browser-extensions", "secrets"]);
+
+// Compact workstation security overview directly under Today's greeting: posture/startup/credential health,
+// quarantined apps, Mac app update coverage, and refresh freshness.
+function securityStrip(S, scopes) {
+  const pills = [];
+  const secItems = (scopes.pc.items || []).filter((i) => SECURITY_SOURCES.has(i.source));
+  const secUrgent = secItems.filter((i) => i.lane === "now" || i.lane === "plan" || i.risk >= 7).length;
+  const secFailed = (S.snapErrors || []).some((e) => SECURITY_COLLECTORS.has(String(e).split(":", 1)[0]));
+  const goPc = () => { location.hash = MC.route.href("scope", "pc"); };
+  if (MC.MACHINE.kind === "mac" || secItems.length || secFailed) {
+    pills.push(el("button", {
+      class: `secpill ${secUrgent ? "bad" : (secItems.length || secFailed) ? "warn" : "ok"}`,
+      onclick: goPc,
+      title: secFailed ? "One or more security checks failed during the last refresh — open Runs for details"
+        : "Mac posture, startup items, credentials, and AI tool checks",
+      text: secItems.length
+        ? `${plural(secItems.length, "security finding")}${secUrgent ? ` (${secUrgent} urgent)` : ""}${secFailed ? " · partial" : ""}`
+        : secFailed ? "Security checks incomplete"
+        : "Mac security checks clear",
+    }));
+  }
+  const rejected = MC.MACHINE.rejected || [];
+  if (rejected.length) {
+    pills.push(el("button", {
+      class: "secpill bad", onclick: goPc,
+      title: "Apps Bosun moved out of Applications after a failed signature check",
+      text: `${plural(rejected.length, "quarantined app")}`,
+    }));
+  }
+  const cov = MC.MACHINE.coverage;
+  if (cov && cov.apps > 0) {
+    const gap = (cov.unchecked || []).length;
+    pills.push(el("button", {
+      class: `secpill ${gap > Math.max(5, cov.apps * 0.4) ? "warn" : "ok"}`,
+      onclick: goPc,
+      title: gap ? `${cov.checked} of ${cov.apps} apps checked for updates; ${gap} unchecked` : `All ${cov.apps} apps checked for updates`,
+      text: `${cov.checked}/${cov.apps} apps checked`,
+    }));
+  }
+  if (S.snapTs && !S.refreshRunning && (Date.now() / 1000 - S.snapTs) > 36 * 3600) {
+    pills.push(el("button", {
+      class: "secpill warn",
+      onclick: () => document.getElementById("refresh")?.click(),
+      title: "Last check was more than 36 hours ago. Click to refresh now.",
+      text: "Check overdue",
+    }));
+  }
+  return pills.length ? el("div", { class: "secstrip", role: "region", "aria-label": "Workstation security status" }, ...pills) : null;
+}
+
 MC.views.today = function today(S, scopes) {
   const all = MC.needsYou(S, scopes);
   const hiddenProjects = MC.SIMPLE ? all.filter((n) => n.kind === "project").length : 0;
@@ -389,6 +441,7 @@ MC.views.today = function today(S, scopes) {
   return el("div", { class: "today" },
     el("div", { class: "main" },
       el("div", { class: "hello" }, el("h1", { text: greeting() }), el("p", { text: sub })),
+      securityStrip(S, scopes),
       needsPanel(S, scopes, needs), machinePanel(S, scopes),
       hiddenProjects ? el("p", { class: "hint", text: `${plural(hiddenProjects, "code project")} ${hiddenProjects === 1 ? "has" : "have"} findings. Switch to developer view to see ${hiddenProjects === 1 ? "it" : "them"}.` }) : null,
       health(S, scopes),

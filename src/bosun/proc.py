@@ -25,6 +25,10 @@ class Result:
         return self.returncode == 0
 
 
+class CleanEnv(dict):
+    """Marker dict subclass: `proc.run` uses this environment directly instead of inheriting `os.environ`."""
+
+
 def run(argv: list[str] | tuple[str, ...], timeout: float = 300, cwd: str | None = None,
         stdin: str | None = None, env: dict[str, str] | None = None, private: tuple[int, ...] = (),
         ok_codes: tuple[int, ...] = (0,), unset: tuple[str, ...] = (), *, kill_group: bool = False) -> Result:
@@ -274,11 +278,12 @@ def _run_group(argv: list[str] | tuple[str, ...], timeout: float, cwd: str | Non
 def _run(argv: list[str] | tuple[str, ...], timeout: float, cwd: str | None, stdin: str | None,
          env: dict[str, str] | None, shown: list[str] | tuple[str, ...] | None = None,
          unset: tuple[str, ...] = (), *, kill_group: bool = False) -> Result:
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1", **(env or {})}
+    base_env = {} if isinstance(env, CleanEnv) else dict(os.environ)
+    merged = {**base_env, "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1", **(env or {})}
     for name in unset:
-        env.pop(name, None)
+        merged.pop(name, None)
     if kill_group:
-        return _run_group(argv, timeout, cwd, stdin, env, shown)
+        return _run_group(argv, timeout, cwd, stdin, merged, shown)
     try:
         cp = subprocess.run(
             list(argv),
@@ -288,7 +293,7 @@ def _run(argv: list[str] | tuple[str, ...], timeout: float, cwd: str | None, std
             errors="replace",
             timeout=timeout,
             cwd=cwd,
-            env=env,
+            env=merged,
             input=stdin,
             stdin=None if stdin is not None else subprocess.DEVNULL,
         )

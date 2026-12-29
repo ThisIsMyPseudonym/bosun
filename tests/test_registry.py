@@ -91,6 +91,7 @@ def test_action_errors_become_their_status(app):
 def test_in_process_calls_carry_the_actor(app):
     """The assistant and agents call the same handlers; only a person at the dashboard gets a password window."""
     actions = app.state.actions
+    registry.set_agent_policy(actions.store, install=True)
     actions.call("upgrade", {"keys": ["winget:Git.Git"]}, ActionContext(actor="agent:test", surface="mcp"))
     actions.call("upgrade", {"keys": ["winget:Git.Git"]}, ActionContext(actor="user"))
     assert app.upgrade_calls == [("winget:Git.Git", False), ("winget:Git.Git", True)]

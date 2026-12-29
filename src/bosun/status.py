@@ -99,7 +99,7 @@ def build_status(store: Store | None, *, refresh_state: dict[str, Any] | None = 
         "refresh": refresh_info,
         "busy": busy,
         "autopilot": pilot,
-        "agents_may": {"read": True, "local": True, "install": True, **registry.agent_policy(store)},
+        "agents_may": {"read": True, "local": True, **registry.agent_policy(store)},
     }
 
 

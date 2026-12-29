@@ -93,9 +93,16 @@ def test_the_server_says_once_that_results_are_data(dash):
 
 # --- calls go to the dashboard, as an agent --------------------------------------------------------------------
 def test_a_read_and_an_action_end_to_end(app, dash):
+    from bosun import registry
+
     result, body = call(dash, "status")
     assert not result.is_error and body["ok"] and body["tool"] == "status" and body["note"] == NOTE
-    assert body["result"]["by_lane"] and body["result"]["agents_may"]["system"] is False and "trace_id" not in body
+    assert body["result"]["by_lane"] and body["result"]["agents_may"]["install"] is False and body["result"]["agents_may"]["system"] is False and "trace_id" not in body
+
+    # Default read-only: upgrade is refused until the user enables the `install` switch
+    result, body = call(dash, "upgrade", {"keys": ["winget:Git.Git"]})
+    assert result.is_error and "refused for agents" in body["error"]
+    registry.set_agent_policy(app.store, install=True)
 
     result, body = call(dash, "upgrade", {"keys": ["winget:Git.Git"]})
     assert not result.is_error and body["ok"] and len(body["trace_id"]) == 32
@@ -105,10 +112,10 @@ def test_a_read_and_an_action_end_to_end(app, dash):
     assert app.store.trace(body["trace_id"])["run"]["actor"] == "agent:claude-code"
 
     result, body = call(dash, "list_runs", {"kind": "action", "limit": 5})
-    assert [r["subject"] for r in body["result"]] == ["upgrade"]
+    assert [r["subject"] for r in body["result"]] == ["upgrade", "upgrade"]
     result, body = call(dash, "get_trace", {"trace_id": row["trace_id"][:8]})  # a path parameter, and a prefix
     assert body["result"]["run"]["trace_id"] == row["trace_id"]
-    result, body = call(dash, "query", {"sql": "SELECT actor, action FROM v_actions", "limit": 5})
+    result, body = call(dash, "query", {"sql": "SELECT actor, action FROM v_actions ORDER BY id DESC LIMIT 1", "limit": 5})
     assert body["result"]["rows"] == [["agent:claude-code", "upgrade"]]
 
 
@@ -140,7 +147,9 @@ def test_the_dashboard_decides_what_an_agent_may_do(app, dash):
     assert "set_llm_budget" not in {t.name for t in mcp_server.tools()}
 
 
-def test_bad_input_and_unknown_tools_are_answered_not_raised(dash):
+def test_bad_input_and_unknown_tools_are_answered_not_raised(app, dash):
+    from bosun import registry
+    registry.set_agent_policy(app.store, install=True)
     result, body = call(dash, "upgrade", {"keys": []})
     assert result.is_error and body["error"]["invalid_input"][0]["field"] == "keys"
     result, body = call(dash, "get_trace", {"trace_id": "../../state"})  # never becomes a path

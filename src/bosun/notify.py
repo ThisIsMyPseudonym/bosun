@@ -69,7 +69,9 @@ def needs(items: list[dict], prefs: dict[str, dict], pilot_on: bool, busy: set[s
         # put away (acknowledged, snoozed, ignored): silent, until it gets riskier and attention.standing says it is back
         if lane == "dormant" or i["key"] in busy or not attention.in_front(i, prefs):
             continue
-        if lane not in NEEDS_LANES and not (urgent and lane == "watch"):  # watch: no fix yet, but exploited/malicious is worth knowing
+        is_new_persistence = i.get("source") == "persistence" and i.get("installed") in ("new", "changed")
+        if lane not in NEEDS_LANES and not (urgent and lane == "watch") and not is_new_persistence:
+            # watch: no fix yet, but exploited/malicious is worth knowing; new/changed startup items always notify once
             continue
         if i["source"] in ("repo", "container"):  # project dependencies: one entry per project
             key, name = f"project:{i.get('project') or i.get('location', '')}", i.get("project_name") or "a project"
@@ -80,8 +82,12 @@ def needs(items: list[dict], prefs: dict[str, dict], pilot_on: bool, busy: set[s
             # exploited or malicious, or about a wait with no date to count from (that one would never end). A fix
             # for an exploited flaw in its short hold is said by `holds` instead, once per version
             continue
-        elif i.get("opens") and not (i.get("unsupported") or i.get("ends_soon")):  # one trip to Windows Update covers them all
-            key, name = "system-updates", machine.UPDATES_LABEL
+        elif i.get("opens") and not (i.get("unsupported") or i.get("ends_soon")):
+            # key per OS item and version so a newly arriving security update isn't silenced by an older OS notice
+            key, name = f"system-updates:{i['key']}@{i.get('available') or ''}", i.get("name") or machine.UPDATES_LABEL
+        elif is_new_persistence:
+            # key per fingerprint so a subsequent material change notifies again
+            key, name = f"{i['key']}@{i.get('available') or ''}", i.get("name") or i["key"]
         else:
             key, name = i["key"], i["name"]
         mark = f"{key}#mal" if mal else f"{key}#kev" if kev else key

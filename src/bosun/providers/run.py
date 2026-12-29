@@ -279,7 +279,8 @@ def run_jailed_fix(store: Store, login: accounts.Login, *, model: str, schema: t
         if profile_path is not None:
             profile_path.write_text(jail.seatbelt_profile(spec), encoding="utf-8")
         wrapped = jail.wrap_argv(spec, cli_argv, profile_path=profile_path)
-        child_env = {**inv.env, **(dict(env) if env else {}), **px.env(), "TMPDIR": str(child_tmp), **acct_env}
+        merged_jail = {**inv.env, **(dict(env) if env else {}), **px.env(), "TMPDIR": str(child_tmp), **acct_env}
+        child_env: dict[str, str] = proc.CleanEnv(merged_jail) if isinstance(env, proc.CleanEnv) else merged_jail
         t0 = time.perf_counter()
         res = proc.run(wrapped, timeout=timeout, cwd=str(cwd), stdin=inv.stdin, env=child_env,
                        unset=(*unset, "SSH_AUTH_SOCK", *jail.env_unset(child_env)))
@@ -311,7 +312,8 @@ def run_claude_fix(store: Store, login: accounts.Login, fix_argv: Sequence[str],
         ledger.seed_from_coho(store, login.bucket, now=now())
     before = {r.window: r for r in ledger.readings(store, login.bucket)}
     acct_env, unset = accounts.login_env(login)
-    call_env = {**(dict(env) if env else {}), **acct_env} or None
+    merged = {**(dict(env) if env else {}), **acct_env}
+    call_env: dict[str, str] | None = (proc.CleanEnv(merged) if isinstance(env, proc.CleanEnv) else merged) or None
     kw: dict[str, Any] = {"timeout": timeout, "cwd": str(cwd), "stdin": prompt, "env": call_env}
     if unset and "unset" in inspect.signature(proc.run).parameters:
         kw["unset"] = unset

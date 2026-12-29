@@ -6,10 +6,30 @@ for a service wins: later notes for the same service are the same news."""
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import threading
+from collections.abc import Iterator
 
 _lock = threading.Lock()
-_heard: dict[str, str] = {}
+_default_heard: dict[str, str] = {}
+_scoped_heard: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar("bosun_outages", default=None)
+
+
+def _bucket() -> dict[str, str]:
+    scoped = _scoped_heard.get()
+    return scoped if scoped is not None else _default_heard
+
+
+@contextlib.contextmanager
+def scope() -> Iterator[dict[str, str]]:
+    """Isolate outage messages to one refresh/recheck run (shared across child threads via contextvars)."""
+    bucket: dict[str, str] = {}
+    tok = _scoped_heard.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _scoped_heard.reset(tok)
 
 
 def note(service: str, name: str, effect: str, unreadable: bool = False) -> None:
@@ -17,22 +37,23 @@ def note(service: str, name: str, effect: str, unreadable: bool = False) -> None
     answer, but not in a shape Bosun can read (a changed format needs a person; a quiet service does not)."""
     what = "answered in a form Bosun could not read" if unreadable else "did not answer"
     with _lock:
-        _heard.setdefault(service, f"{name} {what}; {effect}")
+        _bucket().setdefault(service, f"{name} {what}; {effect}")
 
 
 def say(key: str, line: str) -> None:
     """A problem on this machine rather than a service's, said once a refresh in the same list."""
     with _lock:
-        _heard.setdefault(key, line)
+        _bucket().setdefault(key, line)
 
 
 def take() -> list[str]:
     with _lock:
-        out = list(_heard.values())
-        _heard.clear()
+        b = _bucket()
+        out = list(b.values())
+        b.clear()
     return out
 
 
 def clear() -> None:
     with _lock:
-        _heard.clear()
+        _bucket().clear()

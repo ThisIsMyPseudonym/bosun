@@ -89,6 +89,8 @@ _ALWAYS = {  # sources that say what they are
     Source.REPO: "project", Source.CONTAINER: "project", Source.NPM_GLOBAL: "dev", Source.PIP_GLOBAL: "dev",
     Source.WSL_APT: "dev", Source.IMAGE: "dev", Source.BREW: "dev", Source.RUNTIME: "dev", Source.MCP: "dev",
     Source.SECRET: "project", Source.DISTRO: "os", Source.WINDOWS_UPDATE: "os",
+    Source.POSTURE: "os", Source.PERSISTENCE: "os", Source.BROWSER_EXT: "browser",
+    Source.CREDS: "os", Source.AI_CONFIG: "dev",
 }
 
 
