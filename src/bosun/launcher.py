@@ -244,6 +244,26 @@ def needs_mac_app_refresh(app: Path | None = None) -> bool:
         return False
 
 
+def _sign_and_stamp(app: Path) -> tuple[bool, bool]:
+    """Write `source.sha256` BEFORE signing so `codesign` seals it as a valid bundle resource, and restore/remove
+    the marker if `codesign` fails so future refreshes retry."""
+    marker = app / "Contents" / "Resources" / "source.sha256"
+    prev: str | None = None
+    if marker.is_file():
+        try:
+            prev = marker.read_text(encoding="utf-8")
+        except OSError:
+            prev = None
+    marker.write_text(source_hash(), encoding="utf-8")
+    ok, persistent = sign_mac_app(app)
+    if not ok:
+        if prev is not None:
+            marker.write_text(prev, encoding="utf-8")
+        else:
+            marker.unlink(missing_ok=True)
+    return ok, persistent
+
+
 def refresh_mac_app(data_dir: Path, app: Path | None = None) -> None:
     """After Bosun updates itself, the window app may be built from older source: rebuild and re-sign it. Never raises."""
     try:
@@ -253,10 +273,8 @@ def refresh_mac_app(data_dir: Path, app: Path | None = None) -> None:
         compiler = swiftc()
         problem = build_native(app, compiler, write_hash=False) if compiler else "the Xcode command line tools are gone"
         if not problem:
-            signed_ok, _ = sign_mac_app(app)
-            if signed_ok:
-                (app / "Contents" / "Resources" / "source.sha256").write_text(source_hash(), encoding="utf-8")
-            else:
+            signed_ok, _ = _sign_and_stamp(app)
+            if not signed_ok:
                 problem = "codesign failed"
         log.info("Bosun's window app rebuilt for the new version" if not problem else f"window app not rebuilt: {problem}")
     except Exception:
@@ -333,11 +351,7 @@ def _install_mac(uv: str, data_dir: Path) -> list[str]:
     icon = _mac_icon(contents / "Resources" / "bosun.icns")
     signed_ok, signed_persistent = (True, False)
     if native:
-        signed_ok, signed_persistent = sign_mac_app(app)
-        if signed_ok:
-            (contents / "Resources" / "source.sha256").write_text(source_hash(), encoding="utf-8")
-        else:
-            (contents / "Resources" / "source.sha256").unlink(missing_ok=True)
+        signed_ok, signed_persistent = _sign_and_stamp(app)
     app.touch()  # Finder caches icons by the bundle's date
     lsregister = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/"
                   "lsregister")
