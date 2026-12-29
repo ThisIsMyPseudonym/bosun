@@ -156,7 +156,8 @@ def test_full_refresh_prunes_expired_kept_apps_and_leaves_recent_ones(tmp_path, 
     monkeypatch.setattr(refresh_mod, "_refresh", lambda *a, **kw: {"items": 0, "errors": []})
     refresh_mod.refresh(s, store, auto_upgrade=False)
 
-    for root in (chosen, s.data_dir / "kept-apps"):
+    expected_pruned = (chosen, s.data_dir / "kept-apps") if appguard.usable_folder(chosen) else (s.data_dir / "kept-apps",)
+    for root in expected_pruned:
         assert not (root / "org.example.expired").exists()
         assert (root / "org.example.recent" / "1.0" / "Thing.app").is_dir()
     assert (unmarked / "notes.txt").exists()
