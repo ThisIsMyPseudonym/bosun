@@ -176,6 +176,47 @@ def manual_brew_drift(keys: list[str], argv: list[str], store: Store, run=None) 
             f"Not run: Homebrew no longer lists an update for {name} (expected {want}). ") + "Refresh Bosun to review the new version first."
 
 
+def brew_already_updated(keys: list[str], argv: list[str], store: Store, run=None) -> str | None:
+    """When Homebrew no longer lists a formula or cask as outdated (common in multi-item batches when an earlier
+    upgrade already upgraded a shared dependency like `ca-certificates` or `dotnet`), verify via `brew info`
+    whether the expected version is already installed."""
+    if len(keys) != 1:
+        return None
+    parsed = _brew_upgrade_target(argv)
+    if parsed is None or parsed[1] == "reinstall":
+        return None
+    brew, _verb, kind, name = parsed
+    listed = next((d for d in (store.latest_snapshot() or {}).get("items", []) if d.get("key") == keys[0]), None)
+    if not listed or listed.get("source") not in ("brew", "brew-cask"):
+        return None
+    expect = str(listed.get("available") or "")
+    cat_expect = str(listed.get("catalog_version") or "")
+    if not expect and not cat_expect:
+        return None
+    r = (run or proc.run)([*_BREW_AS_LISTED, brew, "info", "--json=v2", kind, name], timeout=60)
+    try:
+        data = json.loads(r.stdout or "")
+        entries = [e for k in ("formulae", "casks") for e in data.get(k) or []
+                   if e.get("name") == name or e.get("token") == name]
+    except (ValueError, AttributeError, TypeError):
+        return None
+    installed: list[str] = []
+    for e in entries:
+        if kind == "--formula":
+            if e.get("linked_keg"):
+                installed.append(str(e["linked_keg"]))
+            for inst in e.get("installed") or []:
+                if isinstance(inst, dict) and inst.get("version"):
+                    installed.append(str(inst["version"]))
+        else:
+            if e.get("installed"):
+                installed.append(str(e["installed"]))
+    if _version_matches(installed, expect, cat_expect):
+        want = cat_expect or expect
+        return f"Already at {want} (updated by an earlier upgrade)."
+    return None
+
+
 
 def upgrade_argv(item: Item, s: Settings, askpass: str | None = None, unattended: bool = False) -> list[str]:
     """``askpass`` is set only when a person clicked Update in their logged-in desktop session:
@@ -826,6 +867,13 @@ class Upgrader:
                 cat_ver = str(listed_one.get("catalog_version") or "") if listed_one else ""
                 drift = brew_drift(argv, expected_catalog=cat_ver) or manual_brew_drift(keys, argv, self.store)
                 if drift:
+                    already = (brew_already_updated(keys, argv, self.store)
+                               if "no longer lists an update" in drift else None)
+                    if already:
+                        for j in ids:
+                            self.store.finish_job(j, "succeeded", already)
+                        run.note(already)
+                        return True
                     for j in ids:
                         self.store.finish_job(j, "failed", drift)
                     run.fail(drift)
@@ -860,7 +908,7 @@ class Upgrader:
                     run_env["BOSUN_ASKPASS_WHAT"] = lbl
                 run_kw = {"env": run_env} if run_env else {}
                 try:
-                    r = proc.run(argv, timeout=1800, **run_kw)
+                    r = proc.run(argv, timeout=1800, kill_group=True, **run_kw)
                 finally:
                     if _is_brew_argv(argv):
                         from .collectors import mac as _mac
@@ -1039,6 +1087,14 @@ class Upgrader:
             if len(key_list) == 1:
                 drift = manual_brew_drift(key_list, argv, self.store)
                 if drift:
+                    already = (brew_already_updated(key_list, argv, self.store)
+                               if "no longer lists an update" in drift else None)
+                    if already:
+                        self._guards.pop(job_id, None)
+                        finish_jobs("succeeded", already)
+                        run.note(already)
+                        self.terminal.finish(job_id, status="succeeded", ended="exited", note=already, trace_id=run.trace_id)
+                        return True
                     self._guards.pop(job_id, None)
                     finish_jobs("failed", drift)
                     run.fail(drift)

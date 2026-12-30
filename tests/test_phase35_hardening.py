@@ -52,6 +52,49 @@ def test_manual_brew_drift_blocks_version_and_build_suffix_drift(tmp_path):
                                      store, run=fake_run_same) is None
 
 
+def test_brew_already_updated_succeeds_for_upgraded_dependency_and_uses_kill_group(tmp_path, monkeypatch):
+    store = Store(tmp_path / "db")
+    ca = Item(Source.BREW, "ca-certificates", "ca-certificates", "2026-11-05", "2026-12-03")
+    gh = Item(Source.BREW, "gh", "gh", "2.105.0", "2.108.0")
+    store.save_snapshot([item_to_dict(ca), item_to_dict(gh)], [])
+
+    seen_kill_group: list[bool] = []
+
+    def fake_run(argv, timeout=0, **kw):
+        if "outdated" in argv and "ca-certificates" in argv:
+            return Result(tuple(argv), 0, json.dumps({"formulae": [], "casks": []}), "")
+        if "info" in argv and "ca-certificates" in argv:
+            return Result(tuple(argv), 0, json.dumps({"formulae": [{"name": "ca-certificates", "linked_keg": "2026-12-03",
+                                                                    "installed": [{"version": "2026-12-03"}]}]}), "")
+        if "outdated" in argv and "gh" in argv:
+            return Result(tuple(argv), 0, json.dumps({"formulae": [{"name": "gh", "current_version": "2.108.0"}]}), "")
+        seen_kill_group.append(bool(kw.get("kill_group")))
+        return Result(tuple(argv), 0, "upgraded gh", "")
+
+    monkeypatch.setattr(actions.proc, "run", fake_run)
+    up = actions.Upgrader(store, load_settings())
+
+    # Dependency already upgraded by an earlier batch item -> clean succeeded job, no brew upgrade spawned
+    jid_ca = store.create_job(ca.key, ["/opt/homebrew/bin/brew", "upgrade", "--formula", "ca-certificates"], status="running")
+    assert up._run(jid_ca, ["/opt/homebrew/bin/brew", "upgrade", "--formula", "ca-certificates"]) is True
+    assert store.job(jid_ca)["status"] == "succeeded"
+    assert "Already at 2026-12-03" in store.job(jid_ca)["output"]
+    assert seen_kill_group == []
+
+    # Withdrawn update (not installed at expected version) still fails closed
+    old_ca = Item(Source.BREW, "zlib", "zlib", "1.3.0", "1.3.1")
+    store.save_snapshot([item_to_dict(ca), item_to_dict(gh), item_to_dict(old_ca)], [])
+    assert actions.brew_already_updated([old_ca.key], ["/opt/homebrew/bin/brew", "upgrade", "--formula", "zlib"], store,
+                                        run=lambda argv, timeout=0: Result(tuple(argv), 0, json.dumps({
+                                            "formulae": [{"name": "zlib", "linked_keg": "1.3.0",
+                                                          "installed": [{"version": "1.3.0"}]}]}), "")) is None
+
+    # Normal upgrade runs with kill_group=True so timed-out brew upgrades tear down child trees cleanly
+    jid_gh = store.create_job(gh.key, ["/opt/homebrew/bin/brew", "upgrade", "--formula", "gh"], status="running")
+    assert up._run(jid_gh, ["/opt/homebrew/bin/brew", "upgrade", "--formula", "gh"]) is True
+    assert seen_kill_group == [True]
+
+
 def test_waiting_cask_stays_parked_when_app_binary_differs_from_bundle_name(tmp_path, monkeypatch):
     monkeypatch.setattr(actions.machine, "IS_MAC", True)
     store = Store(tmp_path / "db")

@@ -462,7 +462,9 @@ def launchd_plists(uv: str, root: str, data_dir: Path, hour: int, minute: int, h
     """Two per-user LaunchAgents: the dashboard (at login, restarted if it crashes) and a daily refresh."""
     env = {"PATH": path or LAUNCHD_PATH.format(home=home.as_posix()),  # launchd starts with a bare PATH: brew, claude, npm live here
            **(extra_env or {})}
-    base = {"EnvironmentVariables": env, "WorkingDirectory": root, "ProcessType": "Background",
+    # ProcessType=Standard: macOS Background QoS (0x9) causes Homebrew's `/usr/bin/mdfind` Xcode lookup
+    # to hang indefinitely in MDQueryExecute and throttles ps/git/osv-scanner into timeouts.
+    base = {"EnvironmentVariables": env, "WorkingDirectory": root, "ProcessType": "Standard",
             "StandardOutPath": str(data_dir / "launchd.log"), "StandardErrorPath": str(data_dir / "launchd.log")}
     return {
         "com.bosun.serve": {**base, "Label": "com.bosun.serve",

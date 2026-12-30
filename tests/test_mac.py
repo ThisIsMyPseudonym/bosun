@@ -332,6 +332,7 @@ def test_launchd_plists(tmp_path):
     plists = launchd_plists("/opt/homebrew/bin/uv", "/Users/m/bosun", tmp_path, 8, 30, Path("/Users/m"))
     serve, daily = plists["com.bosun.serve"], plists["com.bosun.refresh"]
     assert serve["ProgramArguments"][-2:] == ["bosun", "serve"] and serve["RunAtLoad"]
+    assert serve["ProcessType"] == "Standard" and daily["ProcessType"] == "Standard"
     assert daily["StartCalendarInterval"] == {"Hour": 8, "Minute": 30} and "RunAtLoad" not in daily
     assert "/opt/homebrew/bin" in serve["EnvironmentVariables"]["PATH"] and "/Users/m/.local/bin" in daily["EnvironmentVariables"]["PATH"]
     plistlib.dumps(serve)  # serializable
