@@ -20,14 +20,47 @@ function panel() { return $("#assistant"); }
 function log() { return panel().querySelector(".asklog"); }
 
 // ---------- pieces ----------
-// An answer is plain text; a fenced block is something to copy (a prompt for Claude Code, a command).
+function playButton(cmd, inlineMode = false) {
+  const clean = String(cmd || "").trim().replace(/^\$\s+/, "");
+  return el("button", {
+    class: inlineMode ? "askplay-inline" : "askplay",
+    type: "button",
+    title: `Run in Bosun's terminal: ${clean}`,
+    "aria-label": `Run ${clean}`,
+    onclick: (e) => { e.stopPropagation(); if (MC.runCommand) MC.runCommand(clean); },
+  }, MC.icon("play", "currentColor", 1.5), inlineMode ? null : el("span", { text: "Run" }));
+}
+
+// An answer is plain text; a fenced block is something to copy (and runnable commands get a Play button).
 function prose(text) {
   const parts = String(text || "").split(/```[a-zA-Z]*\n?/);
+  const canRun = !!(MC.MACHINE && MC.MACHINE.terminal && MC.isRunnableCommand && MC.runCommand);
   return parts.map((part, i) => {
     if (i % 2 === 0) return part.trim() ? rich(part.trim()) : null;
+    const raw = part.trim();
     const copy = el("button", { class: "link", text: "Copy", onclick: () =>
-      navigator.clipboard.writeText(part.trim()).then(() => { copy.textContent = "Copied"; }, () => { copy.textContent = "Select and copy"; }) });
-    return el("div", { class: "askcode" }, el("pre", { text: part.trim() }), copy);
+      navigator.clipboard.writeText(raw).then(() => { copy.textContent = "Copied"; }, () => { copy.textContent = "Select and copy"; }) });
+    const lines = raw.split("\n");
+    const runnableLines = canRun
+      ? lines.map((ln) => ln.trim()).filter((ln) => ln && !ln.startsWith("#") && MC.isRunnableCommand(ln))
+      : [];
+    if (runnableLines.length === 1 && lines.filter((ln) => ln.trim() && !ln.trim().startsWith("#")).length === 1) {
+      return el("div", { class: "askcode has-play" },
+        el("pre", { text: raw }),
+        el("div", { class: "askcode-acts" }, playButton(runnableLines[0], false), copy));
+    }
+    if (runnableLines.length >= 1) {
+      return el("div", { class: "askcode askcode-multi" },
+        el("div", { class: "askcode-lines" }, ...lines.map((ln) => {
+          const trimmed = ln.trim();
+          const runnable = trimmed && !trimmed.startsWith("#") && MC.isRunnableCommand(trimmed);
+          return el("div", { class: `askcode-line${runnable ? " runnable" : ""}` },
+            runnable ? playButton(trimmed, true) : el("span", { class: "askplay-spacer", "aria-hidden": "true" }),
+            el("code", { text: ln || " " }));
+        })),
+        el("div", { class: "askcode-acts" }, copy));
+    }
+    return el("div", { class: "askcode" }, el("pre", { text: raw }), copy);
   });
 }
 
@@ -35,11 +68,21 @@ function prose(text) {
 // italics and `code`. Built node by node from text, never parsed as markup; a link shows as its words, not a link.
 function inline(s) {
   const out = [], re = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|(?<![\w*])\*([^*\s][^*\n]*)\*(?![\w*])|\[([^\]\n]+)\]\([^)\s]+\)/g;
+  const canRun = !!(MC.MACHINE && MC.MACHINE.terminal && MC.isRunnableCommand && MC.runCommand);
   let at = 0, m;
   while ((m = re.exec(s))) {
     if (m.index > at) out.push(s.slice(at, m.index));
-    out.push(m[1] != null ? el("code", { text: m[1] }) : m[2] != null || m[3] != null ? el("strong", { text: m[2] ?? m[3] })
-      : m[4] != null ? el("em", { text: m[4] }) : m[5]);
+    if (m[1] != null) {
+      const code = el("code", { text: m[1] });
+      if (canRun && MC.isRunnableCommand(m[1])) {
+        out.push(el("span", { class: "askcmd-inline" }, code, playButton(m[1], true)));
+      } else {
+        out.push(code);
+      }
+    } else {
+      out.push(m[2] != null || m[3] != null ? el("strong", { text: m[2] ?? m[3] })
+        : m[4] != null ? el("em", { text: m[4] }) : m[5]);
+    }
     at = m.index + m[0].length;
   }
   if (at < s.length) out.push(s.slice(at));

@@ -35,8 +35,8 @@ from pydantic import ValidationError
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
-from . import (appwatch, askpass, attention, auth, autopilot, diagnose, handoff, icons, kinds, listprefs, lock, machine, mcp_pin, mcp_server, notify, ptyrun, query, recipes,
-               registry, relaunch, selfupdate, status as status_mod, takeover, terminal, trace)
+from . import (appwatch, askpass, attention, auth, autopilot, cmdguard, diagnose, handoff, icons, kinds, listprefs, lock, machine, mcp_pin, mcp_server, notify, ptyrun, query, recipes,
+               redact, registry, relaunch, selfupdate, status as status_mod, takeover, terminal, trace)
 from . import appguard, goback  # noqa: E402
 from . import approvals as approving
 from .assistant import ApprovalDeclined, Assistant
@@ -47,7 +47,7 @@ from .fixer import Fixer
 from .config import Settings
 from .refresh import COLLECTORS, recheck, recheck_project, refresh
 from .registry import (ActionContext, ActionError, Actions, ActionSpec, AgentPolicyIn, AskIn, AutomationFiringsIn,
-                       AutomationIdIn, AutomationToggleIn, Conflict, ConversationIn, ConversationsIn, DecideIn, Empty,
+                       AutomationIdIn, AutomationToggleIn, CommandIn, Conflict, ConversationIn, ConversationsIn, DecideIn, Empty,
                        Failed, FixIdIn, FixIn, Forbidden, Invalid, DiagnoseIn, JobIn, BundleIn, KeyIn, KeysIn, ListPrefsIn,
                        NotFound, OfferDecideIn, OnIn, PinIn, PrefIn, ProjectIn, RecipesIn, RefreshIn, RelaunchIn, QueryIn, Risk,
                        RunbookIn, RunIn, RunManyIn, RunsIn, SaveAutomationIn, ScannerPolicyIn, TraceIn, TriageFeedbackIn,
@@ -659,6 +659,23 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
         except RuntimeError as exc:
             raise Conflict(str(exc))
         return {**out, "recipe": recipe.name}
+
+    @actions.bind("run_command")
+    def run_command(ctx: ActionContext, body: CommandIn):
+        """Run one validated maintenance command from the dashboard in Bosun's terminal (no shell, argv only)."""
+        if ctx.actor != "user":
+            raise registry.Forbidden("Only the person at the dashboard can run a command in Bosun's terminal")
+        if not ptyrun.AVAILABLE:
+            raise Invalid("Bosun's terminal is for macOS and Linux. Run this command in your own terminal on Windows.")
+        try:
+            argv, label, source_hint, env = cmdguard.parse_command(body.command)
+        except UnsafeItem as exc:
+            raise Invalid(str(exc))
+        try:
+            job_id = upgrader.start_command(argv, label, source_hint, env=env, actor=ctx.actor)
+        except RuntimeError as exc:
+            raise Conflict(str(exc))
+        return {"job": job_id, "terminal": True, "command": " ".join(redact.argv(argv)), "label": label}
 
     @actions.bind("terminal_input")
     def terminal_input(ctx: ActionContext, body: TypeIn):

@@ -377,6 +377,7 @@ MC.bulkReady = (S, m) => !MC.jobFor(S, m.key) && MC.kindOf(m) !== "hardware"
 // "npm-global:@google/gemini-cli" -> "@google/gemini-cli", "repo:npm:next@<project>" -> "next" (a leading @ is a scope)
 MC.nameOf = function nameOf(S, key) {
   if (key.startsWith("relaunch:")) return `Relaunched ${key.slice(9)}`;
+  if (key.startsWith("cmd:")) return key.slice(4);
   const known = (S.allItems || []).find((i) => i.key === key);
   return known ? known.name : key.split(":").slice(key.startsWith("repo:") ? 2 : 1).join(":").replace(/(.)@.*$/, "$1");
 };
@@ -628,12 +629,36 @@ const ICONS = {
   app: "M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM4 9h16",
   key: "M14.5 9.5a4 4 0 1 0-3.6 3.98L9 15.5H7v2H5v2H3v-2.6l5.02-5.02A4 4 0 0 0 14.5 9.5z",
   plug: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+  play: "M6 4l14 8-14 8z",
 };
 MC.icon = function icon(name, stroke = "currentColor", width = 2) {
-  const s = MC.svg("svg", { viewBox: "0 0 24 24", fill: "none", stroke, "stroke-width": width,
+  const filled = name === "play";
+  const s = MC.svg("svg", { viewBox: "0 0 24 24", fill: filled ? stroke : "none", stroke, "stroke-width": filled ? 1.5 : width,
     "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" });
   MC.svg("path", { d: ICONS[name] }, s);
   return s;
+};
+
+// Client-side mirror of cmdguard.py: decides whether a command shown in Assistant chat gets a Play button.
+// The server enforces the full strict allowlist (no shell, argv-only) before anything ever executes.
+const _RUNNABLE_HEADS = /^(?:sudo\s+)?(?:\/(?:opt\/homebrew|usr\/local|usr|bin|sbin)\/(?:s?bin\/)?)?(?:brew|npm|pip3?|uv|pipx|mise|rustup|docker|softwareupdate|mas|ssh-keygen|chmod|launchctl|codesign|csrutil|spctl|fdesetup|xprotect|sysadminctl|lsof|dpkg|apt(?:-get)?|snap|fwupdmgr)\s+\S/;
+const _SHELL_META = /[;&|<>`\r\n]|\$\(/;
+MC.isRunnableCommand = function isRunnableCommand(raw) {
+  let s = String(raw || "").trim();
+  if (s.startsWith("$ ")) s = s.slice(2).trim();
+  if (!s || s.length > 500 || _SHELL_META.test(s)) return false;
+  if (!_RUNNABLE_HEADS.test(s)) return false;
+  // Require specific safe subcommands for broad tools so random prose/fragments don't get Play buttons
+  const toks = s.replace(/^sudo\s+/, "").split(/\s+/);
+  const base = toks[0].split("/").pop();
+  const sub = toks[1] || "";
+  if (base === "brew") return /^(?:upgrade|install|reinstall|uninstall|remove|unpin|pin|link|unlink|cleanup|doctor|update|info|list|outdated|services|autoremove|uses|deps)$/.test(sub);
+  if (base === "npm") return /^(?:install|i|update|up|uninstall|rm|remove|outdated|ls|list|cache|doctor)$/.test(sub)
+    && (!/^(?:install|i|update|up|uninstall|rm|remove)$/.test(sub) || toks.includes("-g") || toks.includes("--global"));
+  if (base === "docker") return /^(?:pull|info|version|images|ps|image|system)$/.test(sub);
+  if (base === "chmod") return /^(?:0?[467]00|u=rw,go=|go-rwx)$/.test(sub) && toks.length === 3;
+  if (base === "ssh-keygen") return sub === "-p" && toks[2] === "-f" && toks.length === 4;
+  return true;
 };
 
 // The tile at the start of a row: a neutral glyph by kind. Never a letter, and never artwork Bosun ships:

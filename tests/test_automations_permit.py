@@ -32,6 +32,7 @@ from bosun.registry import (
     AutomationIdIn,
     AutomationToggleIn,
     BundleIn,
+    CommandIn,
     ConversationIn,
     ConversationsIn,
     DecideIn,
@@ -237,6 +238,7 @@ FORBIDDEN_AUTOMATION_ACTIONS = [
     # Panel actions (terminal & Ask Bosun)
     ("run_recipe", RunIn(key="brew:jq", recipe="brew-upgrade")),
     ("run_recipes", RunManyIn(keys=["brew:jq"], recipe="brew-upgrade")),
+    ("run_command", CommandIn(command="brew doctor")),
     ("terminal_input", TypeIn(job_id=1, data="y\n")),
     ("terminal_stop", JobIn(job_id=1)),
     ("assistant_ask", AskIn(text="hi")),

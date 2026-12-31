@@ -238,7 +238,7 @@ function render(name) {
     oninput: (e) => { if (!e.target.value && T.hidden !== T.serverHidden) { T.hidden = T.serverHidden; setState(); } },
     onkeydown: (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); send(); } } });
   p.replaceChildren(
-    el("div", { class: "termhead" }, el("h2", { text: name ? `Updating ${name}` : "Running here" }), el("span", { class: "chip termstatus" }),
+    el("div", { class: "termhead" }, el("h2", { text: name ? (T.key ? `Updating ${name}` : `Running ${name}`) : "Running here" }), el("span", { class: "chip termstatus" }),
       el("span", { class: "spacer" }), el("button", { class: "link", text: "Close ✕", onclick: () => MC.termClose() })),
     el("p", { class: "termcmd", text: "" }), box,
     el("div", { class: "termfoot" },
@@ -288,6 +288,20 @@ MC.runSuite = async function runSuite(keys, recipe, names) {
   catch (e) { MC.banner(`Could not start it: ${e.message}`); return; }
   if (r.terminal) MC.termOpen(r.terminal, keys[0], `${names.length - r.waiting.length} apps`);
   if (r.waiting.length) MC.banner(`${r.waiting.length} of them ${r.waiting.length === 1 ? "is" : "are"} open. Bosun updates ${r.waiting.length === 1 ? "it" : "each"} the moment you quit it.`, "info");
+  if (MC.refreshNow) MC.refreshNow().catch(() => {});
+};
+
+// Run one validated command (e.g. from an Assistant chat Play button) in Bosun's interactive terminal.
+// Always asks the user to confirm the exact command first; the server enforces cmdguard's allowlist (no shell).
+MC.runCommand = async function runCommand(command) {
+  const clean = String(command || "").trim().replace(/^\$\s+/, "");
+  if (!clean) return;
+  if (T.job && !T.done && !panel().hidden) { MC.banner("Bosun's terminal is busy: finish or stop the command that is running first."); return; }
+  if (!confirm(`Run this command in Bosun's terminal?\n\n${clean}\n\nBosun validates it against its allowlist and runs it directly with no shell.`)) return;
+  let r;
+  try { r = await api("/api/terminal/run-command", { method: "POST", body: JSON.stringify({ command: clean }) }); }
+  catch (e) { MC.banner(`Could not run command: ${e.message}`); return; }
+  if (r.terminal) MC.termOpen(r.job, null, r.label || clean);
   if (MC.refreshNow) MC.refreshNow().catch(() => {});
 };
 

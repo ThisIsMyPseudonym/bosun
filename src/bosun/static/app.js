@@ -154,7 +154,10 @@ async function load(forceRender = false, fromPoll = false) {
     }
     if (st.list_prefs) { MC.fold.seed(st.list_prefs.folds); if (!S.listTouched) S.list = st.list_prefs.pc || S.list; }
     // a manual update that is still going (the page was reloaded, or opened in another window): show it again
-    if (st.terminal && MC.termOpen) MC.termOpen(st.terminal.job, st.terminal.key, MC.nameOf({ allItems: (st.snapshot || {}).items || [] }, st.terminal.key));
+    if (st.terminal && MC.termOpen) {
+      const isCmd = (st.terminal.key || "").startsWith("cmd:");
+      MC.termOpen(st.terminal.job, isCmd ? null : st.terminal.key, MC.nameOf({ allItems: (st.snapshot || {}).items || [] }, st.terminal.key));
+    }
     const snap = st.snapshot;
     S.snapErrors = snap?.errors || [];
     if (snap) { const moved = S.snapTs && S.snapTs !== snap.ts; S.allItems = snap.items; S.projects = snap.projects; S.raw = true; S.snapTs = snap.ts; if (moved) MC.peek.stale(); }

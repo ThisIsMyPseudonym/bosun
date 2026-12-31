@@ -671,6 +671,19 @@ class Upgrader:
         self._ensure_worker()
         return job_id, True
 
+    def start_command(self, argv: list[str], label: str, source_hint: str = "", *,
+                      env: dict[str, str] | None = None, actor: str | None = None) -> int:
+        """Queue one validated maintenance command for Bosun's interactive terminal (started only by the user)."""
+        key = f"cmd:{label[:80]}"
+        with self._lock:
+            if self.terminal.active():
+                raise RuntimeError("another command is already running in Bosun's terminal: finish or stop it first")
+            job_id = self.store.create_job(key, argv, status="queued", actor=actor)
+            self.terminal.open(job_id, key, "command", env)
+        self._queue.put((job_id, argv, source_hint, True))
+        self._ensure_worker()
+        return job_id
+
     def start_manual_many(self, items: list[Item], recipe: str, one: Callable[[Item], list[str]],
                           many: Callable[[list[Item]], list[str]], *, env: dict[str, str] | None = None,
                           actor: str | None = None) -> dict:
@@ -883,7 +896,8 @@ class Upgrader:
             for j in job_id if isinstance(job_id, tuple) else (job_id,):
                 self.store.mark_job(j, "running")
             if self._run(job_id, argv, True) if in_terminal else self._run(job_id, argv):
-                self._changed.add(source)
+                if source:
+                    self._changed.add(source)
             self._queue.task_done()
 
     def _run(self, job_id: int | tuple[int, ...], argv: list[str], in_terminal: bool = False) -> bool:

@@ -309,6 +309,10 @@ class RunManyIn(_In):
     recipe: str = Field(pattern=r"^[a-z][a-z0-9-]{1,39}$", description="A recipe every one of them offers")
 
 
+class CommandIn(_In):
+    command: str = Field(min_length=1, max_length=500, description="One validated maintenance command to run in Bosun's terminal")
+
+
 class TypeIn(_In):
     job_id: int
     # exclude: what you type goes to the command's terminal and nowhere else. Not the audit trail, not the run's
@@ -515,6 +519,8 @@ SPECS: dict[str, ActionSpec] = _specs(
                Risk.INSTALL, RunIn, "POST", "/api/terminal/run", 202, user_only=True, panel=True),
     ActionSpec("run_recipes", "Run one manual update for several items of a suite, as one command in Bosun's terminal",
                Risk.INSTALL, RunManyIn, "POST", "/api/terminal/run-all", 202, user_only=True, panel=True),
+    ActionSpec("run_command", "Run a validated maintenance command in Bosun's terminal (it may ask for your password)",
+               Risk.INSTALL, CommandIn, "POST", "/api/terminal/run-command", 202, user_only=True, panel=True),
     ActionSpec("terminal_input", "Type into the command running in Bosun's terminal",
                Risk.LOCAL, TypeIn, "POST", "/api/terminal/{job_id}/input", user_only=True, panel=True),
     ActionSpec("terminal_stop", "End the command running in Bosun's terminal",
