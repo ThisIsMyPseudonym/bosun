@@ -964,6 +964,12 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
                              stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as exc:
             raise Failed(f"Could not open {bundle.name}: {exc}")
+        if item and item.get("available"):
+            try:
+                sign_fn = None if (bundle / "Contents" / "Info.plist").is_file() else (lambda _p: None)
+                appwatch.start(store, item, bundle, sign=sign_fn, kind="self_update")
+            except Exception:
+                log.debug("could not start watch after open_app for %s", body.key, exc_info=True)
         return {"opened": bundle.name}
 
     @actions.bind("watch_app")
@@ -981,7 +987,8 @@ def create_app(s: Settings, store: Store | None = None, token: str | None = None
     def _check_watched_apps() -> list[str]:
         changed = appwatch.check(store, home=Path.home())
         if changed:  # the app is a different version now: read it again so the row says so
-            trace.thread(lambda: _recheck_after_upgrades({"mac-app"}), name="recheck-watched-app")
+            sources = {k.split(":", 1)[0] for k in changed if ":" in k} or {"mac-app"}
+            trace.thread(lambda: _recheck_after_upgrades(sources), name="recheck-watched-app")
         return changed
 
     @actions.bind("check_app")

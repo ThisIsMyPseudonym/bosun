@@ -270,7 +270,7 @@ def _unproven(root: Path, old: str, new: str) -> str:
     came_from = lines[1].split(" ", 1)[0]
     if arrived != new or came_from != old or not how.endswith("Fast-forward"):
         return f"git's record doesn't show a fast-forward from {old[:7]} to {new[:7]}"
-    if not proc.git(root, "merge-base", "--is-ancestor", old, new, timeout=15).ok:
+    if not proc.git(root, "merge-base", "--is-ancestor", old, new, timeout=15, ok_codes=(0, 1)).ok:
         return f"{old[:7]} is not an ancestor of {new[:7]}"
     return ""
 

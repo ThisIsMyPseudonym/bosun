@@ -177,7 +177,8 @@ MC.ENV = { winget: "Desktop apps", choco: "Desktop apps", "npm-global": "Toolcha
            container: "Projects", image: "Containers",
            brew: "Homebrew", "brew-cask": "Mac apps", "mac-app": "Mac apps", macos: "macOS", runtime: "Runtimes",
            apt: "System packages", snap: "Snaps", distro: "Operating system", "windows-update": "Windows Update",
-           device: "Hardware" };
+           device: "Hardware", posture: "Mac security", persistence: "Startup items", creds: "Credentials",
+           "browser-ext": "Browser extensions", "ai-config": "AI configs", mcp: "MCP servers" };
 // which machine this dashboard runs on (set from /api/state)
 MC.MACHINE = { kind: "pc", label: "This PC", updates: "Windows Update" };
 
@@ -204,8 +205,36 @@ MC.GROUPS = [
   { id: "dev", kinds: ["dev"], name: () => "Developer tools",
     why: () => "Toolchains, CLIs, runtimes, package managers, editors and containers." },
 ];
-// findings that aren't versions (a committed secret, an MCP server's config) say what's wrong instead
-MC.isFinding = (i) => i.source === "secret" || i.source === "mcp";
+// findings that aren't versioned software updates (secrets, MCPs, Mac posture, startup items, credentials, extensions, AI configs)
+MC.FINDING_SOURCES = new Set(["secret", "mcp", "posture", "persistence", "creds", "browser-ext", "ai-config"]);
+MC.isFinding = (i) => !!i && MC.FINDING_SOURCES.has(i.source);
+// Informational / confirm-if-expected security review items (as opposed to concrete fixes needed)
+MC.isFyi = (i) => {
+  if (!MC.isFinding(i)) return false;
+  if (i.available === "review" || i.available === "remove") return true;
+  if (i.source === "persistence" && (i.installed === "new" || i.installed === "changed")) return true;
+  return false;
+};
+const FINDING_STATUS = {
+  "no passphrase": "No passphrase",
+  "plaintext token": "Plaintext token",
+  unsigned: "Unsigned",
+  script: "Unsigned script",
+  changed: "Changed",
+  new: "New startup item",
+  disabled: "Disabled",
+  off: "Turned off",
+  enabled: "Enabled",
+  missing: "Missing binary",
+  custom: "Custom config",
+};
+MC.findingLabel = (i) => {
+  const raw = String((i && i.installed) || "").trim();
+  if (!raw) return MC.isFyi(i) ? "For review" : "Needs attention";
+  const mapped = FINDING_STATUS[raw.toLowerCase()];
+  if (mapped) return mapped;
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+};
 MC.groupOf = (i) => MC.GROUPS.find((g) => g.kinds.includes(MC.kindOf(i))) || MC.GROUPS[1];
 
 // One row per package across projects/places; keeps the worst risk and every place.
@@ -282,12 +311,60 @@ MC.route = {
   },
 };
 
-// The latest upgrade job for an item. Jobs that finished before the current snapshot are
-// already reflected in it, so only newer ones are worth showing.
+// Session-persisted dismissals and manual action tracking (survives 3s polls and page reloads)
+const _store = (() => {
+  try { return window.sessionStorage; } catch { return null; }
+})();
+const _readJson = (k, dflt) => {
+  try { return JSON.parse(_store?.getItem(k) || "") || dflt; } catch { return dflt; }
+};
+const _writeJson = (k, v) => { try { _store?.setItem(k, JSON.stringify(v)); } catch { /* private mode / node tests */ } };
+const _dismissedJobs = new Set(_readJson("bosun:dismissedJobs", []));
+MC.dismissJob = (id) => { _dismissedJobs.add(id); _writeJson("bosun:dismissedJobs", [..._dismissedJobs].slice(-200)); };
+MC.isJobDismissed = (id) => _dismissedJobs.has(id);
+
+const _manualTrack = new Map(Object.entries(_readJson("bosun:manualTrack", {})));
+MC.trackManual = (key, kind, label, extra = {}) => {
+  _manualTrack.set(key, { kind, label, at: Date.now() / 1000, ...extra });
+  _writeJson("bosun:manualTrack", Object.fromEntries(_manualTrack));
+};
+MC.untrackManual = (key) => {
+  if (_manualTrack.delete(key)) _writeJson("bosun:manualTrack", Object.fromEntries(_manualTrack));
+};
+MC.manualTrackFor = (key) => {
+  const t = _manualTrack.get(key);
+  if (!t) return null;
+  if (Date.now() / 1000 - (t.at || 0) > 12 * 3600) { _manualTrack.delete(key); return null; }
+  return t;
+};
+MC.allManualTracks = (S) => {
+  const present = new Set((S.allItems || []).map((i) => i.key));
+  const out = [];
+  for (const [key, t] of [..._manualTrack.entries()]) {
+    if ((key !== "system-updates" && !present.has(key)) || Date.now() / 1000 - (t.at || 0) > 12 * 3600) {
+      _manualTrack.delete(key);
+      continue;
+    }
+    out.push({ key, ...t });
+  }
+  return out;
+};
+
+// The latest upgrade job for an item.
+// - Active jobs (waiting/queued/running) always show.
+// - Succeeded jobs show until the follow-up snapshot lands.
+// - Failed/abandoned jobs STAY visible across rechecks (up to 24h) as long as the item is still open
+//   in the snapshot and the user hasn't dismissed them, so background rechecks never wipe failure status.
 MC.jobFor = (S, key) => {
   const j = (S.jobs || []).find((x) => x.item_key === key);
   if (!j) return null;
   if (["waiting", "queued", "running"].includes(j.status)) return j;
+  if (j.status === "failed" || j.status === "abandoned") {
+    if (MC.isJobDismissed(j.id)) return null;
+    if ((j.finished || 0) > (S.snapTs || 0)) return j;
+    const now = S.snapTs || (Date.now() / 1000);
+    return (now - (j.finished || j.started || 0)) < 86400 ? j : null;
+  }
   return (j.finished || 0) > (S.snapTs || 0) ? j : null;
 };
 // admin installs Bosun may run on a click: macOS (or pkexec on Linux) shows its own password window
@@ -358,11 +435,17 @@ MC.ROUTES = [
   { id: "self", name: ["Updates itself", "Updates itself"], chip: ["updates itself", "updates itself"],
     why: ["Has its own updater. Open it and it does the rest.", "Open the app and it updates on its own."] },
   { id: "system", name: [null, null], chip: [null, null], why: [null, null] },  // named after the OS's updater, below
-  { id: "yours", name: ["Yours to do", "Only you can do these"], chip: ["yours to do", "only you can do"],
-    why: ["Bosun can't run these: a download from the maker, or a command for you.",
-          "Bosun can't install these. It shows you where to get the update."] },
+  { id: "yours", name: ["Manual updates", "Updates you install yourself"], chip: ["manual updates", "install yourself"],
+    why: ["Software and runtime updates Bosun can't install: download from the maker or run the command.",
+          "Updates Bosun can't install for you. It shows you where to get them."] },
   { id: "watch", name: ["Watching", "Nothing to do yet"], chip: ["watching", "nothing to do yet"],
     why: ["Vulnerable, but no fixed version yet. Bosun checks again every day.", "No fix exists yet. Bosun checks again every day."] },
+  { id: "security", name: ["Security fixes", "Security fixes needed"], chip: ["security fixes", "security fixes"],
+    why: ["Security settings, exposed credentials, unpinned tools, or untrusted startup items to fix.",
+          "Security settings or items on this Mac that need your attention (not software updates)."] },
+  { id: "fyi", name: ["Security review & FYIs", "For your info"], chip: ["FYIs", "for your info"],
+    why: ["Expected system settings, signed startup changes, or cleanup items. Click Expected if intentional.",
+          "Informational security checks and expected settings. Click Expected if you want them this way."] },
 ];
 const pick = (pair) => pair[MC.SIMPLE ? 1 : 0];
 MC.routeInfo = function routeInfo(id, updates) {
@@ -373,9 +456,10 @@ MC.routeInfo = function routeInfo(id, updates) {
 };
 MC.routeOf = function routeOf(S, i) {
   if (i.project) return null;
-  if (i.opens) return "system";
+  if (i.opens && !MC.isFinding(i)) return "system";
   if (i.lane === "watch") return "watch";
   if (i.source === "mcp" && i.fix_kind === "pin") return "bosun";
+  if (MC.isFinding(i)) return MC.isFyi(i) ? "fyi" : "security";
   if (i.vendor) return "yours";
   if (i.upgradable) return "bosun";
   if (MC.heldBack(i)) return "self";  // its own updater will offer it; nothing to do before then
@@ -395,8 +479,9 @@ MC.itemAction = function itemAction(S, i) {
   const route = MC.routeOf(S, i);
   const big = MC.bigJump(i) ? `${MC.jumpNote(i)} ` : "";
   const say = (label, short, how, act) => ({ label, short: short || label, how: big + how, title: big + how, act });
-  if (route === "system") return say(`Open ${MC.MACHINE.updates}`, "Open", `${MC.MACHINE.updates} installs this. Bosun opens it for you.`, () => MC.actions.openUpdates());
+  if (route === "system" || i.opens) return say(`Open ${MC.MACHINE.updates}`, "Open", `${MC.MACHINE.updates} installs this. Bosun opens it for you.`, () => MC.actions.openUpdates());
   if (route === "watch") return null;
+  if (route === "fyi") return say("Mark as expected", "Expected", "Confirms this setting or item is intentional. Hides it unless its risk increases.", () => MC.actions.setState(i.key, "ack"));
   if (MC.pinnable(S, i)) return say("Pin its version", "Pin", "Pins it to the newest version that has been out three days. Bosun backs up the config file first.", () => MC.actions.pin([i.key]));
   if (route === "bosun" && i.upgradable) return say(again ? "Retry" : "Update", "", big ? "Bosun installs it when you click. No prompts." : "Bosun installs it now. No prompts.", () => MC.actions.upgrade([i.key]));
   if (route === "once") {
@@ -415,7 +500,12 @@ MC.itemAction = function itemAction(S, i) {
     return say(label, "", "Bosun runs the command here, in its own terminal, and you type your password there.", () => MC.runRecipe(i.key, i.run, i.name));
   }
   if (MC.heldBack(i)) return null;
-  if (MC.openable(i)) return say(`Open ${i.name}`, "Open app", "Opens the app so its own updater can run. Accept the update it offers, or restart it if one is waiting.", () => MC.actions.openApp(i));
+  if (MC.openable(i)) {
+    const watch = MC.watchFor(S, i);
+    if (watch) return say("Check now", "Check now", `Opened ${i.name} (${MC.ago(watch.started)}). Waiting for ${watch.want || "the new version"} — click Check now after updating.`,
+      () => MC.actions.checkApps());
+    return say(`Open ${i.name}`, "Open app", "Opens the app so its own updater can run, and watches for the new version.", () => MC.actions.openApp(i));
+  }
   // a manual update Bosun is watching for (appwatch.py): the click was made, the new version isn't there yet
   const watch = MC.watchFor(S, i);
   if (watch) return say("Check now", "", `Waiting for ${i.name} ${watch.want || ""} to appear in Applications. Bosun looks every half minute for an hour; Check now looks at once.`.replace("  ", " "),
@@ -427,12 +517,20 @@ MC.itemAction = function itemAction(S, i) {
     if (MC.watchable(i)) return say(`Get it from ${host || "the maker"}`, "Get it",
       `${firstSentence(i.manual)} Bosun can't install this one: it opens the maker's page, then watches for the new version and says when it's there.`,
       () => { MC.openExternal(page); MC.actions.watchApp(i); });
-    return say(`Get it from ${i.vendor || host || "the maker"}`, "Get it", "Opens the maker's download page in your browser. Bosun can't install this one.", () => MC.openExternal(page));
+    return say(`Get it from ${i.vendor || host || "the maker"}`, "Get it", "Opens the maker's download page in your browser. Bosun can't install this one.", () => {
+      MC.openExternal(page);
+      MC.trackManual(i.key, "download", i.name);
+      if (MC.render) MC.render();
+    });
   }
   const cmd = MC.manualCommand(i.manual);
-  if (cmd) return say("Copy command", "", "Copies the command for you to run in a terminal. Bosun re-checks afterwards.", (e) => {
+  if (cmd) return say("Copy command", "", "Copies the command for you to run in a terminal. Bosun remembers you copied it until you re-check.", (e) => {
     const b = e && e.currentTarget;
-    navigator.clipboard.writeText(cmd).then(() => { if (b) b.textContent = "Copied"; }, () => { if (b) b.textContent = "Copy failed"; });
+    navigator.clipboard.writeText(cmd).then(() => {
+      MC.trackManual(i.key, "command", i.name, { cmd });
+      if (b) b.textContent = "Copied";
+      if (MC.render) MC.render();
+    }, () => { if (b) b.textContent = "Copy failed"; });
   });
   return null;
 };
@@ -454,7 +552,20 @@ MC.bulkMode = function bulkMode(S, i) {
 MC.suites = function suites(S, pkgs) {
   // Simple view: tools and shared components are one row too. Nobody there should be asked to judge lz4.
   const tool = (p) => MC.SIMPLE && ["dev", "component"].includes(MC.kindOf(p.members[0])) && !MC.isFinding(p) && p.risk < 4;
-  const keyOf = (p) => (tool(p) ? "tools" : p.members[0].suite ? `${p.members[0].suite}|${p.installed}|${p.available}` : "");
+  // Cluster repetitive startup items of the same class (e.g. 21 "Unsigned startup item: ..." rows) so
+  // critical posture findings like SIP disabled are never buried under LaunchAgent lists.
+  const persistPrefix = (p) => {
+    const m = p.members[0];
+    if (m.source !== "persistence") return "";
+    const idx = String(p.name || "").indexOf(": ");
+    return idx > 0 ? p.name.slice(0, idx) : "";
+  };
+  const keyOf = (p) => {
+    if (tool(p)) return "tools";
+    const pp = persistPrefix(p);
+    if (pp) return `persist:${pp}`;
+    return p.members[0].suite ? `${p.members[0].suite}|${p.installed}|${p.available}` : "";
+  };
   const fam = new Map();
   for (const p of pkgs) {
     const k = keyOf(p);
@@ -464,10 +575,13 @@ MC.suites = function suites(S, pkgs) {
   const out = [], done = new Set();
   for (const p of pkgs) {
     if (done.has(p)) continue;
-    const group = fam.get(keyOf(p));
+    const k = keyOf(p);
+    const group = fam.get(k);
     if (group && group.length > 1 && group.includes(p)) {
       group.forEach((x) => done.add(x));
-      out.push({ suite: tool(p) ? { name: "Background tools", pkgs: group, tools: true } : { name: p.members[0].suite, pkgs: group } });
+      if (tool(p)) out.push({ suite: { name: "Background tools", pkgs: group, tools: true } });
+      else if (k.startsWith("persist:")) out.push({ suite: { name: `${k.slice(8)}s`, pkgs: group, findingCluster: true } });
+      else out.push({ suite: { name: p.members[0].suite, pkgs: group } });
     } else out.push({ one: p });
   }
   return out;

@@ -32,22 +32,37 @@ function header(S, sc) {
 }
 
 const HIGH = 7;
-const byRisk = (a, b) => (b.kev - a.kev) || b.risk - a.risk || a.name.localeCompare(b.name);
+const LANE_RANK = { now: 4, plan: 3, watch: 2, batch: 1, later: 0, dormant: -1 };
+const byRisk = (a, b) => (b.kev - a.kev)
+  || (Number(!!b.members[0].malicious) - Number(!!a.members[0].malicious))
+  || (b.risk - a.risk)
+  || ((LANE_RANK[b.lane] ?? 0) - (LANE_RANK[a.lane] ?? 0))
+  || ((b.score || 0) - (a.score || 0))
+  || a.name.localeCompare(b.name);
 const open = (sc) => MC.groupByPackage(sc.items.filter((i) => i.lane !== "dormant"));
 
-// "15 updates waiting. Nothing risky. Bosun can install 8 of them right now."
+// "6 updates waiting · 12 security fixes · 4 FYIs. Bosun can install 4 updates right now."
 function statusLine(S, sc) {
   const pkgs = open(sc);
   const away = MC.groupByPackage(sc.aside || []).length;
   if (!pkgs.length) return el("div", { class: "pagesub", text: away ? `Nothing waiting. ${away} ${MC.words("acknowledged", "set aside")}.` : "Nothing outdated." });
-  const kev = pkgs.filter((p) => p.kev).length, high = pkgs.filter((p) => !p.kev && p.risk >= HIGH).length;
+  const updates = pkgs.filter((p) => !MC.isFinding(p.members[0]));
+  const secFixes = pkgs.filter((p) => MC.routeOf(S, p.members[0]) === "security");
+  const fyis = pkgs.filter((p) => MC.routeOf(S, p.members[0]) === "fyi");
+  const actionable = pkgs.filter((p) => MC.routeOf(S, p.members[0]) !== "fyi");
+  const kev = actionable.filter((p) => p.kev).length, high = actionable.filter((p) => !p.kev && p.risk >= HIGH).length;
   const risk = kev ? `${kev} ${kev === 1 ? "is" : "are"} ${MC.words("exploited", "under attack")}${high ? `, ${high} more ${high === 1 ? "is" : "are"} high risk` : ""}.`
     : high ? `${high} ${high === 1 ? "is" : "are"} ${MC.words("high risk", "urgent")}.` : "Nothing risky.";
-  const jumps = pkgs.filter((p) => MC.bigJump(p.members[0])).length;
-  const can = pkgs.filter((p) => MC.bulkMode(S, p.members[0]) === "upgrade").length;
-  return el("div", { class: "pagesub" }, el("b", { text: `${plural(pkgs.length, "update")} waiting.` }), ` ${risk}`,
+  const jumps = updates.filter((p) => MC.bigJump(p.members[0])).length;
+  const can = updates.filter((p) => MC.bulkMode(S, p.members[0]) === "upgrade").length;
+  const summaryParts = [];
+  if (updates.length) summaryParts.push(`${plural(updates.length, "update")} waiting`);
+  if (secFixes.length) summaryParts.push(plural(secFixes.length, "security fix", "security fixes"));
+  if (fyis.length) summaryParts.push(plural(fyis.length, "FYI"));
+  const leadText = summaryParts.length ? `${summaryParts.join(" · ")}.` : `${plural(pkgs.length, "item")} waiting.`;
+  return el("div", { class: "pagesub" }, el("b", { text: leadText }), ` ${risk}`,
     jumps ? ` ${jumps} ${jumps === 1 ? "is" : "are"} a big jump: read what changes first.` : "",
-    can ? ` Bosun can install ${can === pkgs.length ? (can === 1 ? "it" : "all of them") : `${can} of them`} right now.` : "");
+    can ? ` Bosun can install ${can === updates.length ? (can === 1 ? "it" : "all of them") : `${can} of them`} right now.` : "");
 }
 
 // ---------- the groups a machine page shows: by how it updates (the default here), by what it is, by publisher,
@@ -90,11 +105,15 @@ function groupButton(S, sc, g, filled) {
     onclick: stopFold(() => MC.actions.pin(pins.map((m) => m.key))) }) : null;
   const openOs = members.some((m) => m.opens) && (g.route === "system" || g.id === "system")
     ? el("button", { class: "quiet", text: `Open ${MC.MACHINE.updates}`, onclick: stopFold(() => MC.actions.openUpdates()) }) : null;
+  const ackFyis = g.route === "fyi" && members.length > 1
+    ? el("button", { class: "quiet", text: `Mark all ${members.length} expected`,
+      title: "Acknowledge all of these informational items (they come back if their risk increases)",
+      onclick: stopFold(() => MC.actions.setStateMany(members.map((m) => m.key), "ack")) }) : null;
   // drop-in ones only: migrations are one at a time; hardware tools wait for a deliberate click each.
   // One button only when one call covers them: all through Bosun's installer, or all through one terminal command.
   const bulk = MC.bulkAction(S, members.filter((m) => ["now", "batch"].includes(m.lane)), true);
-  if (!bulk) return el("span", { class: "btns" }, pinAll, openOs);
-  return el("span", { class: "btns" }, pinAll, openOs,
+  if (!bulk) return el("span", { class: "btns" }, pinAll, openOs, ackFyis);
+  return el("span", { class: "btns" }, pinAll, openOs, ackFyis,
     el("button", { class: filled ? "primary" : "quiet", text: bulk.label, title: bulk.title, onclick: stopFold(bulk.act) }));
 }
 
@@ -104,9 +123,11 @@ function groupSection(S, sc, g, filled) {
   const urgent = g.pkgs.filter((p) => p.kev || p.risk >= HIGH).length;
   const worst = g.pkgs.reduce((m, p) => Math.max(m, p.kev ? 10 : p.risk), 0);
   const finding = sc.kind === "pc" && !!(S.find || "").trim();
-  const isOpen = finding || g.flat || MC.fold.open(key, urgent > 0 || g.pkgs.length < 9);
+  const defaultOpen = g.route === "fyi" ? false : (urgent > 0 || g.pkgs.length < 9);
+  const isOpen = finding || g.flat || MC.fold.open(key, defaultOpen);
   const bodyId = `rows-${g.id}`;
-  const parts = sc.kind === "pc" && S.list.sort === "risk" ? MC.suites(S, g.pkgs.slice(0, 120)) : g.pkgs.slice(0, 120).map((p) => ({ one: p }));
+  const effectiveSort = MC.SIMPLE ? "risk" : S.list.sort;
+  const parts = sc.kind === "pc" && effectiveSort === "risk" ? MC.suites(S, g.pkgs.slice(0, 120)) : g.pkgs.slice(0, 120).map((p) => ({ one: p }));
   const rows = el("div", { class: "rows", id: bodyId }, ...parts.flatMap((x) => (x.one ? [MC.row(S, x.one, { scope: sc.kind, lane: x.one.lane })]
     : MC.suiteRow(S, x.suite, `${key}:suite-${x.suite.name}`, finding))));
   if (g.pkgs.length > 120) rows.append(el("div", { class: "more", text: `+ ${g.pkgs.length - 120} more` }));

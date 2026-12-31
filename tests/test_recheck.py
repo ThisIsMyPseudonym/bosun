@@ -18,7 +18,7 @@ def test_failure_hints_for_real_outputs():
 
 
 def test_drain_callback_reports_only_succeeded_sources(tmp_path, monkeypatch):
-    def fake_run(argv, timeout=300, cwd=None, stdin=None):
+    def fake_run(argv, timeout=300, cwd=None, stdin=None, **kw):
         ok = "Bad.Pkg" not in argv
         return proc.Result(tuple(argv), 0 if ok else 1, "", "")
 

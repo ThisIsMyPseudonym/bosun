@@ -218,6 +218,52 @@ def brew_already_updated(keys: list[str], argv: list[str], store: Store, run=Non
 
 
 
+def brew_pinned_conflict(argv: list[str], store: Store | None = None, *,
+                         pinned: dict[str, list[str]] | None = None,
+                         formula_deps: dict[str, list[str]] | None = None,
+                         outdated_names: set[str] | None = None) -> str | None:
+    """Detect when upgrading a Homebrew formula would upgrade a shared dependency used by a pinned formula
+    (e.g. upgrading `eza` pulls in `llhttp` 9.5 while pinned `node` links against `libllhttp.9.4.dylib`)."""
+    parsed = _brew_upgrade_target(argv)
+    if parsed is None or parsed[2] != "--formula" or parsed[1] != "upgrade":
+        return None
+    target = parsed[3]
+    if pinned is None and store is not None:
+        cached = store.cache_get("brew_pinned_deps", "all", max_age_hours=24)
+        if isinstance(cached, dict):
+            pinned = cached.get("pinned") or {}
+            if formula_deps is None:
+                formula_deps = cached.get("deps") or {}
+    if not pinned:
+        return None
+    deps_map = formula_deps or {}
+    # Collect transitive dependencies of `target` that are also outdated (or `target` itself)
+    deps_to_touch: set[str] = {target}
+    if outdated_names:
+        queue_deps = list(deps_map.get(target) or ())
+        seen = {target}
+        while queue_deps:
+            d = queue_deps.pop()
+            if d in seen:
+                continue
+            seen.add(d)
+            if d in outdated_names:
+                deps_to_touch.add(d)
+            queue_deps.extend(deps_map.get(d) or ())
+    conflicts: list[tuple[str, str]] = []
+    for pin_name, pin_dep_list in sorted(pinned.items()):
+        if pin_name == target:
+            continue
+        hit = sorted(deps_to_touch & set(pin_dep_list or ()))
+        if hit:
+            conflicts.append((pin_name, ", ".join(hit)))
+    if not conflicts:
+        return None
+    desc = "; ".join(f"pinned {p} depends on {d}" for p, d in conflicts)
+    return (f"Not run: upgrading {target} would update a shared dependency used by a pinned Homebrew formula "
+            f"({desc}), which can break its dynamic library links. Unpin or upgrade the pinned formula first.")
+
+
 def upgrade_argv(item: Item, s: Settings, askpass: str | None = None, unattended: bool = False) -> list[str]:
     """``askpass`` is set only when a person clicked Update in their logged-in desktop session:
     the askpass helper on macOS, pkexec on Linux.
@@ -580,6 +626,11 @@ class Upgrader:
         askpass = self.askpass if allow_password else None
         argv = self._argv(item, askpass, actor)  # raises UnsafeItem before anything is queued
         blocked = preflight(item)
+        if blocked:
+            # Never make the user quit an app and wait just to fail immediately on storeguard
+            refused = self._store_copy([item.key], argv)
+            if refused:
+                raise UnsafeItem(refused)
         with self._lock:
             if self.store.active_job_for(item.key):
                 raise RuntimeError(f"an upgrade for {item.name} is already queued or running")
@@ -878,6 +929,16 @@ class Upgrader:
                         self.store.finish_job(j, "failed", drift)
                     run.fail(drift)
                     return False
+                outdated_formulae = {
+                    str(d.get("package_id") or "") for d in snap_items.values()
+                    if d.get("source") == "brew" and d.get("available")
+                }
+                pin_bad = brew_pinned_conflict(argv, self.store, outdated_names=outdated_formulae) if machine.IS_MAC else None
+                if pin_bad:
+                    for j in ids:
+                        self.store.finish_job(j, "failed", pin_bad)
+                    run.fail(pin_bad)
+                    return False
                 pkg_bad = self._verify_pkg_if_admin_cask(keys, argv, listed_items)
                 if pkg_bad:
                     for j in ids:
@@ -940,6 +1001,10 @@ class Upgrader:
             unchecked = getattr(guard, "note", "") if guard and r.ok else ""
             if unchecked:  # the comparison with the earlier copy could not be made: the record says so
                 output += f"\n{unchecked}"
+            if r.ok and len(argv) >= 3 and argv[0] == "docker" and argv[1] == "pull":
+                if "image is up to date" in f"{r.stdout}\n{r.stderr}".lower():
+                    self.store.cache_put("docker_uptodate", argv[2], {"at": time.time()})
+                    output += "\nImage is already at the latest build for this tag; switch to a newer tag or rebuild to fix remaining vulnerabilities."
             for j in ids:
                 self.store.finish_job(j, status, output)
             if r.ok:

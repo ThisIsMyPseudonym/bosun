@@ -41,6 +41,7 @@ NO_APP = frozenset({
     "generate_completions_from_executable", "command_wrapper", "colorpicker", "qlplugin", "mdimporter",
     "dictionary", "prefpane", "screen_saver", "service", "keyboard_layout", "audio_unit_plugin", "vst_plugin",
     "vst3_plugin", "internet_plugin", "uninstall", "zap",
+    "uninstall_preflight_steps", "uninstall_postflight_steps",
 })
 _OLD_CATALOGUE = ("Not run: Bosun's saved copy of Homebrew's cask catalogue is missing, unreadable or from before "
                   "this check, so it doesn't yet show what {name} needs, and this Mac has apps from the App Store "
@@ -101,8 +102,11 @@ def _slim(token: str, c: dict) -> Cask:
     try:
         by_path, by_bundle = catalog_index([{**c, "token": token, "disabled": False}])
         deps = _dep_tokens(c)
-        return Cask(frozenset(by_path) | frozenset(_app_targets(c)), frozenset(b.lower() for b in by_bundle),
-                    _plain(c), None if deps is None else tuple(deps), "depends_on" not in c)
+        extra_paths, extra_ids = _uninstall_identities(c)
+        paths = frozenset(by_path) | frozenset(_app_targets(c)) | frozenset(extra_paths)
+        ids = frozenset(b.lower() for b in by_bundle) | frozenset(i.lower() for i in extra_ids)
+        return Cask(paths, ids, _plain(c, paths, ids),
+                    None if deps is None else tuple(deps), "depends_on" not in c)
     except Exception:  # one odd entry makes that cask unknown, not the whole catalogue unreadable
         log.warning("cask %s: catalogue entry not understood", token, exc_info=True)
         return Cask(frozenset(), frozenset(), False, None, False)
@@ -170,9 +174,91 @@ def _app_targets(cask: dict) -> set[str]:
     return out
 
 
-def _plain(cask: dict) -> bool:
-    """Every stanza is `app` or installs no app."""
-    return all(isinstance(a, dict) and set(a) - {"target"} <= NO_APP | {"app"} for a in cask.get("artifacts") or [])
+def _uninstall_identities(cask: dict) -> tuple[set[str], set[str]]:
+    """Extra app paths and bundle IDs declared in uninstall stanzas (signal, pkgutil, login_item)."""
+    paths: set[str] = set()
+    ids: set[str] = set()
+    for a in cask.get("artifacts") or []:
+        if not isinstance(a, dict) or not isinstance(a.get("uninstall"), list):
+            continue
+        for step in a["uninstall"]:
+            if not isinstance(step, dict):
+                continue
+            for key in ("pkgutil",):
+                val = step.get(key)
+                for s in ([val] if isinstance(val, str) else (val if isinstance(val, list) else [])):
+                    if isinstance(s, str) and "." in s and "*" not in s:
+                        ids.add(s.strip())
+            sig = step.get("signal")
+            if isinstance(sig, list):
+                # Homebrew represents signal as ["KILL", "us.zoom.xos"] or [["KILL", "us.zoom.xos"]]
+                entries = sig if (sig and isinstance(sig[0], list)) else [sig]
+                for pair in entries:
+                    if isinstance(pair, list) and len(pair) >= 2 and isinstance(pair[1], str) and "." in pair[1]:
+                        ids.add(pair[1].strip())
+            li = step.get("login_item")
+            for s in ([li] if isinstance(li, str) else (li if isinstance(li, list) else [])):
+                if isinstance(s, str) and s.strip() and "/" not in s:
+                    name = s.strip()
+                    paths.add(f"/Applications/{name if name.endswith('.app') else name + '.app'}")
+    return paths, ids
+
+
+def _mentions_app_path(value: object) -> bool:
+    """True when any nested string mentions a `.app` bundle or `/Applications` path."""
+    if isinstance(value, str):
+        low = value.lower()
+        return ".app" in low or "/applications" in low
+    if isinstance(value, dict):
+        return any(_mentions_app_path(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_mentions_app_path(v) for v in value)
+    return False
+
+
+def _non_app_artifact(a: dict) -> bool:
+    """An `artifact` stanza whose source and target never touch `.app` or `/Applications` (e.g. CLI SDKs)."""
+    return set(a) - {"target"} == {"artifact"} and not _mentions_app_path(a)
+
+
+def _plain(cask: dict, paths: Iterable[str] = (), ids: Iterable[str] = ()) -> bool:
+    """True when Bosun can reliably tell which app (if any) this cask installs.
+
+    - Standard `app` + `NO_APP` stanzas (including uninstall-only hooks) are always known.
+    - Non-`.app` `artifact` stanzas (e.g. `android-commandlinetools` installing into `$HOMEBREW_PREFIX/share`)
+      install no app.
+    - `postflight_steps` on a cask that already declares an `app` stanza (e.g. `orbstack`, `docker-desktop`)
+      or a `pkg` whose `uninstall` metadata identifies the app (`paths` or `ids`, e.g. `tailscale-app`, `zoom`)
+      is known because Bosun compares those paths/bundle IDs against every App Store copy.
+    - A pure CLI cask (`binary` + `installer`/`preflight_steps`/`postflight_steps`, no `app`/`pkg`/`suite`,
+      and no `.app` or `/Applications` reference anywhere, e.g. `gcloud-cli`) installs no app.
+    """
+    arts = cask.get("artifacts") or []
+    if not all(isinstance(a, dict) for a in arts):
+        return False
+    allowed = NO_APP | {"app"}
+    extra_keys: set[str] = set()
+    has_app = False
+    has_binary = False
+    for a in arts:
+        keys = set(a) - {"target"}
+        if "app" in keys:
+            has_app = True
+        if "binary" in keys:
+            has_binary = True
+        if keys <= allowed or _non_app_artifact(a):
+            continue
+        extra_keys |= (keys - allowed)
+    if not extra_keys:
+        return True
+    if extra_keys == {"postflight_steps"} and has_app:
+        return True
+    if extra_keys <= {"pkg", "postflight_steps"} and (bool(paths) or bool(ids)):
+        return True
+    if extra_keys <= {"installer", "preflight_steps", "postflight_steps"} and has_binary and not has_app:
+        if not _mentions_app_path(arts):
+            return True
+    return False
 
 
 def _out_of_date(catalog: dict[str, Cask]) -> bool:

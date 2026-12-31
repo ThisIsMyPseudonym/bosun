@@ -139,7 +139,7 @@ def parse_npm_outdated(text: str) -> list[Item]:
 
 def collect_npm_global(_: Settings) -> list[Item]:
     # npm exits 1 when anything is outdated; that's expected
-    r = proc.run([machine.NPM, "outdated", "-g", "--json"], timeout=300)
+    r = proc.run([machine.NPM, "outdated", "-g", "--json"], timeout=300, ok_codes=(0, 1))
     if r.returncode == 127 or (r.returncode != 0 and not r.stdout.strip() and "not found" in r.stderr.lower()):
         return []  # npm is optional
     if r.returncode not in (0, 1):

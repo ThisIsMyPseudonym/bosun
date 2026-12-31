@@ -35,8 +35,8 @@ class Project:
         return self.age_days is None or self.age_days > DORMANT_DAYS
 
 
-def _git(path: str, *args: str) -> str:
-    r = proc.git(path, *args, timeout=30)
+def _git(path: str, *args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
+    r = proc.git(path, *args, timeout=30, ok_codes=ok_codes)
     return r.stdout.strip() if r.ok else ""
 
 
@@ -51,7 +51,7 @@ def normalise_remote(url: str) -> str:
 
 def identity(path: str, _depth: int = 0) -> tuple[str, str, bool]:
     """(key, display name, has_real_remote). Local-path remotes resolve to that repo's own origin."""
-    remote = _git(path, "remote", "get-url", "origin")
+    remote = _git(path, "remote", "get-url", "origin", ok_codes=(0, 2))
     if remote and not _URL.match(remote) and Path(remote).exists() and _depth < 3:
         return identity(remote, _depth + 1)
     if remote:
@@ -63,7 +63,7 @@ def identity(path: str, _depth: int = 0) -> tuple[str, str, bool]:
 
 
 def _age_days(path: str, now: float) -> int | None:
-    ts = _git(path, "log", "-1", "--format=%ct")
+    ts = _git(path, "log", "-1", "--format=%ct", ok_codes=(0, 128))
     return round((now - int(ts)) / 86400) if ts.isdigit() else None
 
 

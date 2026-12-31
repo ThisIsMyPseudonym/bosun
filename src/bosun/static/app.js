@@ -185,6 +185,7 @@ async function load(forceRender = false, fromPoll = false) {
       lastErrKey = "";
     }
     syncNativeCompanion();
+    renderTray();
   } catch (e) { banner(`Could not load dashboard data: ${e.message}`); return; }
   if (!changed) return;
   if (fromPoll && isInteractingWithMain()) {
@@ -228,53 +229,120 @@ function renderBell() {
   b.replaceChildren(MC.icon(on ? "bell" : "bellOff"));
 }
 
-// A small chip in the corner while something runs; the list opens only when you ask for it
+// Persistent Activity & Follow-up Tracker: stays visible whenever anything is running, waiting on an app
+// to close, awaiting a manual/self-update action, or failed and still unresolved in the current snapshot.
 function renderTray() {
   const tray = $("#tray");
+  const openKeys = new Set((S.allItems || []).map((i) => i.key));
   const fixActive = S.fixes.filter((f) => f.status === "queued" || f.status === "running");
   const active = S.jobs.filter((j) => j.status === "queued" || j.status === "running");
   const waiting = S.jobs.filter((j) => j.status === "waiting");
-  // the tray is for "something is running" or "show me the log"; Today's Recent card covers the rest
-  if (!active.length && !fixActive.length && !S.trayOpen) { tray.hidden = true; return; }
-  const recentFail = S.jobs.filter((j) => j.status === "failed" && Date.now() / 1000 - (j.finished || 0) < 3600).length;
+  // Latest job per item key: surface unresolved failures still present in the snapshot (not dismissed)
+  const latestByKey = new Map();
+  for (const j of S.jobs) if (!latestByKey.has(j.item_key)) latestByKey.set(j.item_key, j);
+  const needsAttnJobs = [...latestByKey.values()].filter((j) =>
+    (j.status === "failed" || j.status === "abandoned")
+    && openKeys.has(j.item_key)
+    && !MC.isJobDismissed(j.id)
+    && (Date.now() / 1000 - (j.finished || j.started || 0)) < 86400);
+  const activeWatches = Object.entries(S.watches || {})
+    .filter(([, w]) => w && !w.done)
+    .map(([key, w]) => ({ key, ...w }));
+  const manualTracks = MC.allManualTracks ? MC.allManualTracks(S).filter((t) => !(S.watches || {})[t.key]) : [];
+  const recentDone = S.jobs.filter((j) => j.status === "succeeded" && (Date.now() / 1000 - (j.finished || j.started || 0)) < 3600);
+
+  const attentionCount = needsAttnJobs.length + waiting.length + activeWatches.length + manualTracks.length;
+  const running = active.length + fixActive.length;
+  if (!running && !attentionCount && !S.trayOpen) { tray.hidden = true; return; }
   tray.hidden = false;
   tray.classList.toggle("open", S.trayOpen);
-  const running = active.length || fixActive.length;
+  tray.classList.toggle("has-attn", attentionCount > 0);
   const parts = [];
   if (active.length) parts.push(`${plural(active.length, "update")} running`);
-  if (waiting.length) parts.push(`${waiting.length} waiting for an app to close`);
-  if (fixActive.length) parts.push(`${plural(fixActive.length, "Claude Code fix", "Claude Code fixes")} running`);
+  if (fixActive.length) parts.push(`${plural(fixActive.length, "fix", "fixes")} running`);
+  if (needsAttnJobs.length) parts.push(`${needsAttnJobs.length} failed`);
+  if (waiting.length) parts.push(`${waiting.length} waiting to quit`);
+  const inFlightManual = activeWatches.length + manualTracks.length;
+  if (inFlightManual) parts.push(`${inFlightManual} awaiting you`);
   if (!parts.length) parts.push("Activity");
-  const notes = [];
-  if (active.length) notes.push(`One at a time${MC.MACHINE.kind === "pc" ? "; approve the UAC prompt if one appears" : ""}.`);
-  if (!running && S.jobs.length) notes.push(`Last update ${MC.ago(S.jobs[0].finished || S.jobs[0].started)}${recentFail ? ` · ${recentFail} failed in the last hour` : ""}.`);
+
   const projName = (key) => (S.projects.find((p) => p.key === key) || {}).name || "project";
   const toggle = () => { S.trayOpen = !S.trayOpen; renderTray(); };
-  const scrolled = tray.querySelector(".traybody")?.scrollTop || 0;  // it re-renders every few seconds: stay put
+  const scrolled = tray.querySelector(".traybody")?.scrollTop || 0;
+
+  const attnRows = [
+    ...needsAttnJobs.map((j) => {
+      const cause = (j.triage && j.triage.status === "done" && j.triage.cause) || j.hint || "Update failed.";
+      const step = j.triage && j.triage.status === "done" ? j.triage.next_step : null;
+      return el("li", { class: "failed" },
+        el("strong", { text: "Failed: " }),
+        el("button", { class: "link", text: MC.nameOf(S, j.item_key), onclick: () => MC.actions.open(j.item_key) }),
+        el("span", { text: ` · ${MC.ago(j.finished || j.started)}` }),
+        el("div", { class: "hint", text: cause }),
+        el("div", { class: "tray-acts" },
+          step && step.kind === "runbook" && step.runbook
+            ? el("button", { class: "link accent", text: "Open guide", onclick: () => MC.triageHelpers && MC.triageHelpers.openRunbook(step.runbook) })
+            : (!step || step.kind === "retry")
+              ? el("button", { class: "link accent", text: "Retry", onclick: () => MC.actions.upgrade([j.item_key]) }) : null,
+          j.trace_id ? el("a", { class: "tracelink", href: MC.runHref(j.trace_id), text: "Details" }) : null,
+          el("button", { class: "link", text: "Dismiss", onclick: () => { MC.dismissJob(j.id); renderTray(); MC.render(); } })));
+    }),
+    ...waiting.map((j) => el("li", { class: "waiting" },
+      el("strong", { text: "Quit to update: " }),
+      el("button", { class: "link", text: MC.nameOf(S, j.item_key), onclick: () => MC.actions.open(j.item_key) }),
+      j.output ? el("div", { class: "hint", text: j.output }) : null,
+      el("div", { class: "tray-acts" },
+        el("button", { class: "link", text: "Cancel", onclick: () => MC.actions.cancelJob(j.id) })))),
+    ...activeWatches.map((w) => el("li", { class: "watching" },
+      el("strong", { text: w.kind === "self_update" ? "Opened app: " : "Download opened: " }),
+      el("button", { class: "link", text: w.name || MC.nameOf(S, w.key), onclick: () => MC.actions.open(w.key) }),
+      el("span", { text: ` · ${MC.ago(w.started)}` }),
+      el("div", { class: "hint", text: w.kind === "self_update"
+        ? `Accept the update in ${w.name || "the app"} (watching for ${w.want || "new version"}).`
+        : `Install the downloaded ${w.name || "app"} into Applications (watching for ${w.want || "new version"}).` }),
+      el("div", { class: "tray-acts" },
+        el("button", { class: "link accent", text: "Check now", onclick: () => MC.actions.checkApps() })))),
+    ...manualTracks.map((t) => el("li", { class: "watching" },
+      el("strong", { text: t.kind === "command" ? "Command copied: " : t.kind === "system" ? "Opened: " : "Download page: " }),
+      el("span", { text: `${t.label || MC.nameOf(S, t.key)} · ${MC.ago(t.at)}` }),
+      el("div", { class: "tray-acts" },
+        el("button", { class: "link accent", text: "Recheck", onclick: () => { $("#refresh")?.click(); } }),
+        el("button", { class: "link", text: "Clear", onclick: () => { MC.untrackManual(t.key); renderTray(); MC.render(); } })))),
+  ];
+
+  const activeRows = [
+    ...fixActive.map((f) => {
+      const n = ((f.result || {}).keys || []).length;
+      const label = n > 1 ? `${n} dependencies in ${projName(f.project)}` : f.item_key.replace(/^(repo|container):[^:]*:?/, "").split("@")[0];
+      return el("li", { class: f.status }, el("strong", { text: `${MC.FIX_LABEL[f.status] || f.status} ` }),
+        el("a", { href: MC.route.href("scope", f.project), text: label }),
+        el("span", { text: ` · ${MC.ago(f.started)}` }));
+    }),
+    ...active.map((j) => el("li", { class: j.status },
+      el("strong", { text: `${MC.jobLabel(j)} ` }), el("span", { text: `${MC.nameOf(S, j.item_key)} · ${MC.ago(j.started)}` }))),
+  ];
+
+  const doneSection = recentDone.length ? MC.details("tray:done", false, { class: "traysec" },
+    el("summary", { text: `Completed in the last hour · ${recentDone.length} ✓` }),
+    el("ul", {}, ...recentDone.slice(0, 30).map((j) => el("li", { class: "succeeded" },
+      el("strong", { text: "updated ✓ " }), el("span", { text: `${MC.nameOf(S, j.item_key)} · ${MC.ago(j.finished || j.started)}` }),
+      j.trace_id ? el("a", { class: "tracelink", href: MC.runHref(j.trace_id), text: "Details" }) : null)))) : null;
+
   tray.replaceChildren(
     el("button", { class: "trayhead", "aria-expanded": String(S.trayOpen), onclick: toggle,
-      title: S.trayOpen ? "Fold this away" : "Show what's running and what ran" },
+      title: S.trayOpen ? "Fold this away" : "Show active updates and items needing your follow-up" },
       running ? el("span", { class: "spinner", "aria-hidden": "true" }) : null,
       el("strong", { text: parts.join(" · ") }),
       el("span", { class: "traytoggle", text: S.trayOpen ? (running ? "Hide" : "Close") : "Show" })),
     S.trayOpen ? el("div", { class: "traybody" },
-      notes.length ? el("p", { class: "hint", text: notes.join(" ") }) : null,
-      el("ul", {},
-        ...S.fixes.slice(0, 15).map((f) => {
-          const n = ((f.result || {}).keys || []).length;
-          const label = n > 1 ? `${n} dependencies in ${projName(f.project)}` : f.item_key.replace(/^(repo|container):[^:]*:?/, "").split("@")[0];
-          return el("li", { class: f.status }, el("strong", { text: `${MC.FIX_LABEL[f.status] || f.status} ` }),
-            el("a", { href: MC.route.href("scope", f.project), text: label }),
-            el("span", { text: ` · ${MC.ago(f.started)}${f.pr_url ? " · PR opened" : ""}` }));
-        }),
-        ...S.jobs.slice(0, 30).map((j) => el("li", { class: j.status },
-          el("strong", { text: `${MC.jobLabel(j)} ` }), el("span", { text: `${MC.nameOf(S, j.item_key)} · ${MC.ago(j.started)}` }),
-          j.status === "waiting" ? el("button", { class: "link", text: "Cancel", onclick: () => MC.actions.cancelJob(j.id) }) : null,
-          j.status === "waiting" && j.output ? el("div", { class: "hint", text: j.output }) : null,
-          j.hint ? el("div", { class: "hint", text: j.hint }) : null,
-          j.trace_id && j.status !== "waiting" && j.status !== "queued" ? el("a", { class: "tracelink", href: MC.runHref(j.trace_id), text: "Details" }) : null,
-          j.trace_id && j.status === "failed" ? el("button", { class: "link accent", text: "Why did this fail?", onclick: () => MC.ask("Why did this fail?", { run: j.trace_id, item: j.item_key }) }) : null,
-          j.output ? MC.details(`job:${j.id}`, false, {}, el("summary", { text: "output" }), el("pre", { text: j.output })) : null)))) : "");
+      attnRows.length ? el("div", { class: "traygroup" },
+        el("div", { class: "traylabel", text: `Needs your attention (${attnRows.length})` }),
+        el("ul", {}, ...attnRows)) : null,
+      activeRows.length ? el("div", { class: "traygroup" },
+        el("div", { class: "traylabel", text: `In progress (${activeRows.length})` }),
+        el("ul", {}, ...activeRows)) : null,
+      doneSection,
+      !attnRows.length && !activeRows.length && !doneSection ? el("p", { class: "hint", text: "No recent activity." }) : null) : "");
   const body = tray.querySelector(".traybody");
   if (body) body.scrollTop = scrolled;
 }
@@ -344,7 +412,8 @@ It closes and reopens with your tabs. Text typed into a form that isn't saved ma
   async openApp(item) {
     try {
       await api("/api/open-app", { method: "POST", body: JSON.stringify({ key: item.key }) });
-      banner(`Opened ${item.name}. Accept its update if it offers one (or restart it if it's waiting). Bosun re-checks on its next run.`, "info");
+      banner(`Opened ${item.name}. Accept its update if it offers one — Bosun is watching for the new version.`, "info");
+      await load(true); await loadJobs();
     } catch (e) { banner(`Could not open ${item.name}: ${e.message}`); }
   },
   async goBack(k) {
@@ -487,8 +556,12 @@ It closes and reopens with your tabs. Text typed into a form that isn't saved ma
     if (!copied) area.select();
   },
   async openUpdates() {
-    try { const r = await api("/api/open-updates", { method: "POST" }); banner(`Opened ${r.opened}.`, "info"); }
-    catch (e) { banner(`Could not open ${MC.MACHINE.updates}: ${e.message}`); }
+    try {
+      const r = await api("/api/open-updates", { method: "POST" });
+      MC.trackManual("system-updates", "system", r.opened || MC.MACHINE.updates);
+      banner(`Opened ${r.opened}. Recheck when finished.`, "info");
+      renderTray();
+    } catch (e) { banner(`Could not open ${MC.MACHINE.updates}: ${e.message}`); }
   },
   async recheckProject(key, name, btn) {
     if (btn) { btn.disabled = true; btn.textContent = "Re-checking…"; }

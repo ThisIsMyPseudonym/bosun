@@ -198,6 +198,11 @@ def find_cached(store: Store, sig: str, *, now: float | None = None) -> dict[str
         for row in rows:
             decoded = _decode_row(db, row)
             if decoded is not None and decoded.get("verdict"):
+                verdict = decoded["verdict"]
+                why = ((verdict.get("next_step") or {}).get("why") or "").lower()
+                cause = (verdict.get("cause") or "").lower()
+                if "blocked unsafe content" in why or "blocked unsafe content" in cause:
+                    continue  # never reuse a safety-downgraded fallback verdict from cache
                 return decoded
         return None
 
@@ -371,16 +376,20 @@ def record_from_row(db: sqlite3.Connection, row: sqlite3.Row) -> FailureRecord:
     """Normalize one v_failures row into a FailureRecord using an existing DB connection."""
     trace_id = str(row["trace_id"] or "")
     error = redact.text(str(row["error"] or ""))
+    what = str(row["what"])
+    kind = str(row["kind"] or "")
+    is_refresh = what == "run" and kind in ("refresh", "recheck", "recheck-project")
+    raw_cmd = () if (is_refresh and error) else _parse_argv(row["failed_command"])
+    raw_out = "" if (is_refresh and error) else redact.text(str(row["failed_output"] or ""))
     what, what_id, subject, status, command, output = _resolve_fallbacks(
-        db, str(row["what"]), str(row["id"]), str(row["kind"] or ""), str(row["subject"] or ""),
-        str(row["status"] or ""), trace_id, _parse_argv(row["failed_command"]),
-        redact.text(str(row["failed_output"] or "")), error,
+        db, what, str(row["id"]), kind, str(row["subject"] or ""),
+        str(row["status"] or ""), trace_id, raw_cmd, raw_out, error,
     )
     return FailureRecord(
-        failure=f"{what}:{what_id}", what=what, what_id=what_id, kind=str(row["kind"] or ""),
+        failure=f"{what}:{what_id}", what=what, what_id=what_id, kind=kind,
         subject=subject, item_source=_item_source(subject), status=status, ts=float(row["ts"] or 0.0),
         actor=str(row["actor"] or ""), trace_id=trace_id, error=error, command=command,
-        exit_code=int(row["failed_exit"]) if row["failed_exit"] is not None else None,
+        exit_code=None if (is_refresh and error) else (int(row["failed_exit"]) if row["failed_exit"] is not None else None),
         output=output, span_id=_failing_span_id(db, trace_id),
     )
 

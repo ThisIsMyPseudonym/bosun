@@ -66,8 +66,9 @@ const waitEnds = (w, days) => w.dated
 // ---------- what needs a human ----------
 function machineEntry(S, p) {
   const lead = p.members[0], job = MC.jobFor(S, lead.key);
+  const verText = MC.isFinding(lead) ? (MC.findingLabel ? MC.findingLabel(lead) : lead.installed) : `${p.installed} → ${p.available || "no fix yet"}`;
   const e = { kind: "machine", key: lead.key, name: p.name, kev: p.kev, risk: p.risk, item: lead,
-              ver: `${p.installed} → ${p.available || "no fix yet"}`, open: () => MC.actions.open(lead.key) };
+              ver: verText, open: () => MC.actions.open(lead.key) };
   if (job && job.status === "waiting") return { ...e, line: "In use right now. Bosun updates it the moment it's free.", status: "Waiting" };
   if (job && ["queued", "running", "succeeded"].includes(job.status)) return { ...e, line: "Updating now…", status: MC.jobLabel(job) };
   if (job && job.status === "failed") return failedEntry(e, lead, job);
@@ -168,8 +169,9 @@ MC.todayHelpers = { machineEntry, failedEntry, offerCard, decideTodayOffer };
 
 MC.needsYou = function needsYou(S, scopes) {
   const staged = S.relaunch || [], covered = new Set(staged.flatMap((r) => r.keys));
-  const high = HIGH.flatMap((l) => scopes.pc.sum.lanes[l]).filter((p) => !p.members.some((m) => covered.has(m.key)));
-  const viaOs = (p) => p.members[0].opens && !p.members[0].unsupported && !p.members[0].ends_soon;
+  const high = HIGH.flatMap((l) => scopes.pc.sum.lanes[l])
+    .filter((p) => !p.members.some((m) => covered.has(m.key)) && MC.routeOf(S, p.members[0]) !== "fyi");
+  const viaOs = (p) => p.members[0].opens && !MC.isFinding(p.members[0]) && !p.members[0].unsupported && !p.members[0].ends_soon;
   const system = high.filter(viaOs);
   const machine = [...staged.map((r) => relaunchEntry(S, r)), ...(system.length ? [systemUpdatesEntry(system)] : []),
     ...high.filter((p) => !viaOs(p)).map((p) => machineEntry(S, p))];

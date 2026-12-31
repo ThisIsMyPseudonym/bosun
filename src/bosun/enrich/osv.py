@@ -14,7 +14,7 @@ import httpx
 from cvss import CVSS3, CVSS4
 
 from .. import outages
-from ..models import Item, Vuln
+from ..models import Item, Source, Vuln
 from ..store import Store
 from ..versions import Version, is_known
 
@@ -132,7 +132,14 @@ class OsvClient:
 
     def enrich(self, items: Iterable[Item]) -> list[Item]:
         items = list(items)
-        targets = [i for i in items if i.ecosystem and is_known(i.installed)]
+        # Docker images/Dockerfiles use ecosystem="docker" and human strings like "10 days ago" or "20-alpine",
+        # which OSV's /v1/querybatch rejects with HTTP 400 for the whole batch (images are already scanned by osv-scanner).
+        targets = [
+            i for i in items
+            if i.ecosystem and i.ecosystem.lower() != "docker"
+            and i.source not in (Source.IMAGE, Source.CONTAINER)
+            and is_known(i.installed)
+        ]
         if not targets:
             return items
         queries = []
@@ -143,8 +150,14 @@ class OsvClient:
         try:
             ids = self._vuln_ids(queries)
         except (httpx.HTTPError, *SHAPE_ERRORS) as exc:
-            log.error("OSV querybatch failed: %s", exc)
-            outages.note("osv", "OSV.dev", EFFECT, unreadable=not isinstance(exc, httpx.HTTPError))
+            is_client_4xx = isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500
+            if is_client_4xx:
+                body = (exc.response.text or "")[:300].replace("\n", " ")
+                log.error("OSV querybatch rejected request (%s): %s", exc.response.status_code, body)
+                outages.note("osv", "OSV.dev", EFFECT, unreadable=True)
+            else:
+                log.error("OSV querybatch failed: %s", exc)
+                outages.note("osv", "OSV.dev", EFFECT, unreadable=not isinstance(exc, httpx.HTTPError))
             return items
         enriched: dict[str, Item] = {}
         for n, it in enumerate(targets):

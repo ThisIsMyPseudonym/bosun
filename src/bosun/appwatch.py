@@ -54,11 +54,14 @@ def _save(store: Store, watches: dict[str, dict]) -> None:
     store.set_setting(SETTING, json.dumps(watches))
 
 
-def start(store: Store, item: dict, path: Path, sign: Sign | None = None, now: float | None = None) -> dict:
+def start(store: Store, item: dict, path: Path, sign: Sign | None = None, now: float | None = None,
+          *, kind: str = "") -> dict:
     who = (sign or appguard.verified_signer)(path)
     watch = {"name": item.get("name", ""), "path": str(path), "installed": item.get("installed", ""),
              "want": item.get("available", ""), "team": who.team if who else "",
              "started": time.time() if now is None else now}
+    if kind:
+        watch["kind"] = kind
     watches = _load(store)
     watches[item["key"]] = watch
     _save(store, watches)
@@ -98,5 +101,5 @@ def check(store: Store, read: Read | None = None, sign: Sign | None = None, now:
 
 def view(store: Store) -> dict[str, dict]:
     """What the page needs: per item key, what is awaited, since when, and how it ended."""
-    return {key: {k: w.get(k) for k in ("name", "want", "started", "done", "signer_changed") if w.get(k) is not None}
+    return {key: {k: w.get(k) for k in ("name", "want", "started", "done", "signer_changed", "kind") if w.get(k) is not None}
             for key, w in _load(store).items()}

@@ -293,6 +293,70 @@ _RUNBOOK_RULES: tuple[Rule, ...] = (
         runbook="winget-installer-failed",
         sources=("winget",),
     ),
+    Rule(
+        id="diag:refresh-timeout",
+        pattern=r"timed out after \d+s",
+        category="busy_or_locked",
+        cause="A background check timed out (for example while the computer slept or scanned large repositories).",
+        confidence="high",
+        step_kind="retry",
+        why="Retry the refresh while the computer is awake.",
+        needs_person=False,
+        transient=True,
+        kinds=("refresh", "recheck", "recheck-project"),
+        priority=0,
+    ),
+    Rule(
+        id="diag:cli-upgrade-timeout",
+        pattern=r"timed out after \d+s",
+        category="busy_or_locked",
+        cause="The update timed out before finishing. Check whether it already completed, or retry.",
+        confidence="high",
+        step_kind="retry",
+        why="Check if the new version is installed or retry the update.",
+        needs_person=False,
+        transient=True,
+        sources=("brew", "brew-cask", "mac-app", "npm-global", "pip-global", "image"),
+        priority=0,
+    ),
+    Rule(
+        id="diag:homebrew-dylib-missing",
+        pattern=r"dyld\[\d+\]: Library not loaded:|Library not loaded: /opt/homebrew",
+        category="dependency_conflict",
+        cause="A binary links to a Homebrew library version that was replaced (often because a formula such as node is pinned).",
+        confidence="high",
+        step_kind="none",
+        why="Check pinned Homebrew formulae and reinstall or upgrade the broken formula, then retry.",
+        needs_person=True,
+        transient=False,
+        priority=0,
+    ),
+    Rule(
+        id="diag:docker-daemon-unreachable",
+        pattern=r"failed to connect to the docker API|Cannot connect to the Docker daemon",
+        category="tool_missing",
+        cause="The Docker daemon (OrbStack or Docker Desktop) is not running.",
+        confidence="high",
+        step_kind="retry",
+        why="Start OrbStack or Docker Desktop, then retry.",
+        needs_person=True,
+        transient=True,
+        sources=("image",),
+        priority=0,
+    ),
+    Rule(
+        id="diag:docker-local-pull-denied",
+        pattern=r"pull access denied for .+, repository does not exist",
+        category="upstream_broken",
+        cause="Docker could not pull this image from a registry (it is likely locally built or requires docker login).",
+        confidence="high",
+        step_kind="none",
+        why="Rebuild local images from their Dockerfile instead of pulling, or sign in to the registry.",
+        needs_person=True,
+        transient=False,
+        sources=("image",),
+        priority=0,
+    ),
 )
 
 
@@ -334,7 +398,10 @@ def _matching_line(pattern: str, text: str) -> str:
 
 def match(rec: FailureRecord) -> Verdict | None:
     """Match a failure against the deterministic rule table; most specific rule wins."""
-    text = (rec.output or rec.error or "").strip()
+    if rec.what == "run" and rec.kind in ("refresh", "recheck", "recheck-project") and rec.error:
+        text = rec.error.strip()
+    else:
+        text = (rec.output or rec.error or "").strip()
     if not text or text == actions.GENERIC_HINT:
         return None
     cmd_tokens = set(verb(rec.command).split()) if rec.command else set()

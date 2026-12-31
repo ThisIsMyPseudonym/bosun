@@ -97,8 +97,9 @@ GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", 
             "-c", "log.showSignature=false")
 
 
-def git(path: str | os.PathLike, *args: str, timeout: float = 120) -> Result:
-    return run(["git", "-C", str(path), *GIT_SAFE, *args], timeout=timeout, env={"GIT_OPTIONAL_LOCKS": "0"})
+def git(path: str | os.PathLike, *args: str, timeout: float = 120, ok_codes: tuple[int, ...] = (0,)) -> Result:
+    kw = {"ok_codes": ok_codes} if ok_codes != (0,) else {}
+    return run(["git", "-C", str(path), *GIT_SAFE, *args], timeout=timeout, env={"GIT_OPTIONAL_LOCKS": "0"}, **kw)
 
 
 def _kill_pg(p: subprocess.Popen[str]) -> None:

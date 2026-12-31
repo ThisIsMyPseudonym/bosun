@@ -390,7 +390,7 @@ def cask_items(outdated: dict, casks: dict[str, dict], apps: dict[str, App], ask
                                   reasons=(reason,),
                                   manual=f"Move to a maintained app, or remove it: brew uninstall --cask {token}"))
             continue
-        on_disk = next((apps[p] for p in cask_app_paths(c) if p in apps), None)
+        on_disk = _installed_app_for_cask(c, apps, {a.bundle_id.lower(): a for a in apps.values() if a.bundle_id})
         installed = on_disk.version if on_disk and on_disk.version else cask_version((o.get("installed_versions") or [""])[-1])
         raw_available = str(o.get("current_version") or "")
         available = cask_version(raw_available)
@@ -409,7 +409,22 @@ def cask_items(outdated: dict, casks: dict[str, dict], apps: dict[str, App], ask
     return items
 
 
-# --- apps from elsewhere, checked against Homebrew's cask catalog ----------------------
+def _installed_app_for_cask(c: dict, apps: dict[str, App], by_bundle: dict[str, App] | None = None) -> App | None:
+    """Find the installed App bundle for a cask, falling back from `app` stanzas to uninstall delete/quit/signal
+    metadata so `pkg`-based casks (e.g. Zoom, Tailscale) still resolve to their `/Applications/*.app` copy."""
+    on_disk = next((apps[p] for p in cask_app_paths(c) if p in apps), None)
+    if on_disk is not None:
+        return on_disk
+    c_paths, c_bundles = catalog_index([{**c, "disabled": False}])
+    for p in c_paths:
+        if p in apps:
+            return apps[p]
+    if by_bundle:
+        for bid in c_bundles:
+            hit = by_bundle.get(bid.lower())
+            if hit is not None:
+                return hit
+    return None
 
 def catalog_index(catalog: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
     """-> ({app path: cask}, {bundle id: cask}). Stable tokens beat @beta/@nightly variants."""
@@ -501,6 +516,8 @@ def app_items(apps: list[App], brew_paths: set[str], catalog: list[dict], brew: 
         if a.path in brew_paths or a.app_store or a.bundle_id.startswith("com.apple.") or a.bundle_id == "com.bosun.launcher":
             continue  # Homebrew, the App Store, macOS, or Bosun itself updates these
         c = by_path.get(a.path) or by_bundle.get(a.bundle_id)
+        if c and c.get("token") in installed:
+            continue  # already installed as a Homebrew cask (including pkg casks without an `app` stanza)
         if not c or not app_is_newer(c.get("version"), a.version, a.build):
             # Homebrew's catalog doesn't know the app, or isn't ahead of it. The app's own update feed is the better
             # witness anyway: ask it, and list the update if it has one. (A catalog can lag a release by days.)
@@ -1044,6 +1061,15 @@ def collect_brew(s: Settings) -> list[Item]:
         except Exception:  # a timeout, a missing binary: the listing below says what is wrong, if anything is
             log.exception("brew update could not run")
         outdated, formulae, casks = _brew_state()
+        pinned_deps = {
+            name: sorted(set(info.get("dependencies") or ()))
+            for name, info in formulae.items() if info.get("pinned")
+        }
+        formula_deps = {
+            name: sorted(set(info.get("dependencies") or ()))
+            for name, info in formulae.items() if info.get("dependencies")
+        }
+        store.cache_put("brew_pinned_deps", "all", {"pinned": pinned_deps, "deps": formula_deps})
         apps = {a.path: a for a in scan_apps()}
         try:
             from .. import goback  # late: goback reads this module

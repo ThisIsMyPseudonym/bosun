@@ -197,7 +197,8 @@ def dockerfile_items(s: Settings, repos: list[Path]) -> list[Item]:
     return items
 
 
-def parse_image_scan(text: str, ref: str, created: str, *, local_only: bool = False) -> Item | None:
+def parse_image_scan(text: str, ref: str, created: str, *, local_only: bool = False,
+                     up_to_date: bool = False) -> Item | None:
     data = json.loads(text) if text.strip() else {}
     fixed: list[Vuln] = []
     unfixed: list[Vuln] = []
@@ -210,20 +211,62 @@ def parse_image_scan(text: str, ref: str, created: str, *, local_only: bool = Fa
     if not fixed and not unfixed:
         return None
     dedupe = lambda vs: tuple({v.id: v for v in vs}.values())  # noqa: E731
-    available = ("rebuild" if local_only else "rebuild / pull") if fixed else None
-    manual = "Rebuild this local image from its Dockerfile (it was not pulled from a registry)" if (local_only and fixed) else ""
+    if local_only:
+        available = "rebuild" if fixed else None
+        manual = "Rebuild this local image from its Dockerfile (it was not pulled from a registry)" if fixed else ""
+    elif up_to_date and fixed:
+        available = "newer tag / rebuild"
+        manual = "Already at the latest build for this tag (`docker pull` found no newer digest); switch to a newer tag or rebuild"
+    else:
+        available = "rebuild / pull" if fixed else None
+        manual = ""
     return Item(Source.IMAGE, ref, ref, created or "local", available,
                 ecosystem="docker", manual=manual, vulns_fixed=dedupe(fixed), vulns_remaining=dedupe(unfixed))
 
 
+def _norm_image_ref(ref: str) -> str:
+    """Strip Docker Hub default prefixes (`docker.io/library/`, `docker.io/`) so `docker image inspect` RepoTags
+    match `docker image ls` refs even under containerd / OrbStack."""
+    r = (ref or "").strip()
+    if r.startswith("docker.io/library/"):
+        return r[len("docker.io/library/"):]
+    if r.startswith("docker.io/"):
+        return r[len("docker.io/"):]
+    return r
+
+
+def _is_local_tag(ref: str) -> bool:
+    """Tags explicitly named `:local` (with no registry host) cannot be pulled from Docker Hub."""
+    norm = _norm_image_ref(ref)
+    if ":" not in norm:
+        return False
+    repo, tag = norm.rsplit(":", 1)
+    if tag.lower() != "local":
+        return False
+    first = repo.split("/", 1)[0]
+    return "." not in first and ":" not in first and first != "localhost"
+
+
+def _has_registry_digest(digests: list) -> bool:
+    """True when RepoDigests contains at least one real registry digest (not empty and not a bare local tag)."""
+    for d in digests or ():
+        if isinstance(d, str) and "@sha256:" in d:
+            repo = d.split("@", 1)[0]
+            # Under containerd/OrbStack, locally built images may still lack a registry host or match `:local`
+            if "/" in repo or repo:
+                return True
+    return False
+
+
 def _local_only_refs(refs: list[str]) -> set[str]:
-    """Images with no RepoDigests were built locally and cannot be updated with `docker pull`."""
+    """Images with no RepoDigests (or `:local` tags with no registry) were built locally and cannot be `docker pull`ed."""
     if not refs:
         return set()
+    local: set[str] = {ref for ref in refs if _is_local_tag(ref)}
     r = proc.run(["docker", "image", "inspect", "--format", "{{json .RepoTags}}\t{{json .RepoDigests}}", *refs], timeout=30)
     if not r.ok:
-        return set()
-    local: set[str] = set()
+        return local
+    by_norm = {_norm_image_ref(ref): ref for ref in refs}
     for line in r.stdout.splitlines():
         if "\t" not in line:
             continue
@@ -233,8 +276,14 @@ def _local_only_refs(refs: list[str]) -> set[str]:
             digests = json.loads(digests_raw) or []
         except ValueError:
             continue
-        if not digests:
-            local.update(t for t in tags if isinstance(t, str))
+        if not _has_registry_digest(digests):
+            for t in tags:
+                if isinstance(t, str):
+                    local.add(t)
+                    norm = _norm_image_ref(t)
+                    local.add(norm)
+                    if norm in by_norm:
+                        local.add(by_norm[norm])
     return local
 
 
@@ -255,6 +304,15 @@ def collect_images(s: Settings) -> list[Item]:
             continue
         images.append((ref, row.get("CreatedSince", "")))
     local_only = _local_only_refs([ref for ref, _ in images])
+    store = Store(s.db_path)
+    try:
+        uptodate = {
+            ref for ref, _ in images
+            if not parse_ref(ref).floating
+            and store.cache_get("docker_uptodate", ref, max_age_hours=24) is not None
+        }
+    finally:
+        store.close()
 
     def scan(entry: tuple[str, str]) -> Item | None:
         ref, created = entry
@@ -263,7 +321,11 @@ def collect_images(s: Settings) -> list[Item]:
             log.warning("image scan failed for %s (rc=%s): %s", ref, r.returncode, r.stderr[:200])
             return None
         try:
-            return parse_image_scan(r.stdout, ref, created, local_only=ref in local_only)
+            return parse_image_scan(
+                r.stdout, ref, created,
+                local_only=ref in local_only or _norm_image_ref(ref) in local_only,
+                up_to_date=ref in uptodate,
+            )
         except (ValueError, KeyError) as exc:
             log.warning("unparseable image scan for %s: %s", ref, exc)
             return None

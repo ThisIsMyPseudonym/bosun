@@ -266,8 +266,14 @@ MC.views.drawer = function drawer(S, d) {
       : d.binaries && d.binaries.length > 1 ? [`Packages: ${d.binaries.join(", ")}`] : [];
   const nvulns = (d.vulns_fixed || []).length + (d.vulns_remaining || []).length;
   const what = d.project ? (d.source === "container" ? "base image" : d.source === "secret" ? "secret in the repo" : `${d.ecosystem} dependency`)
-    : d.source === "mcp" ? "MCP server" : MC.KIND[MC.kindOf(d)];
-  const versions = MC.isFinding(d) ? `${d.installed}${d.source === "mcp" ? ` · ${d.location}` : ""}`
+    : d.source === "mcp" ? "MCP server"
+    : d.source === "posture" ? "Mac security setting"
+    : d.source === "persistence" ? "Startup item"
+    : d.source === "creds" ? "Local credential"
+    : d.source === "browser-ext" ? "Browser extension"
+    : d.source === "ai-config" ? "AI tool config"
+    : MC.KIND[MC.kindOf(d)];
+  const versions = MC.isFinding(d) ? `${MC.findingLabel ? MC.findingLabel(d) : d.installed}${d.source === "mcp" ? ` · ${d.location}` : ""}`
     : MC.SIMPLE ? (d.available ? "Update ready" : "No fix yet") : `${d.installed} → ${d.available || "no fixed version yet"}`;
   // a summary that is only the keyword fallback says nothing about this update: say that instead
   const lead = s.generated_by === "heuristic" && /^\S+ -> \S+$/.test(s.headline || "") ? "No release notes read for this update." : s.headline || "";

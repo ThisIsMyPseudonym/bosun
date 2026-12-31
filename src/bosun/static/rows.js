@@ -145,8 +145,10 @@ function machineRow(S, p, ctx) {
   const lead = p.members[0];
   const route = MC.routeOf(S, lead);
   const job = MC.jobFor(S, lead.key);
+  const watch = MC.watchFor(S, lead);
+  const tracked = MC.manualTrackFor ? MC.manualTrackFor(lead.key) : null;
   const action = MC.itemAction(S, lead);
-  const failed = job && job.status === "failed";
+  const failed = job && (job.status === "failed" || job.status === "abandoned");
   const pref = S.prefs[lead.key] || {};
   const acts = el("div", { class: "acts" });
   const away = ctx.aside ? MC.standing(lead) : null;
@@ -158,19 +160,31 @@ function machineRow(S, p, ctx) {
   } else {
     acts.append(...(action ? [el("button", { class: "quiet", text: action.short, title: action.title, onclick: stop(action.act) })]
       : standIn(S, lead, route)).filter(Boolean),
+      failed ? el("button", { class: "link", title: "Clear this error badge from the row", text: "Dismiss",
+        onclick: stop(() => { MC.dismissJob(job.id); MC.render(); }) }) : null,
       el("button", { class: "morebtn", "aria-label": `More for ${p.name}`, "aria-haspopup": "menu", "aria-expanded": "false",
         "data-fk": `more:${lead.key}`, onclick: stop((e) => MC.menu(e.currentTarget, MC.itemMenu(S, lead))) }, MC.icon("more", "currentColor", 2.6)));
   }
+  const failMsg = failed
+    ? ((job.triage && job.triage.status === "done" && job.triage.cause) || job.hint || "Last try failed. Open Details to see why.")
+    : "";
+  const statusChip = watch
+    ? el("span", { class: "chip", title: `Started ${MC.ago(watch.started)}`,
+        text: watch.kind === "self_update" ? "opened · waiting" : "watching for download" })
+    : tracked
+      ? el("span", { class: "chip", title: `Started ${MC.ago(tracked.at)}`,
+          text: tracked.kind === "command" ? "command copied" : "page opened" })
+      : null;
   const name = el("button", { class: "pkgname", "data-fk": `row:${lead.key}`, title: "Details", text: p.name, onclick: stop(() => MC.actions.open(lead.key)) });
   return el("div", { class: "row mach", onclick: () => MC.actions.open(lead.key) },
     MC.tile(lead),
     el("div", { class: "nm" },
-      el("div", { class: "pkg" }, name, p.risk >= 4 ? sev(p.risk) : null, MC.backChip(lead), ...chips(p, true),
+      el("div", { class: "pkg" }, name, p.risk >= 4 ? sev(p.risk) : null, MC.backChip(lead), statusChip, ...chips(p, true),
         pref.auto_upgrade ? el("span", { class: "chip", title: "Updates automatically on each daily check", text: "auto" }) : null),
       el("div", { class: "eco", text: whatItIs(p) })),
     el("div", { class: "ver" }, ...versionCell(p)),
-    away ? whenCell(away) : el("div", { class: `head${failed ? " bad" : ""}`, title: failed ? job.hint || "" : headline(p),
-      text: failed ? `Last try failed. ${job.hint || "Open Details to see why."}` : headline(p) }),
+    away ? whenCell(away) : el("div", { class: `head${failed ? " bad" : ""}`, title: failed ? failMsg : headline(p),
+      text: failed ? `Last try failed: ${failMsg}` : headline(p) }),
     acts);
 }
 
@@ -188,7 +202,13 @@ MC.suiteRow = function suiteRow(S, suite, key, forceOpen) {
   const pkgs = suite.pkgs, lead = pkgs[0], members = pkgs.flatMap((p) => p.members);
   const isOpen = forceOpen || MC.fold.open(key, false);  // Find opens a suite whose member matches
   const bulk = MC.bulkAction(S, members, false);
-  const short = (n) => (n.startsWith(`${suite.name.split(" ")[0]} `) ? n.slice(suite.name.split(" ")[0].length + 1) : n);
+  const short = (n) => {
+    if (suite.findingCluster) {
+      const idx = n.indexOf(": ");
+      return idx > 0 ? n.slice(idx + 2) : n;
+    }
+    return n.startsWith(`${suite.name.split(" ")[0]} `) ? n.slice(suite.name.split(" ")[0].length + 1) : n;
+  };
   const kidsId = `kids-${key.replace(/[^a-z0-9]+/gi, "-")}`;
   const toggle = () => { MC.fold.set(key, !isOpen); MC.render(); };
   const worst = Math.max(...pkgs.map((p) => p.risk));
@@ -196,20 +216,26 @@ MC.suiteRow = function suiteRow(S, suite, key, forceOpen) {
     { label: MC.words("Acknowledge", "Got it"), note: "until it gets riskier", act: () => MC.actions.setStateMany(members.map((m) => m.key), "ack") },
     { label: MC.words("Snooze for a week", "Remind me in a week"), note: "Autopilot waits too", act: () => MC.actions.setStateMany(members.map((m) => m.key), "snoozed", 7) },
     { label: MC.words("Snooze for a month", "Remind me in a month"), note: "Autopilot waits too", act: () => MC.actions.setStateMany(members.map((m) => m.key), "snoozed", 30) }];
+  const clusterVer = suite.findingCluster ? [MC.findingLabel(lead.members[0])] : suite.tools ? [`${pkgs.length} updates ready`] : versionCell(lead);
+  const clusterHead = suite.findingCluster
+    ? `${pkgs.length} startup items grouped together. Expand to inspect individually, or use ⋯ to acknowledge all.`
+    : suite.tools ? "Small programs other software relies on. Safe to keep current."
+    : MC.SIMPLE ? "The same update for all of them." : `The same update for all ${pkgs.length}. ${headline(lead)}`;
   const row = el("div", { class: "row mach suite", onclick: toggle },
-    suite.tools ? MC.glyph("term") : el("span", { class: "stack2", "aria-hidden": "true" }, MC.tile(pkgs[0].members[0], "sm"), MC.tile(pkgs[1].members[0], "sm")),
+    suite.tools ? MC.glyph("term")
+      : suite.findingCluster ? MC.glyph("machine")
+      : el("span", { class: "stack2", "aria-hidden": "true" }, MC.tile(pkgs[0].members[0], "sm"), MC.tile(pkgs[1].members[0], "sm")),
     el("div", { class: "nm" },
       el("div", { class: "pkg" }, el("button", { class: "pkgname", "data-fk": `suite:${key}`, "aria-expanded": String(isOpen), "aria-controls": kidsId,
           text: suite.name, onclick: stop(toggle) }),
-        el("span", { class: "chip", text: `${pkgs.length} ${suite.tools ? "tools" : MC.kindOf(lead) === "app" || MC.kindOf(lead) === "browser" ? "apps" : "items"} ${isOpen ? "▾" : "▸"}` }),
+        el("span", { class: "chip", text: `${pkgs.length} ${suite.tools ? "tools" : suite.findingCluster ? "items" : MC.kindOf(lead) === "app" || MC.kindOf(lead) === "browser" ? "apps" : "items"} ${isOpen ? "▾" : "▸"}` }),
         worst >= 4 ? sev(worst) : null),
-      el("div", { class: "eco", text: pkgs.map((p) => short(p.name)).join(", ") })),
-    el("div", { class: "ver" }, ...(suite.tools ? [`${pkgs.length} updates ready`] : versionCell(lead))),
-    el("div", { class: "head", text: suite.tools ? "Small programs other software relies on. Safe to keep current."
-      : MC.SIMPLE ? "The same update for all of them." : `The same update for all ${pkgs.length}. ${headline(lead)}`, title: suite.tools ? "" : headline(lead) }),
+      el("div", { class: "eco", text: pkgs.slice(0, 6).map((p) => short(p.name)).join(", ") + (pkgs.length > 6 ? ` +${pkgs.length - 6} more` : "") })),
+    el("div", { class: "ver" }, ...clusterVer),
+    el("div", { class: "head", text: clusterHead, title: suite.tools || suite.findingCluster ? "" : headline(lead) }),
     el("div", { class: "acts" },
       bulk ? el("button", { class: "quiet", text: bulk.label, title: bulk.title, onclick: stop(bulk.act) })
-        : el("button", { class: "quiet", text: isOpen ? "Hide" : "Show", title: "Each of these needs its own click", onclick: stop(toggle) }),
+        : el("button", { class: "quiet", text: isOpen ? "Hide" : "Show", title: suite.findingCluster ? "Expand to inspect each item" : "Each of these needs its own click", onclick: stop(toggle) }),
       el("button", { class: "morebtn", "aria-label": `More for ${suite.name}`, "aria-haspopup": "menu", "aria-expanded": "false",
         "data-fk": `more:${key}`, onclick: stop((e) => MC.menu(e.currentTarget, menu)) }, MC.icon("more", "currentColor", 2.6))));
   return isOpen ? [row, el("div", { class: "kids", id: kidsId }, ...pkgs.map((p) => MC.row(S, p, { scope: "pc", lane: p.lane, kid: true })))] : [row];
@@ -217,7 +243,7 @@ MC.suiteRow = function suiteRow(S, suite, key, forceOpen) {
 
 // "10.5.0 → 10.5.2", the old version stepping back; a finding says what it is; the simple view says whether there is a fix
 function versionCell(p) {
-  if (MC.isFinding(p)) return [p.installed];
+  if (MC.isFinding(p)) return [MC.findingLabel ? MC.findingLabel(p.members ? p.members[0] : p) : p.installed];
   if (MC.SIMPLE) return [p.available ? "Update ready" : "No fix yet"];
   return [el("s", { text: `${p.installed} → ` }), p.available || "no fix yet"];
 }
@@ -289,6 +315,11 @@ function whatItIs(p) {
   if (p.source === "container") return "container base image";
   if (p.source === "secret") return "secret in the repo";
   if (p.source === "mcp") return "MCP server";
+  if (p.source === "posture") return "Mac security setting";
+  if (p.source === "persistence") return "Startup item";
+  if (p.source === "creds") return "Local credential";
+  if (p.source === "browser-ext") return "Browser extension";
+  if (p.source === "ai-config") return "AI tool config";
   if (p.project) return `${p.ecosystem} dependency`;
   const via = MC.VIA[p.source];
   return [MC.KIND[MC.kindOf(p)], via && via !== MC.KIND[MC.kindOf(p)] ? via : ""].filter(Boolean).join(" · ");

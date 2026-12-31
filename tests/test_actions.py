@@ -60,7 +60,7 @@ def test_upgrader_queue_runs_serially_and_reports_unsafe(tmp_path, monkeypatch):
 
     running, peak, lock = [0], [0], threading.Lock()
 
-    def fake_run(argv, timeout=300, cwd=None, stdin=None):
+    def fake_run(argv, timeout=300, cwd=None, stdin=None, **kw):
         with lock:
             running[0] += 1
             peak[0] = max(peak[0], running[0])

@@ -164,15 +164,27 @@ def subject_item_name(subject: str) -> str:
     return base.rsplit(":", 1)[-1]
 
 
+_REFRESH_KINDS = frozenset({"refresh", "recheck", "recheck-project"})
+
+
 def signature(rec: FailureRecord) -> str:
     """Compute a deterministic SHA-256 signature for one failure record."""
     name = subject_item_name(rec.subject)
-    err_line = actions.error_line(rec.output or rec.error)
+    # For refresh/recheck run failures, runs.error is the canonical failure (collector/enrich error);
+    # rec.output from v_failures can otherwise come from an unrelated non-zero probe subprocess.
+    if rec.what == "run" and rec.kind in _REFRESH_KINDS and rec.error:
+        err_line = actions.error_line(rec.error)
+        cmd_verb = ""
+        exit_code = None
+    else:
+        err_line = actions.error_line(rec.output or rec.error)
+        cmd_verb = verb(rec.command, name)
+        exit_code = rec.exit_code
     payload = [
         rec.kind,
         rec.item_source,
-        verb(rec.command, name),
-        rec.exit_code,
+        cmd_verb,
+        exit_code,
         normalize_line(err_line, name),
     ]
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")

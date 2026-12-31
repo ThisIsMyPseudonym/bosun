@@ -59,9 +59,10 @@ _AUTH_RE = re.compile(r"(?P<k>\b(?:authorization|proxy-authorization)[\"']?\s*[:
 _BEARER_RE = re.compile(r"(?P<k>\bbearer\s+)[A-Za-z0-9._~+/=-]{12,}", re.I)
 _SECRET_NAME = (r"[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|passphrase|pwd|access[_-]?key|account[_-]?key|"
                 r"private[_-]?key|credential|cookie|authorization|(?<![A-Za-z])auth(?![a-z])|(?<![A-Za-z])pat(?![A-Za-z]))[A-Za-z0-9_.-]*")
-# NAME=value, NAME: value, --name value / --name=value, "name": "value"
+# NAME=value, NAME: value, --name value / --name=value, "name": "value" (never span newlines so
+# cask/package names like `1password-cli\n  2.43.0` don't mask versions on the next line)
 _KV_RE = re.compile(
-    rf"(?P<k>(?<![A-Za-z0-9_.-]){_SECRET_NAME}\b[\"']?\s*(?:=|:|\s)\s*)"
+    rf"(?P<k>(?<![A-Za-z0-9_.-]){_SECRET_NAME}\b[\"']?[ \t]*(?:=|:|[ \t])[ \t]*)"
     rf"(?P<v>\"[^\"\n]+\"|'[^'\n]+'|[^\s\"',;&]{{6,}})", re.I)  # a quoted value is masked whole, spaces included
 
 _ENV_SECRET_NAME = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)", re.I)
